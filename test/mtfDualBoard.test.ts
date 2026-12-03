@@ -446,3 +446,69 @@ describe('v21.44.2 — MTF dual-board market separation (India = NSE-only)', () 
     expect(board.metalsRowsAll.map((r: any) => r.symbol)).toEqual(expect.arrayContaining(['XAU', 'XAG']));
   }, 30_000);
 });
+
+// ============================================================
+// v21.47.2 — FULL-CONFLUENCE GATE (make every independent source agree).
+// Pure + shadow-default: it exposes `fullConfluence` and only BLOCKS an
+// auto-entry when MTF_FULL_CONFLUENCE_GATE=enforce. The early-ignition
+// exemption is the subtle part: a NEUTRAL / not-yet-turned HTF must NOT
+// veto a clean 5m ignition; only an HTF actively AGAINST blocks.
+// ============================================================
+describe('v21.47.2 full-confluence gate (make-all-sources-agree)', () => {
+  const bullSnap = { ok: true, consensus: 'BULLISH', agreementPct: 83, htfBias: 'BULLISH', timeframes: [] };
+  const bearSnap = { ok: true, consensus: 'BEARISH', agreementPct: 78, htfBias: 'BEARISH', timeframes: [] };
+  const neutralSnap = { ok: true, consensus: 'NEUTRAL', agreementPct: 50, htfBias: 'NEUTRAL', timeframes: [] };
+  const clean = planFixture(); // fully-confirmed LONG, 7/8 institutional
+  const setEnv = (gate: string, minInst?: string) => {
+    process.env.MTF_FULL_CONFLUENCE_GATE = gate;
+    if (minInst != null) process.env.MTF_FULL_CONFLUENCE_MIN_INST = minInst;
+    else delete process.env.MTF_FULL_CONFLUENCE_MIN_INST;
+  };
+  const clearEnv = () => { delete process.env.MTF_FULL_CONFLUENCE_GATE; delete process.env.MTF_FULL_CONFLUENCE_MIN_INST; };
+
+  it('all independent sources agree → fullConfluence.met true (shadow does not block)', () => {
+    setEnv('shadow');
+    const f = fuseDualTf({ symbol: 'TESTCO', market: 'INDIA', boardSig, plan: clean, snap: bullSnap, modeId: 'INTRADAY' });
+    expect(f.fullConfluence?.met).toBe(true);
+    expect(f.fullConfluence?.missing).toEqual([]);
+    clearEnv();
+  });
+
+  it('early-ignition exemption: a NEUTRAL / missing HTF does NOT block a clean 5m ignition', () => {
+    setEnv('enforce');
+    // neutral HTF
+    const n = fuseDualTf({ symbol: 'TESTCO', market: 'INDIA', boardSig, plan: clean, snap: neutralSnap, modeId: 'INTRADAY' });
+    expect(n.fullConfluence?.htfOk).toBe(true);
+    // missing HTF snapshot entirely
+    const m = fuseDualTf({ symbol: 'TESTCO', market: 'INDIA', boardSig, plan: clean, snap: null, modeId: 'INTRADAY' });
+    expect(m.fullConfluence?.htfOk).toBe(true);
+    clearEnv();
+  });
+
+  it('an HTF actively AGAINST the side blocks on enforce (the real veto)', () => {
+    setEnv('enforce');
+    const f = fuseDualTf({ symbol: 'TESTCO', market: 'INDIA', boardSig, plan: clean, snap: bearSnap, modeId: 'INTRADAY' });
+    expect(f.fullConfluence?.htfOk).toBe(false);
+    expect(f.fullConfluence?.missing.join(' ')).toMatch(/HTF/);
+    clearEnv();
+  });
+
+  it('institutional confluence below the floor is a named missing source', () => {
+    setEnv('enforce', '7');
+    // clean fixture has 7/8 → meets 7; drop to 5/8 to trip it
+    const thin = planFixture({ worldIndicators: { ...clean.worldIndicators, aligned8Count: 5, alignedCount: 5, totalCount: 8 } });
+    const f = fuseDualTf({ symbol: 'TESTCO', market: 'INDIA', boardSig, plan: thin, snap: bullSnap, modeId: 'INTRADAY' });
+    expect(f.fullConfluence?.instOk).toBe(false);
+    expect(f.fullConfluence?.missing.join(' ')).toMatch(/institutional/);
+    clearEnv();
+  });
+
+  it('enforce turns a not-met confluence into an auto-blocker (tightens, never loosens)', () => {
+    setEnv('enforce');
+    const thin = planFixture({ worldIndicators: { ...clean.worldIndicators, aligned8Count: 5, alignedCount: 5, totalCount: 8 } });
+    const f = fuseDualTf({ symbol: 'TESTCO', market: 'INDIA', boardSig, plan: thin, snap: bullSnap, modeId: 'INTRADAY' });
+    expect(f.autoEligible).toBe(false);
+    expect(f.autoBlockers.join(' ')).toMatch(/full-confluence/);
+    clearEnv();
+  });
+});

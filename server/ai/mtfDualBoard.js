@@ -631,6 +631,54 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   if (wp && wp.verdict === 'NO-EDGE') blockers.push(`winProb NO-EDGE (EV ${wp.evRealisticR ?? wp.evR}R)`);
   if (score < autoMin) blockers.push(`score ${score} < ${autoMin}`);
 
+  // v21.47.2 [FULL-CONFLUENCE GATE] — the operator's "make every independent
+  // source agree before I trade" lever. This is a genuine trade-off, so it is
+  // SHADOW by default (it exposes the missing-source breakdown, blocks
+  // nothing) and only TIGHTENS auto-entries when flipped to `enforce`. When
+  // enforce, an auto-entry needs ALL of the INDEPENDENT sources to concur:
+  //   • HTF (1d+4h) not AGAINST the side — a NEUTRAL / not-yet-turned HTF is
+  //     allowed (the early-ignition exemption: a lagging HTF must not veto a
+  //     clean 5m ignition that hasn't had time to register higher up yet; an
+  //     HTF actively AGAINST does block).
+  //   • 25-strategy consensus not OPPOSING (CONFIRM or inconclusive-neutral
+  //     pass; a CONFLICT/DIVERGENT 25-strat read blocks — a loud independent
+  //     "no" is respected).
+  //   • measured institutional confluence ≥ minInst (default 6/8 — never the
+  //     fabricated 8-of-8).
+  //   • the standard clean-structure set (trigger fired + direction verified +
+  //     no trap/zone/reversal + no cross-engine conflict).
+  // It never loosens an existing gate — it only adds one more AND-condition,
+  // and it can never manufacture confluence (missing data = that source is
+  // "not met", not silently passed).
+  const fullConfluence = (() => {
+    const fcMode = String(process.env.MTF_FULL_CONFLUENCE_GATE || 'shadow').toLowerCase();
+    if (fcMode === 'off' || (side !== 'LONG' && side !== 'SHORT') || dir === 0) return null;
+    const minInst = Math.max(2, Math.min(8, Number(process.env.MTF_FULL_CONFLUENCE_MIN_INST) || 6));
+    const htfOk = ext === null || ext === 0 || (ext * dir > 0); // against ⇔ ext*dir < 0
+    const stratOk = strategyFit !== 'CONFLICT' && strategyFit !== 'DIVERGENT';
+    const instOk = (worldAligned8Count ?? 0) >= minInst;
+    const cleanOk = !!plan?.triggerFired && directionVerified
+      && !reversalRisk && !trapVeto && !zoneWallVeto
+      && !boardOpposes && !svaOpposes && !councilHardNo && !lockOpposes;
+    const missing = [
+      htfOk ? null : `HTF(1d+4h) ${ext * dir < 0 ? 'against' : 'not-confirmed'}`,
+      stratOk ? null : `25-strategy ${strategyFit || 'n/a'}`,
+      instOk ? null : `institutional ${worldAligned8Count ?? 0}/${minInst}`,
+      cleanOk ? null : 'clean-structure/cross-engine',
+    ].filter(Boolean);
+    return { gate: fcMode, met: missing.length === 0, missing, htfOk, stratOk, instOk, cleanOk, minInst };
+  })();
+  if (fullConfluence) {
+    if (fullConfluence.met) {
+      gates.push('full-confluence MET (HTF + 25-strat + institutional + clean-structure agree)');
+    } else if (fullConfluence.gate === 'enforce') {
+      blockers.push(`full-confluence not met (missing: ${fullConfluence.missing.join(' + ')}) — high-conviction gate`);
+      gates.push(`full-confluence gate BLOCKED auto-entry (missing ${fullConfluence.missing.join(' + ')})`);
+    } else {
+      gates.push(`full-confluence PENDING (${fullConfluence.missing.join(' + ')}) — shadow (MTF_FULL_CONFLUENCE_GATE=enforce to block)`);
+    }
+  }
+
   const defaultInst8 = [
     { id: 'smc', label: '1. SMC Smart Money (BOS/CHoCH/OB)', aligned: dualAligned },
     { id: 'liquiditySweep', label: '2. Liquidity Sweep / Trap Guard', aligned: !trapVeto && dualAligned },
@@ -689,6 +737,7 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     htfBias: snap?.ok ? (snap.htfBias ?? null) : null,
     strategyConsensus: compactStrategyConsensus(strat),
     strategyFit,
+    fullConfluence,
     counterHtf,
     dualAligned, tripleAligned,
     earlyIgnition, reversalRisk,
