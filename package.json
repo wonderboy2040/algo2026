@@ -1,0 +1,64 @@
+{
+  "name": "advance-pro-intelligence",
+  "private": true,
+  "version": "21.46.1",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "postbuild": "node scripts/stamp-dist.mjs",
+    "preview": "vite preview",
+    "start": "node server/index.js",
+    "serve": "node server/index.js",
+    "start:telegram": "node telegram-bot/bot.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "check:routes": "node scripts/check-api-routes.mjs",
+    "check": "npm run typecheck && npm run lint && npm run check:version && npm test && npm run build && npm run check:routes",
+    "lint": "eslint server src --no-error-on-unmatched-pattern",
+    "check:version": "node scripts/check-version.mjs",
+    "audit:all": "npm audit --omit=dev && npm --prefix telegram-bot audit --omit=dev",
+    "calibrate": "node scripts/botlab-calibrate.mjs",
+    "backup-state": "node scripts/backup-state.mjs",
+    "coindcx:check": "node scripts/coindcx-check.mjs",
+    "coindcx:ip": "node scripts/coindcx-check.mjs --ip-only"
+  },
+  "dependencies": {
+    "compression": "^1.8.2",
+    "dotenv": "^17.4.2",
+    "express": "^4.21.2",
+    "lucide-react": "^1.21.0",
+    "node-cron": "^4.5.0",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.30.0",
+    "@tailwindcss/vite": "^4.3.1",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "@types/node": "^22.19.21",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "5.1.1",
+    "eslint": "^9.30.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "jsdom": "^29.1.1",
+    "tailwindcss": "^4.3.1",
+    "typescript": "5.9.3",
+    "typescript-eslint": "^8.71.1",
+    "vite": "^7.3.6",
+    "vitest": "^4.1.9"
+  },
+  "description": "SmartAI Pro v21 - Three-Desk Trading Terminal (deduped committee + FreeLLMAPI superintelligence + vision seat + telegram self-heal)",
+  "overrides": {
+    "body-parser": "^1.20.9",
+    "qs": "^6.17.1",
+    "proxy-addr": "^2.0.8"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

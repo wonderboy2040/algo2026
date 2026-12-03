@@ -1,0 +1,793 @@
+/* ============================================================
+   WEALTH AI — TERMINAL DESIGN SYSTEM v7.0 (unslopped)
+   Direction: calm, exact, instrumental — a night-shift
+   trading desk. Quiet ink-neutral chrome, one cool accent
+   (toned-down cyan), depth from surface steps + hairlines.
+   All class names preserved — zero component changes needed.
+   ============================================================ */
+
+@import "tailwindcss";
+
+/* ============================================================
+   NEUTRAL + ACCENT (ink ramp, dark)
+   ============================================================ */
+:root {
+  /* Surfaces — ink/neutral, never a hue on its own */
+  --clay-bg: #0b0d14;
+  --clay-bg-secondary: #080a10;
+  --clay-surface: #11141c;
+  --clay-surface-raised: #1a1e28;
+  --clay-surface-inset: #0d0f17;
+
+  /* Depth — one soft neutral shadow, no puffy stacks */
+  --clay-shadow-dark: rgba(0, 0, 0, 0.35);
+  --clay-shadow-darker: rgba(0, 0, 0, 0.5);
+  --clay-shadow-light: rgba(255, 255, 255, 0.03);
+  --clay-shadow-lighter: rgba(255, 255, 255, 0.06);
+  --clay-highlight: rgba(255, 255, 255, 0.04);
+
+  /* One accent — toned-down cyan (was neon #00f2ff) */
+  --primary: #22d3ee;
+  --primary-dim: #0891b2;
+  --primary-container: rgba(34, 211, 238, 0.1);
+  --on-primary: #041e26;
+
+  /* Secondary — collapsed into the accent family (no purple) */
+  --secondary: #0891b2;
+  --secondary-dim: #0e7490;
+  --secondary-container: rgba(8, 145, 178, 0.1);
+
+  /* Semantic, toned down */
+  --emerald: #4cc38a;
+  --red: #e5484d;
+  --amber: #f59e0b;
+  --blue: #3b82f6;
+
+  /* Three text roles */
+  --text-primary: #eef0f5;
+  --text-secondary: #a3a9b8;
+  --text-tertiary: #7a8296;
+
+  /* Quiet hairlines */
+  --clay-border: rgba(238, 240, 245, 0.08);
+  --clay-border-hover: rgba(34, 211, 238, 0.35);
+
+  /* Background */
+  --background: #0b0d14;
+  --on-background: #eef0f5;
+}
+
+/* ============================================================
+   BASE TYPOGRAPHY
+   One interface family + a mono partner for figures.
+   Hierarchy from size and color, weights 400–600.
+   ============================================================ */
+* {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  box-sizing: border-box;
+  text-rendering: optimizeSpeed;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html { scroll-behavior: smooth; }
+
+/* Keyboard focus — visible ring, no glow */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.5);
+  border-radius: 8px;
+}
+.quantum-input:focus-visible {
+  box-shadow:
+    inset 0 1px 3px var(--clay-shadow-dark),
+    0 0 0 3px rgba(34, 211, 238, 0.15);
+}
+
+/* Reduced motion — respect OS preference */
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .ticker-content { animation: none !important; }
+  .animate-float, .animate-pulse-dot, .animate-shimmer, .animate-gradient { animation: none !important; }
+}
+
+/* Perf guard (legacy) — shadows are already flat now */
+@media (max-width: 768px) {
+  .ambient-orb { display: none !important; }
+  .ticker-content, .animate-float, .animate-gradient, .animate-shimmer { animation: none !important; }
+}
+
+.font-mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+.font-display { font-family: 'Space Grotesk', 'Inter', sans-serif; }
+.font-h1, .font-h2, .font-display { font-family: 'Space Grotesk', 'Inter', sans-serif; }
+.font-body-md, .font-body-lg, .font-label-caps { font-family: 'Inter', sans-serif; }
+.font-mono-data { font-family: 'Space Grotesk', ui-monospace, monospace; font-size: 14px; font-weight: 500; line-height: 1; }
+
+.text-h1 { font-size: 28px; line-height: 1.2; font-weight: 500; }
+.text-h2 { font-size: 20px; line-height: 1.3; font-weight: 500; }
+.text-display { font-size: 36px; line-height: 1.1; font-weight: 500; }
+.text-body-lg { font-size: 18px; line-height: 1.6; font-weight: 400; }
+.text-body-md { font-size: 16px; line-height: 1.5; font-weight: 400; }
+/* Was UPPERCASE + 0.1em tracking — sentence case now */
+.text-label-caps { font-size: 12px; line-height: 1; font-weight: 500; }
+.text-mono-data { font-size: 14px; line-height: 1; font-weight: 500; font-variant-numeric: tabular-nums; }
+
+/* ============================================================
+   SCROLLBAR — quiet, single tone
+   ============================================================ */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: var(--clay-bg-secondary); }
+::-webkit-scrollbar-thumb { background: var(--clay-surface-raised); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--clay-highlight), var(--clay-surface-raised); }
+* { scrollbar-width: thin; scrollbar-color: var(--clay-surface-raised) var(--clay-bg-secondary); }
+
+.scrollbar-hide { -ms-overflow-style: none; scrollbar-width: none; }
+.scrollbar-hide::-webkit-scrollbar { display: none; }
+
+/* ============================================================
+   MOTION — one easing curve; purpose only
+   ============================================================ */
+@keyframes fade-in-up { 0% { opacity: 0; transform: translateY(8px); } 100% { opacity: 1; transform: translateY(0); } }
+@keyframes fade-in { 0% { opacity: 0; } 100% { opacity: 1; } }
+@keyframes scale-in { 0% { opacity: 0; transform: scale(0.98); } 100% { opacity: 1; transform: scale(1); } }
+@keyframes slide-up-modal { 0% { opacity: 0; transform: translateY(16px); } 100% { opacity: 1; transform: translateY(0); } }
+@keyframes slide-in-right { 0% { opacity: 0; transform: translateX(12px); } 100% { opacity: 1; transform: translateX(0); } }
+@keyframes pulse-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+@keyframes ticker-scroll { 0% { transform: translateX(0); } 100% { transform: translateX(-50%); } }
+/* PnL flash — quiet background blink, no scale/brightness */
+@keyframes pnl-flash { 0% { background: rgba(238, 240, 245, 0.12); } 100% { background: transparent; } }
+@keyframes flashUp { 0% { background: rgba(76, 195, 138, 0.18); } 100% { background: transparent; } }
+@keyframes flashDown { 0% { background: rgba(229, 72, 77, 0.18); } 100% { background: transparent; } }
+
+.animate-fade-in-up { animation: fade-in-up 0.3s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.animate-fade-in { animation: fade-in 0.25s ease both; }
+.animate-scale-in { animation: scale-in 0.25s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.animate-slide-up-modal { animation: slide-up-modal 0.25s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.animate-slide-right { animation: slide-in-right 0.25s cubic-bezier(0.22, 1, 0.36, 1) both; }
+/* Kept for compatibility — no floating loops */
+.animate-float { animation: none; }
+.animate-gradient { animation: none; }
+.animate-pulse-dot { animation: pulse-dot 2s ease-in-out infinite; }
+.animate-shimmer { animation: none; background: var(--clay-surface-inset); }
+
+.delay-75 { animation-delay: 75ms; }
+.delay-100 { animation-delay: 100ms; }
+.delay-150 { animation-delay: 150ms; }
+.delay-200 { animation-delay: 200ms; }
+.delay-300 { animation-delay: 300ms; }
+.delay-400 { animation-delay: 400ms; }
+.delay-500 { animation-delay: 500ms; }
+
+/* ============================================================
+   CORE SURFACES — flat, hairline, one soft shadow
+   ============================================================ */
+
+/* Main panel */
+.quantum-panel {
+  background: var(--clay-surface);
+  border-radius: 14px;
+  border: 1px solid var(--clay-border);
+  box-shadow: 0 1px 2px var(--clay-shadow-dark);
+  position: relative;
+  overflow: hidden;
+  transition: border-color 0.15s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.quantum-panel::before { display: none; }
+.quantum-panel:hover {
+  border-color: var(--clay-border-hover);
+}
+
+/* Stat card */
+.quantum-stat {
+  contain: content;
+  position: relative;
+  background: var(--clay-surface);
+  border: 1px solid var(--clay-border);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px var(--clay-shadow-dark);
+  transition: border-color 0.15s ease;
+}
+.quantum-stat:hover { border-color: var(--clay-border-hover); }
+
+/* Primary button — off-accent fill, dark text, no glow */
+.quantum-btn-primary {
+  position: relative;
+  background: var(--primary);
+  border: 1px solid var(--primary-dim);
+  border-radius: 8px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--on-primary);
+  transition: background-color 0.15s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.15s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.15s;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+.quantum-btn-primary::before { display: none; }
+.quantum-btn-primary:hover { background: #5ee7f7; }
+.quantum-btn-primary:active {
+  background: var(--primary-dim);
+  color: #eef0f5;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+.quantum-btn-primary:disabled { opacity: 0.5; }
+
+/* Ghost button — raised surface + hairline */
+.quantum-btn-ghost {
+  position: relative;
+  background: var(--clay-surface-raised);
+  border: 1px solid var(--clay-border);
+  border-radius: 8px;
+  color: var(--text-primary);
+  transition: border-color 0.15s ease, background-color 0.15s ease, opacity 0.15s;
+}
+.quantum-btn-ghost::before { display: none; }
+.quantum-btn-ghost:hover {
+  border-color: var(--clay-border-hover);
+  background: var(--clay-surface);
+}
+.quantum-btn-ghost:active {
+  box-shadow: inset 0 1px 3px var(--clay-shadow-dark);
+}
+
+/* Input — quiet inset */
+.quantum-input {
+  background: var(--clay-surface-inset);
+  border: 1px solid var(--clay-border);
+  border-radius: 8px;
+  color: var(--text-primary);
+  transition: border-color 0.15s ease;
+  box-shadow: inset 0 1px 3px var(--clay-shadow-dark);
+}
+.quantum-input:focus {
+  border-color: var(--primary-dim);
+  box-shadow: inset 0 1px 3px var(--clay-shadow-dark), 0 0 0 3px rgba(34, 211, 238, 0.12);
+}
+.quantum-input::placeholder { color: var(--text-tertiary); }
+
+/* Badge — quiet small tag, sentence case */
+.quantum-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.625rem;
+  background: var(--clay-surface-raised);
+  border: 1px solid var(--clay-border);
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--text-secondary);
+}
+.quantum-badge-purple { color: var(--text-secondary); border-color: var(--clay-border); }
+
+/* Progress — solid accent fill */
+.quantum-progress {
+  height: 6px;
+  background: var(--clay-surface-inset);
+  border-radius: 3px;
+  overflow: hidden;
+  border: 1px solid var(--clay-border);
+}
+.quantum-progress-fill {
+  height: 100%;
+  background: var(--primary);
+  border-radius: 3px;
+  transition: width 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* App bar */
+.quantum-appbar {
+  background: var(--clay-bg);
+  border-bottom: 1px solid var(--clay-border);
+}
+.quantum-appbar::after { display: none; }
+
+/* Tab — surface step + hairline, one accent underline */
+.quantum-tab {
+  position: relative;
+  padding: 0.5rem 1rem;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  font-weight: 500;
+  letter-spacing: 0;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+.quantum-tab::after { display: none; }
+.quantum-tab:hover { color: var(--text-primary); background: var(--clay-surface-raised); }
+.quantum-tab.active {
+  color: var(--primary);
+  background: var(--clay-surface-raised);
+  box-shadow: inset 0 0 0 1px var(--clay-border);
+}
+.quantum-tab.active::before {
+  content: '';
+  position: absolute;
+  left: 20%;
+  right: 20%;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--primary);
+}
+
+/* Modal */
+.quantum-modal {
+  position: relative;
+  background: var(--clay-surface);
+  border: 1px solid var(--clay-border);
+  border-radius: 16px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+.quantum-modal::before { display: none; }
+
+/* Table row */
+.quantum-table-row {
+  position: relative;
+  transition: background-color 0.15s ease;
+  border-bottom: 1px solid var(--clay-border);
+}
+.quantum-table-row::before { display: none; }
+.quantum-table-row:hover { background: var(--clay-surface-raised); }
+
+/* Signal indicators — semantic tints, no glow */
+.quantum-signal {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.375rem 0.75rem;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.quantum-signal-buy {
+  background: rgba(76, 195, 138, 0.1);
+  border: 1px solid rgba(76, 195, 138, 0.25);
+  color: var(--emerald);
+}
+.quantum-signal-sell {
+  background: rgba(229, 72, 77, 0.1);
+  border: 1px solid rgba(229, 72, 77, 0.25);
+  color: var(--red);
+}
+.quantum-signal-hold {
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  color: var(--amber);
+}
+
+/* Divider */
+.quantum-divider {
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--clay-border), transparent);
+  margin: 1.5rem 0;
+}
+
+/* Chip */
+.quantum-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.625rem;
+  background: var(--clay-surface-raised);
+  border: 1px solid var(--clay-border);
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--text-secondary);
+}
+
+/* AI chip — quiet tag, no animated gradient */
+.quantum-ai-chip {
+  position: relative;
+  padding: 0.25rem 0.75rem;
+  background: var(--clay-surface-raised);
+  border: 1px solid var(--clay-border);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+.quantum-ai-chip::before { display: none; }
+.quantum-ai-chip span { position: relative; z-index: 1; }
+
+/* LIVE indicator — the signature detail of this product */
+.quantum-live { display: inline-flex; align-items: center; gap: 0.5rem; }
+.quantum-live-dot {
+  width: 8px;
+  height: 8px;
+  background: var(--emerald);
+  border-radius: 50%;
+  animation: pulse-dot 2s ease-in-out infinite;
+}
+
+/* Health ring — real data viz, flat */
+.quantum-health {
+  position: relative;
+  width: 80px;
+  height: 80px;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    var(--health-color, var(--primary)) var(--health-score, 0%),
+    var(--clay-surface-inset) 0%
+  );
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.quantum-health::before {
+  content: '';
+  position: absolute;
+  inset: 5px;
+  background: var(--clay-surface);
+  border-radius: 50%;
+}
+.quantum-health-value {
+  position: relative;
+  z-index: 1;
+  font-family: 'Space Grotesk', ui-monospace, monospace;
+  font-size: 20px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+/* Data display — mono figures */
+.quantum-data {
+  font-family: 'Space Grotesk', ui-monospace, monospace;
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.quantum-data-lg {
+  font-family: 'Space Grotesk', ui-monospace, monospace;
+  font-size: 24px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Label — sentence case, no tracking */
+.quantum-label {
+  font-family: 'Inter', sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--text-tertiary);
+}
+
+/* Section header — one quiet accent tick */
+.quantum-section-header {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--clay-border);
+  margin-bottom: 1.5rem;
+}
+.quantum-section-header::before {
+  content: '';
+  width: 3px;
+  height: 18px;
+  background: var(--primary);
+  border-radius: 1px;
+}
+
+/* Chart container */
+.quantum-chart {
+  position: relative;
+  background: var(--clay-surface-inset);
+  border: 1px solid var(--clay-border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.quantum-chart::before { display: none; }
+
+/* Tooltip */
+.quantum-tooltip { position: relative; }
+.quantum-tooltip::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%) translateY(-4px);
+  padding: 0.375rem 0.625rem;
+  background: var(--clay-surface-raised);
+  border: 1px solid var(--clay-border);
+  border-radius: 8px;
+  font-size: 11px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.15s ease;
+  z-index: 100;
+}
+.quantum-tooltip:hover::after { opacity: 1; visibility: visible; }
+
+/* Text effects — solid, no glow */
+.text-glow { text-shadow: none; }
+.gradient-text-cyan {
+  color: var(--primary);
+  background: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+  -webkit-text-fill-color: currentColor;
+}
+.text-on-surface { color: var(--text-primary); }
+.quantum-selection::selection { background: rgba(34, 211, 238, 0.25); color: #fff; }
+
+/* Ticker — functional, keep */
+.ticker-wrapper { overflow: hidden; position: relative; }
+.ticker-content {
+  display: inline-flex;
+  animation: ticker-scroll 40s linear infinite;
+  white-space: nowrap;
+}
+.ticker-content:hover { animation-play-state: paused; }
+
+/* Login screen — flat background, single card */
+.login-bg { background: var(--clay-bg); }
+.login-card {
+  background: var(--clay-surface);
+  border: 1px solid var(--clay-border);
+  border-radius: 16px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.login-card::before { display: none; }
+
+/* Glass overrides → flat surface */
+.glass-card, .glass-panel, .glass-ultra, .glass-premium,
+.glass-input {
+  background: var(--clay-surface);
+  border: 1px solid var(--clay-border);
+  border-radius: 12px;
+}
+.glass-card::before, .glass-panel::before { display: none; }
+.glass-card:hover, .glass-panel:hover { border-color: var(--clay-border-hover); }
+
+.neon-border {
+  border: 1px solid var(--clay-border);
+}
+
+/* Bento grid */
+.bento-grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; }
+.bento-item {
+  background: var(--clay-surface);
+  contain: layout style paint;
+  border: 1px solid var(--clay-border);
+  border-radius: 12px;
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 1px 2px var(--clay-shadow-dark);
+  transition: border-color 0.15s ease;
+}
+.bento-item::before { display: none; }
+.bento-item:hover { border-color: var(--clay-border-hover); }
+
+/* Nav items — surface step + hairline accent, no slide */
+.quantum-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 1rem;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  transition: color 0.15s ease, background-color 0.15s ease;
+  border-left: 2px solid transparent;
+}
+.quantum-nav-item:hover { background: var(--clay-surface-raised); color: var(--text-primary); }
+.quantum-nav-item.active {
+  background: var(--clay-surface-raised);
+  border-left: 2px solid var(--primary);
+  color: var(--text-primary);
+}
+
+/* Range — data viz (red→green carries meaning), quiet knob */
+.quantum-range { position: relative; height: 4px; background: var(--clay-surface-inset); border-radius: 2px; }
+.quantum-range-indicator { position: absolute; top: 50%; transform: translate(-50%, -50%); width: 12px; height: 12px; background: var(--primary); border-radius: 50%; cursor: grab; }
+.quantum-range-fill { position: absolute; left: 0; top: 0; height: 100%; background: linear-gradient(90deg, rgba(229, 72, 77, 0.4), rgba(76, 195, 138, 0.4)); border-radius: 2px; }
+
+/* Scan effect — off (decorative loop) */
+.quantum-scan::after { display: none; }
+
+/* Focus ring */
+.quantum-focus:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.5);
+}
+
+.quantum-scrollbar::-webkit-scrollbar { width: 4px; height: 4px; }
+.quantum-scrollbar::-webkit-scrollbar-track { background: transparent; }
+.quantum-scrollbar::-webkit-scrollbar-thumb { background: var(--clay-surface-raised); border-radius: 2px; }
+
+/* Modal extras */
+.modal-close:hover { background: rgba(229, 72, 77, 0.1); color: var(--red); }
+.modal-pro {
+  background: var(--clay-surface);
+  border: 1px solid var(--clay-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+.modal-backdrop { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(4px); }
+.modal-container { z-index: 100; }
+.modal-header { border-bottom: 1px solid var(--clay-border); }
+
+/* Trading signals — semantic tints, quiet */
+.trade-signal-long { background: rgba(76, 195, 138, 0.06); border: 1px solid rgba(76, 195, 138, 0.15); border-radius: 12px; }
+.trade-signal-short { background: rgba(229, 72, 77, 0.06); border: 1px solid rgba(229, 72, 77, 0.15); border-radius: 12px; }
+.trade-signal-card { background: var(--clay-surface); border: 1px solid var(--clay-border); border-radius: 12px; }
+.trade-price-ladder { background: var(--clay-surface-inset); border: 1px solid var(--clay-border); border-radius: 8px; }
+.trade-conviction-gauge { background: var(--clay-surface-inset); }
+
+.trade-badge-strong-long { background: rgba(76, 195, 138, 0.12); color: var(--emerald); border-color: rgba(76, 195, 138, 0.3); }
+.trade-badge-long { background: rgba(76, 195, 138, 0.05); color: #34d399; border-color: rgba(76, 195, 138, 0.2); }
+.trade-badge-strong-short { background: rgba(229, 72, 77, 0.12); color: var(--red); border-color: rgba(229, 72, 77, 0.3); }
+.trade-badge-short { background: rgba(229, 72, 77, 0.05); color: #f87171; border-color: rgba(229, 72, 77, 0.2); }
+
+.trade-pnl-flash { animation: pnl-flash 1s ease-out forwards; }
+.trade-leverage-chip { background: var(--clay-surface-raised); border: 1px solid var(--clay-border); color: var(--text-secondary); border-radius: 6px; font-variant-numeric: tabular-nums; }
+.trade-card-hover { transition: border-color 0.15s ease; }
+.trade-card-hover:hover { border-color: var(--clay-border-hover); }
+
+/* Ambient orbs — decorative filler, off */
+.ambient-orb { display: none !important; }
+
+/* Spacing */
+.spacing-xs { gap: 4px; }
+.spacing-sm { gap: 8px; }
+.spacing-md { gap: 16px; }
+.spacing-lg { gap: 24px; }
+.spacing-xl { gap: 40px; }
+.spacing-2xl { gap: 64px; }
+
+.container-quantum { max-width: 1440px; margin: 0 auto; padding: 0 24px; }
+
+/* Sidenav */
+.quantum-sidenav {
+  background: var(--clay-surface);
+  border: 1px solid var(--clay-border);
+  border-radius: 12px;
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+  .hide-mobile { display: none !important; }
+  .quantum-panel { border-radius: 12px; }
+  .quantum-stat { border-radius: 10px; }
+  .quantum-modal { border-radius: 14px; }
+}
+
+@media (min-width: 769px) {
+  .hide-desktop { display: none !important; }
+}
+
+/* ============================================================
+   LIGHT THEME — neutral light ramp
+   ============================================================ */
+.light {
+  --clay-bg: #f5f7fa;
+  --clay-bg-secondary: #eceff4;
+  --clay-surface: #ffffff;
+  --clay-surface-raised: #eceff4;
+  --clay-surface-inset: #eef0f4;
+  --clay-shadow-dark: rgba(15, 23, 42, 0.06);
+  --clay-shadow-darker: rgba(15, 23, 42, 0.12);
+  --clay-shadow-light: rgba(255, 255, 255, 0.9);
+  --clay-shadow-lighter: rgba(255, 255, 255, 1);
+  --clay-highlight: rgba(255, 255, 255, 0.8);
+  --clay-border: rgba(15, 23, 42, 0.08);
+  --clay-border-hover: rgba(14, 116, 144, 0.35);
+  --primary: #0e7490;
+  --primary-dim: #155e75;
+  --on-primary: #ffffff;
+  --text-primary: #111827;
+  --text-secondary: #4b5565;
+  --text-tertiary: #6b7487;
+  --background: #f5f7fa;
+}
+
+.light .quantum-panel,
+.light .quantum-stat {
+  background: var(--clay-surface) !important;
+  color: var(--text-primary) !important;
+}
+.light .quantum-panel::before { display: none !important; }
+.light .quantum-input {
+  background: var(--clay-surface-inset) !important;
+  color: var(--text-primary) !important;
+  box-shadow: inset 0 1px 3px var(--clay-shadow-dark) !important;
+}
+.light .quantum-modal {
+  background: var(--clay-surface) !important;
+  color: var(--text-primary) !important;
+}
+.light .quantum-appbar { background: var(--clay-bg) !important; }
+.light .quantum-tab { color: var(--text-secondary) !important; }
+.light .quantum-tab.active { color: #0e7490 !important; }
+
+.light .text-slate-100, .light .text-slate-200 { color: #1e293b !important; }
+.light .text-slate-300, .light .text-white { color: #334155 !important; }
+.light .text-slate-400, .light .text-slate-500 { color: #64748b !important; }
+.light .text-cyan-300\/50, .light .text-cyan-300\/80 { color: #0e7490 !important; }
+.light .bg-black\/10, .light .bg-black\/20, .light .bg-black\/30 { background: rgba(0, 0, 0, 0.04) !important; }
+.light .bg-white\/5, .light .hover\:bg-white\/10:hover { background: rgba(15, 23, 42, 0.05) !important; }
+.light .border-white\/5, .light .border-white\/10 { border-color: rgba(15, 23, 42, 0.08) !important; }
+.light .border-white\/\[0\.03\], .light .divide-white\/\[0\.03\] > * { border-color: rgba(0, 0, 0, 0.08) !important; }
+.light.bg-gradient-to-br { background: #f5f7fa !important; }
+
+/* Live price flash — quiet blink */
+.live-price { border-radius: 4px; padding: 0 2px; transition: color 0.2s ease; }
+.live-price.flash-up { animation: flashUp 0.6s ease-out; }
+.live-price.flash-down { animation: flashDown 0.6s ease-out; }
+
+/* Selection */
+::selection { background: rgba(34, 211, 238, 0.25); color: #fff; }
+
+/* ============================================================
+   UTILITIES (kept from v6.0 fixes)
+   ============================================================ */
+@keyframes message-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+.animate-message-in { animation: message-in 0.3s ease both; }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.stat-card {
+  background: var(--clay-surface, #11141c);
+  border: 1px solid var(--clay-border, rgba(238,240,245,0.08));
+  border-radius: 12px;
+  padding: 1rem;
+}
+
+.black-swan-alert {
+  background: rgba(229, 72, 77, 0.08);
+  border: 1px solid rgba(229, 72, 77, 0.2);
+  border-radius: 12px;
+  padding: 0.75rem 1rem;
+}
+
+.alert-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+@media (max-width: 768px) {
+  .bento-grid { grid-template-columns: repeat(2, 1fr) !important; }
+}
+@media (max-width: 480px) {
+  .bento-grid { grid-template-columns: 1fr !important; }
+  .black-swan-alert { flex-wrap: wrap; }
+}
+@media (max-width: 640px) {
+  .quantum-panel { padding: 0.875rem !important; }
+  .quantum-tab { padding: 0.5rem 0.75rem !important; }
+}
