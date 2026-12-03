@@ -489,6 +489,232 @@ export function evaluateReversalGuardV2({
 }
 
 // ------------------------------------------------------------
+// v21.46.x — ADVERSE-PROTECTIVE EXIT (fills the "never went green +
+// now reversing" gap the no-loss pre-TP1 trail cannot cover).
+//
+// The pre-TP1 no-loss trail is by design a NO-LOSS tool: it only locks the
+// stop to fee-breakeven AFTER a trade has gone green enough to cover fees
+// (reason "fee_not_covered" = it correctly did nothing). A trade that peaked
+// ~flat (peakR < 1.0) and has since turned ADVERSE has no profit to lock —
+// the far initial stop (≈ −1R) is the only protection, so the position bleeds
+// to full risk on a clean reversal. This guard closes it EARLY, at a bounded
+// loss, but ONLY when a real contra-signal is present (R3 reversalGuardV2
+// tier ≥ 1: board-flip / structure-break / closed-bar against). A routine
+// pullback with no contra-class never fires — it lets the trade breathe.
+//
+// Pure + deterministic (no IO). `mode` shadow = observe `wouldExit` only;
+// enforce = `shouldExit`. The caller (mtfAutoLink sweep) owns the live-close
+// verdict check, the 90s grace, and any reverse entry — this guard only says
+// "cut it now, at a bounded loss, because it's confirmed turning the other
+// way and there's no profit left to protect."
+// ------------------------------------------------------------
+export function evaluateAdverseProtectiveExit({
+  mode = 'shadow', side = null,
+  currentR = 0, peakR = 0,
+  contraTier = 0,           // reversalGuardV2 tier (0 none / 1 tighten / 2 reduce / 3+ close)
+  contraReason = null,     // reversalGuardV2 reason string (evidence)
+  boardFlipped = false,
+  tp2Hit = false,
+  adverseThresholdR = -0.35, // cut only once clearly in the red (below the "AGAINST" band)
+  adverseFloorR = -1.0,      // never cut beyond full risk — the exchange stop is the backstop
+  peakRMax = 1.0,            // only the no-real-peak band (winners are owned by the no-loss trail)
+} = {}) {
+  const m = normalizeGuardMode(mode);
+  const cur = Number(currentR);
+  const peak = Number(peakR);
+  const tier = Number(contraTier) || 0;
+  const contraSignal = tier >= 1 || boardFlipped === true;
+
+  const base = {
+    filter: 'adverseProtectiveExit', mode: m, active: m !== 'off',
+    side: normalizeSide(side) || side || null,
+    currentR: +cur.toFixed(2), peakR: +peak.toFixed(2),
+    contraTier: tier, contraSignal, contraReason: contraReason || null,
+    boardFlipped: boardFlipped === true,
+    adverseThresholdR, adverseFloorR, peakRMax,
+  };
+  if (m === 'off') return { ...base, wouldExit: false, shouldExit: false, reason: 'off' };
+
+  // The exact gap: red (below entry) + no meaningful peak (peakR < 1.0 → the
+  // no-loss trail can't help) + a CONFIRMED contra-signal + not past the loss
+  // floor (the exchange stop is still the backstop; we only ever cut earlier).
+  const isAdverse = Number.isFinite(cur) && cur <= adverseThresholdR;
+  const noRealPeak = Number.isFinite(peak) && peak < peakRMax;
+  const withinFloor = !Number.isFinite(cur) || cur >= adverseFloorR;
+  const eligible = contraSignal && isAdverse && noRealPeak && withinFloor && tp2Hit !== true;
+
+  const wouldExit = Boolean(eligible);
+  const shouldExit = m === 'enforce' && eligible;
+  const reason = eligible
+    ? `adverse + confirmed contra (${tier >= 1 ? `RV2 tier ${tier}` : 'board-flip'})`
+    : null;
+  return {
+    ...base,
+    wouldExit, shouldExit,
+    reason,
+    note: m === 'shadow'
+      ? (eligible ? `APX SHADOW — would cut at ${cur.toFixed(2)}R (${reason}); flip to enforce to act` : 'APX SHADOW — not eligible')
+      : m === 'enforce'
+        ? (eligible ? `APX ENFORCE — cutting at ${cur.toFixed(2)}R (${reason})` : 'APX ENFORCE — not eligible')
+        : 'APX OFF',
+  };
+}
+
+// ------------------------------------------------------------
+// v21.46.x — FAST-EXIT TRIPWIRE (close the 3s-vs-30s desync).
+//
+// The 3s SL-trail loop already computes a fresh-LTP deep monitor per open
+// trade, but the EXIT *decisions* that need the board (reversal profit-book,
+// Adverse Protective Exit, flip-reverse) only ACT on the 30s board-recheck
+// lane. So a fast reversal can move the price far worse in the 30s before
+// anything cuts it. This detector answers one question, on the fresh LTP:
+//
+//   "Would an APPROVED exit condition be true RIGHT NOW?"
+//
+// It reuses the EXACT conditions the slower lane already approves (reversal-
+// guard close / reversal profit-book / APX) — it does NOT introduce new risk
+// logic, it just DETECTS the same event earlier so the caller can kick the
+// existing tested close lane early. Bounded + monotonic: it only ever says
+// "cut now"; it can never loosen any gate, and the actual close still runs
+// through the normal close path (live-close verdict-check + dedup + reverse-
+// entry), which re-checks everything on a fresh board.
+// ------------------------------------------------------------
+export function evaluateFastExitTripwire({
+  mode = 'shadow', executionMode = 'PAPER',
+  // from the fresh-LTP deep monitor (per open trade):
+  shouldReversalGuardClose = false,   // RV2 tier≥3 exit approved
+  reversalDetected = false,           // board-flip / structure / closed-bar against
+  shouldBookProfitNow = false,        // deep-monitor booked-profit close
+  reversalGuardTier = 0,
+  reversalGuardReason = null,
+  currentR = 0, peakR = 0,
+  // the APX evaluation for this trade (already computed, shadow-or-enforce):
+  apxWouldExit = false, apxMode = 'shadow',
+} = {}) {
+  const m = normalizeGuardMode(mode);
+  // Only an exit that the 30s lane would itself approve qualifies — this is a
+  // "detect earlier" tripwire, not a new decision. A plain SL-hit is already
+  // fast (native exchange stop, synced ~4.5s), so it's deliberately NOT here.
+  const conditions = [];
+  if (shouldReversalGuardClose === true) conditions.push('reversal-guard-close');
+  if (reversalDetected === true && shouldBookProfitNow === true) conditions.push('reversal-profit-book');
+  if (apxWouldExit === true && apxMode === 'enforce') conditions.push('adverse-protective-exit');
+  const wouldExit = conditions.length > 0;
+  const reason = wouldExit ? conditions.join(' + ') : null;
+  return {
+    filter: 'fastExitTripwire', mode: m, active: m !== 'off',
+    executionMode: String(executionMode || '').toUpperCase(),
+    currentR: +Number(currentR).toFixed(2), peakR: +Number(peakR).toFixed(2),
+    reversalGuardTier: Number(reversalGuardTier) || 0,
+    conditions,
+    wouldExit,
+    // enforce: caller should kick the fast close lane now. shadow: observe only.
+    shouldTrip: m === 'enforce' && wouldExit,
+    reason,
+    note: m === 'shadow'
+      ? (wouldExit ? `FAST-EXIT SHADOW — ${reason} would fire now; flip fastExitLane to enforce to cut in ~3s` : 'FAST-EXIT SHADOW — no approved exit pending')
+      : m === 'enforce'
+        ? (wouldExit ? `FAST-EXIT ENFORCE — tripping fast close (${reason})` : 'FAST-EXIT ENFORCE — idle')
+        : 'FAST-EXIT OFF',
+  };
+}
+
+// ------------------------------------------------------------
+// v21.46.x — PULLBACK vs REVERSAL DISCRIMINATOR ("advance-level" super-
+// intelligence for the exit/flip path).
+//
+// ROOT CAUSE this cures: the "confirmed flip" (revByRow) used to count ANY
+// opposing triggerFired as a pakka reversal. A normal PULLBACK makes the
+// trigger TF flick against for a few ticks (a sub-65 / NEUTRAL score read),
+// and the engine then flip-reverses + minimal-loss-exits the still-valid trade
+// — price resumes the original direction, so the operator loses again on
+// every dip. The trade journal shows it: repeated UC_FLIP_MINIMAL_LOSS_EXIT /
+// ADVERSE_PROTECTIVE_LOSS_EXIT at peakR 0–0.06 (never green), then resumption.
+//
+// A REVERSAL is only CONFIRMED when at least one INDEPENDENT higher-structure
+// agrees with the opposing flicker:
+//   1. htfAgainst       — the 1d+4h HTF bias ITSELF is now against the open
+//                         side (the highest-confidence "the trend turned").
+//   2. pakkaOppScore    — the fused board row is a pakka opposing read
+//                         (superScore >= 65 AND side opposite the open trade).
+//   3. dualTfAgainst    — BOTH the context TF and the trigger TF point against
+//                         (two-timeframe structural agreement, independent of
+//                         the fused score).
+// Otherwise it is a PULLBACK: hold the trade and let the SL trail manage it —
+// never flip-reverse, never adverse-cut. Pure + deterministic (no IO).
+// ------------------------------------------------------------
+function _signInt(x) {
+  const n = Number(x);
+  if (!Number.isFinite(n)) return 0;
+  return n > 0 ? 1 : n < 0 ? -1 : 0;
+}
+/** BULLISH/BEARISH/NEUTRAL → +1/−1/0 (the row's htfBias is a label). */
+function _dirOfHtfBias(bias) {
+  const b = String(bias || '').toUpperCase();
+  return b === 'BULLISH' ? 1 : b === 'BEARISH' ? -1 : b === 'NEUTRAL' ? 0 : 0;
+}
+export function classifyPullbackVsReversal({
+  side = null,              // the OPEN trade side (LONG/SHORT)
+  boardRow = null,          // the dual-board row (effRow)
+  // optional overrides (tests / callers that read the fields themselves):
+  htfBias = undefined,
+  contextDir = undefined,
+  triggerDir = undefined,
+  oppSide = null,
+  oppScore = undefined,
+  minPakkaScore = 65,
+} = {}) {
+  const s = normalizeSide(side);
+  const out = {
+    filter: 'pullbackReversal', side: s, confirmed: false, verdict: 'UNKNOWN',
+    htfAgainst: false, pakkaOppScore: false, dualTfAgainst: false,
+    boardPointsAgainst: false, evidence: [], reason: null,
+  };
+  if (!s) { out.reason = 'no open side to classify'; return out; }
+  const row = boardRow || {};
+  const htf = htfBias !== undefined ? htfBias : row.htfBias;
+  const ctxDir = contextDir !== undefined ? contextDir : (row.context?.dir ?? row.contextDir);
+  const trgDir = triggerDir !== undefined ? triggerDir : row.triggerDir;
+  const oSide = oppSide || (s === 'LONG' ? 'SHORT' : 'LONG');
+  const score = oppScore !== undefined ? Number(oppScore) : Number(row.superScore) || 0;
+
+  // "against the open side": LONG is against when direction is negative.
+  const against = (d) => { const sig = _signInt(d); return sig !== 0 && (s === 'LONG' ? sig < 0 : sig > 0); };
+
+  out.htfAgainst = against(_dirOfHtfBias(htf)) === true;
+  out.pakkaOppScore = normalizeSide(row.side) === oSide && score >= minPakkaScore;
+  out.dualTfAgainst = against(ctxDir) && against(trgDir); // SUPPORTING only, not a confirmer
+  out.boardPointsAgainst =
+    normalizeSide(row.side) === oSide || against(ctxDir) || against(trgDir);
+
+  // CONFIRMED = one of the two GENUINELY-HIGHER structures agrees with the
+  // opposing move: the 1d+4h HTF itself turned against, OR the fused board
+  // reached a pakka opposing score (>= minPakkaScore). A PULLBACK, by
+  // definition, keeps the HTF still ALIGNED with the open trade and only the
+  // short TFs dipped — so dual-TF alone can NEVER confirm (that's exactly
+  // the churn this gate exists to stop). dualTfAgainst is reported as
+  // supporting evidence only.
+  const confirmed = out.boardPointsAgainst && (out.htfAgainst || out.pakkaOppScore);
+  out.confirmed = confirmed;
+  if (!out.boardPointsAgainst) {
+    out.verdict = 'NO_OPPOSE';
+    out.reason = 'board does not point against the open side — nothing to act on';
+  } else if (confirmed) {
+    out.verdict = 'CONFIRMED_REVERSAL';
+    out.evidence = [
+      out.htfAgainst ? 'htf-against(1d+4h)' : null,
+      out.pakkaOppScore ? `pakka-opp-score-${Math.round(score)}` : null,
+      out.dualTfAgainst ? 'dual-tf-against(supporting)' : null,
+    ].filter(Boolean);
+    out.reason = `confirmed reversal of ${s} (${out.evidence.join(' + ')})`;
+  } else {
+    out.verdict = 'PULLBACK';
+    out.reason = `opposing flick only — HTF still aligned + no pakka score (score ${Math.round(score)} < ${minPakkaScore}${out.dualTfAgainst ? ', dual-TF supporting' : ''}) — HOLD ${s}, SL trail manages it`;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------
 // R8 — runner after TP2 + stall exit
 // ------------------------------------------------------------
 export function evaluateRunnerAfterTp2({

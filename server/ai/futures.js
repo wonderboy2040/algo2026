@@ -2897,6 +2897,17 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
   // (XAU 100 / XAG 30); all other symbols/callers keep the static cap.
   const maxInstLev = effectiveLeverageCap(meta, { base, allowMetalsLeverage });
   let lev = Math.max(1, Math.min(maxInstLev, Math.floor(Number(leverage) || tierLev)));
+  // v21.46.x [NON-SILENT LEVERAGE FIT]: the clamp above is a SAFETY RAIL
+  // (never exceed the instrument ceiling) — but a requested leverage that
+  // gets silently downgraded (e.g. XAU 50x requested, static meta fell back
+  // to 10x → placed at 10x = 1/5 the intended notional) must surface in the
+  // result, not vanish. `requestedLev` is what the caller asked; `leverageFitted`
+  // is set only when the applied `lev` is strictly below it, with the cap
+  // source named so the journal/UI can show WHY the size shrank.
+  const requestedLev = Math.floor(Number(leverage) || tierLev);
+  const leverageFitted = Number.isFinite(requestedLev) && requestedLev > 0 && lev < requestedLev
+    ? { requested: requestedLev, applied: lev, capSource: allowMetalsLeverage === true && isMetalsBase(base) ? 'dynamic-ceiling' : 'static-cap' }
+    : null;
 
   // v21.22.0: 100% CoinDCX Wallet Deployment as per Wallet amount & Leverage (< ₹10,000 → 10x, ≥ ₹10,000 → 5x)
   // Using CoinDCX official USDT/INR rate (`1 USDT = Rs 102`)
@@ -3293,6 +3304,7 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
         },
         ...(walletNote || tpslNote ? { fitted: [walletNote, tpslNote].filter(Boolean).join(' · ') } : {}),
         ...(orderHygieneRearm ? { orderHygieneRearm } : {}),
+        ...(leverageFitted ? { leverageFitted } : {}),
       };
     } catch (e) {
       const msg = String(e?.message || e);

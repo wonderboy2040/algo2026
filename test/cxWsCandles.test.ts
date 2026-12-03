@@ -23,7 +23,7 @@
 //      kabhi shared cache me bake nahi) + Binance fallback legs
 //      UN-overlaid (cross-domain by design)
 // ============================================================
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -37,8 +37,10 @@ import {
   _setCxWsCandlesEnabledForTest,
   _setCxWsCandlesNowForTest,
   _setCxWsTickFnsForTest,
+  _setCxWsLiveFeedFallbackForTest,
   _resetCxWsCandlesForTest,
 } from '../server/ai/cxWsCandles.js';
+import { setTick } from '../server/liveFeed.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.join(__dirname, '..');
@@ -291,6 +293,103 @@ describe('v21.23.5 wrappers — enable matrix + domain-matched ticks', () => {
     expect(typeof st.books.futFresh).toBe('boolean');
     expect(st.sanityPct).toBe(0.35);
     expect(Number.isFinite(st.asOf)).toBe(true);
+  });
+
+  // ---- v21.46.x LIVEFEED FALLBACK (dark WS book → forming bar stays live) ----
+  // The IP-blocked CoinDCX case: the futures WS book has no attributable
+  // tick within 45s, so _futTick used to no-op and the candle series ended
+  // on the last CLOSED bar — the board's whole signal stack (EMA/trigger/
+  // ATR/8-institutional) then computed on a 5-min-old structure while the
+  // SSE card price stayed live → opposite/late entries + SL hits. The
+  // fallback overlays liveFeed's FUT_<BASE> tick (kept alive by cxRtStream's
+  // 2s REST / Binance floor) instead.
+  describe('v21.46.x liveFeed fallback for futures forming bars', () => {
+    afterEach(() => {
+      _setCxWsLiveFeedFallbackForTest(false);
+      _resetCxWsCandlesForTest();
+    });
+
+    it('default OFF under vitest: a liveFeed FUT tick never leaks into the futures overlay (byte-identical)', () => {
+      const in_ = mkCandles();
+      _setCxWsCandlesEnabledForTest(true);
+      const last = lastBar(in_);
+      setTick('FUT_BTC', { price: 105, time: last.time + 60_000, exchangeTime: last.time + 60_000 });
+      // fallback flag is off (hermetic default) → the real tick is ignored
+      expect(cxFutOverlayCandles('BTC', '15m', in_)).toBe(in_);
+    });
+
+    // NOTE: these tests deliberately leave `_tickFns` null (the reset default)
+    // so the REAL `_futTick` runs — empty hermetic WS book → the liveFeed
+    // fallback leg. Injecting `{ fut: () => null }` would bypass the
+    // fallback entirely (the injection wins over `_futTick`).
+
+    it('fallback ON + fresh liveFeed tick (dark WS book) → the forming bar tracks the live print', () => {
+      const in_ = mkCandles();
+      _setCxWsCandlesEnabledForTest(true);
+      _setCxWsLiveFeedFallbackForTest(true);
+      const last = lastBar(in_);
+      const now = Date.now();
+      _setCxWsCandlesNowForTest(() => now);
+      setTick('FUT_BTC', { price: 105, time: now, exchangeTime: last.time + 60_000 });
+      const out = cxFutOverlayCandles('BTC', '15m', in_);
+      expect(out).not.toBe(in_);
+      expect(lastBar(out).close).toBe(105); // same 15m bar (exchange-time) → updated in place
+    });
+
+    it('fallback ON + STALE liveFeed tick (>45s ingest age) → honest no-op', () => {
+      const in_ = mkCandles();
+      _setCxWsCandlesEnabledForTest(true);
+      _setCxWsLiveFeedFallbackForTest(true);
+      const last = lastBar(in_);
+      const realNow = Date.now();
+      setTick('FUT_BTC', { price: 105, time: realNow, exchangeTime: last.time + 60_000 });
+      _setCxWsCandlesNowForTest(() => realNow + 46_000); // 46s of ingest age
+      expect(cxFutOverlayCandles('BTC', '15m', in_)).toBe(in_);
+    });
+
+    it('fallback ON + mark-basis tick → no candle rescale (LTP-only rule)', () => {
+      const in_ = mkCandles();
+      _setCxWsCandlesEnabledForTest(true);
+      _setCxWsLiveFeedFallbackForTest(true);
+      const now = Date.now();
+      _setCxWsCandlesNowForTest(() => now);
+      setTick('FUT_BTC', { price: 105, time: now, exchangeTime: now, basis: 'mark' });
+      expect(cxFutOverlayCandles('BTC', '15m', in_)).toBe(in_);
+    });
+
+    // CROSS-DOMAIN LOCK (liveFeed leg): a crypto `FUT_<SYM>` tick must NEVER
+    // overlay an India/GLOBALFUTURES series. Those read `IN_<SYM>` via the
+    // separate `indiaOverlayCandles` getter (GLOBALFUTURES rows strip `GLOB_`
+    // and ride this same path). The earlier cross-domain test covered only the
+    // WS-book/spot getters; this pins the liveFeed leg against the v20.9.3
+    // "INR tick fed a USDT series reads as a −98% crash" class too.
+    it('CROSS-DOMAIN: a crypto liveFeed FUT tick never leaks into the India overlay', () => {
+      const in_ = mkCandles();
+      _setCxWsCandlesEnabledForTest(true);
+      _setCxWsLiveFeedFallbackForTest(true);
+      const now = Date.now();
+      _setCxWsCandlesNowForTest(() => now);
+      setTick('FUT_BTC', { price: 105, time: now, exchangeTime: now });
+      // India series reads IN_BTC (absent) — a live FUT_BTC tick can't reach it
+      expect(indiaOverlayCandles('BTC', '15m', in_)).toBe(in_);
+      // GLOBALFUTURES rows strip GLOB_ and read IN_<base> — same isolation
+      expect(indiaOverlayCandles('GLOB_BTC', '15m', in_)).toBe(in_);
+    });
+
+    // RECEIVEDAT FALLBACK: a liveFeed tick carrying NO exchangeTime still
+    // overlays using its local ingest stamp (receivedAt) as atMs — the branch
+    // cxWsCandles.js:244, previously untested.
+    it('fallback ON + tick with no exchangeTime → uses receivedAt as atMs (overlays)', () => {
+      const in_ = mkCandles();
+      _setCxWsCandlesEnabledForTest(true);
+      _setCxWsLiveFeedFallbackForTest(true);
+      const now = Date.now();
+      _setCxWsCandlesNowForTest(() => now);
+      setTick('FUT_BTC', { price: 105, time: now }); // no exchangeTime → atMs = receivedAt
+      const out = cxFutOverlayCandles('BTC', '15m', in_);
+      expect(out).not.toBe(in_);
+      expect(lastBar(out).close).toBe(105);
+    });
   });
 });
 

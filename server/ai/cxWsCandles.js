@@ -55,7 +55,7 @@
 // ============================================================
 import { spotWsPrice } from './cxSpotWs.js';
 import { futBookSnapshot } from './cxBookState.js';
-import { getTick as liveGetTick } from '../liveFeed.js';
+import { getTick as liveGetTick, tickAgeMs as liveTickAgeMs } from '../liveFeed.js';
 // v21.23.11 MIRROR-SHIELD L2: overlay forming-bar = TRUE newest bar,
 // chahe fetch-chain se kisi rare path me descending series aaye.
 import { ensureAscending } from './lib/candles.js';
@@ -211,21 +211,57 @@ function _spotInrTick(base) {
   return { price, atMs: _nowFn() };
 }
 
-/** Futures WS book, USDT-perp row for the base (e.g. BTC → B-BTC_USDT). */
+/** Futures WS book, USDT-perp row for the base (e.g. BTC → B-BTC_USDT).
+ *  v21.46.x [LIVEFEED FALLBACK]: when the WS book is DARK (no attributable
+ *  tick within 45s — the IP-blocked CoinDCX case), the series used to end
+ *  on the last CLOSED bar, so the whole signal stack (EMA / trigger / ATR /
+ *  8-institutional / strategy consensus → side·entry·SL·TP) computed on a
+ *  5-min-old structure while the card price showed the SSE live print →
+ *  "board stale, signals opposite/late, more SL hits". cxRtStream keeps
+ *  liveFeed's `FUT_<BASE>` tick alive on its 2s REST / Binance floor (the
+ *  SAME source the SSE card shows), so overlay THAT on the forming bar.
+ *  Hermetic like the overlay itself: ON in production, OFF under vitest. */
+let _liveFeedFallback = process.env.NODE_ENV !== 'test';
+export function _setCxWsLiveFeedFallbackForTest(v) { _liveFeedFallback = !!v; }
+
+function _liveFeedFutTick(base) {
+  if (!_liveFeedFallback) return null;
+  const t = liveGetTick(`FUT_${String(base || '').toUpperCase()}`);
+  const price = Number(t?.price) || 0;
+  if (!(price > 0)) return null;
+  // v21.44.0 LTP-ONLY: a mark keep-alive is display-only, never a tradeable
+  // LTP — the same rule the WS book path follows for candle rescaling.
+  if (t?.basis === 'mark') return null;
+  // the SAME 45s honest window as the WS book leg — a 2-min-old REST tick is
+  // not "live"; returning null keeps the byte-identical no-op contract.
+  const age = liveTickAgeMs(t, _nowFn());
+  if (!Number.isFinite(age) || age >= FUT_TICK_FRESH_MS) return null;
+  // exchange epoch when present (the bar grid is exchange-time); our ingest
+  // stamp otherwise. Both are UTC-epoch ms — the overlay's relative-bar rule
+  // only compares atMs to the bar grid, never the wall clock.
+  let atMs = Number(t?.exchangeTime) || 0;
+  if (atMs > 0) { if (atMs < 1e12) atMs = Math.round(atMs * 1000); }
+  else atMs = Number(t?.receivedAt) > 0 ? Number(t.receivedAt) : 0;
+  if (!(atMs > 0)) return null;
+  return { price, atMs };
+}
+
 function _futTick(base) {
   const row = futBookSnapshot(FUT_TICK_FRESH_MS).get(`B-${base}_USDT`);
   // v21.44.0: LTP only — futBookSnapshot no longer promotes mark into last,
   // so candle rescaling can never silently use an index-weighted price.
   const price = Number(row?.last) || 0;
-  if (!(price > 0)) return null;
-  // v21.23.9 [F5]: defensive seconds→ms scale — mergeFutBook ab btST/cmRT
-  // normalize karta hai, par purane/edge rows (ts absent updates) kabhi
-  // seconds me aa sakte the → atMs < barTime(ms) → overlay SILENT
-  // skippedStale. Live data ms me hamesha > 1e12 hota hai (2001 ke baad).
-  const tsRaw = Number(row?.ts) || 0;
-  const atMs = tsRaw > 0 && tsRaw < 1e12 ? tsRaw * 1000 : tsRaw;
-  if (!(atMs > 0)) return null;
-  return { price, atMs };
+  if (price > 0) {
+    // v21.23.9 [F5]: defensive seconds→ms scale — mergeFutBook ab btST/cmRT
+    // normalize karta hai, par purane/edge rows (ts absent updates) kabhi
+    // seconds me aa sakte the → atMs < barTime(ms) → overlay SILENT
+    // skippedStale. Live data ms me hamesha > 1e12 hota hai (2001 ke baad).
+    const tsRaw = Number(row?.ts) || 0;
+    const atMs = tsRaw > 0 && tsRaw < 1e12 ? tsRaw * 1000 : tsRaw;
+    if (atMs > 0) return { price, atMs };
+  }
+  // book row absent OR missing ts → the liveFeed leg (prod only, hermetic).
+  return _liveFeedFutTick(base);
 }
 
 /** liveFeed IN_<SYM> row (Groww live quote — the same feed the India

@@ -233,7 +233,8 @@ import { buildAccuracyDashboard } from './accuracyDashboard.js';
 import { flagMatrixSnapshot, applyFlagChange } from './championChallenger.js';
 // v21.32.0 [PHASE B3]: latency P50/P95 lanes (honest upstream-feed measurement).
 import { latencyRecorder } from './lib/latencyStats.js';
-import { mtfAutoTick, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates } from './mtfAutoLink.js';
+import { mtfAutoTick, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
+import { evaluateFastExitTripwire, evaluateAdverseProtectiveExit } from './tradeGuards.js';
 import { startSniper, stopSniper, sniperStatus } from './sniperEntryEngine.js';
 // v21.29.0 [R2 RISK ARM] — arm blockers / typed override / SAFE preset.
 import { RISK_ACK_PHRASE, evaluateLiveArmRisk, evaluateLiveArmConfigPatch, describeDeskArmState } from './riskArm.js';
@@ -1986,7 +1987,16 @@ export function registerAITradingRoutes(app, deps) {
           tier: order.row?.tier ?? null,
           mode: order.row?.mode || cfg?.mode || 'INTRADAY',
           source: 'mtf-auto-live',
-          allowMetalsLeverage: cfg?.metalsOnly === true && !!metalsSym,
+          // v21.46.x [CORE-4 LIVE LEVERAGE]: the operator explicitly set a
+          // per-symbol leverage (XAU 50 / XAG 25 via metalsLeverage). Honoring
+          // it on a LIVE metals order requires the DYNAMIC instrument ceiling
+          // (CoinDCX reports XAU/XAG static maxLeverage=10 but dynamic ~100/30).
+          // Previously this opt-in was gated on metalsOnly, so a normal
+          // mixed/PRIMARY_5M session clamped metals live orders back to 10x.
+          // Now ANY session with a metals symbol honors the dynamic ceiling,
+          // still min(capped-at-requested) — it can never exceed the symbol's
+          // requested leverage. Non-metals keep the static cap unchanged.
+          allowMetalsLeverage: !!metalsSym,
           allowConcurrentGroup: cfg?.metalsOnly === true ? ['XAU', 'XAG'] : null,
         });
       }
@@ -4389,6 +4399,13 @@ export function registerAITradingRoutes(app, deps) {
   // immediately in real time and sync tightened SL to CoinDCX Futures.
   let _fastSlTrailBusy = false;
   const _lastCoinDcxSlSyncAt = new Map();
+  // v21.46.x [FAST-EXIT TRIPWIRE] — throttle the early-close kickoff so a hot
+  // 3s loop can't hammer onAutoTradeDeepTick; a global cooldown gates it.
+  // The tripwire is a DETECTOR: it only fires when an exit condition the 30s
+  // board lane already approves is TRUE on the fresh LTP. It never makes the
+  // close decision itself — that still runs through the tested close path.
+  let _fastExitLastTrip = 0;
+  const FAST_EXIT_TRIP_COOLDOWN_MS = 8_000;
   const fastSlTrailLoop = setInterval(async () => {
     if (_fastSlTrailBusy) return;
     _fastSlTrailBusy = true;
@@ -4495,6 +4512,65 @@ export function registerAITradingRoutes(app, deps) {
                 retryAfterMs: syncRes.retryAfterMs,
                 reason: syncRes.error || syncRes.readBackError || 'exchange SL unverified',
               });
+            }
+          }
+        }
+      }
+      // v21.46.x [FAST-EXIT TRIPWIRE] — close the 3s-vs-30s desync. The 30s
+      // board lane is the ONLY place that ACTS on board-driven exits (reversal
+      // profit-book / APX / flip-reverse), so a fast reversal can move the price
+      // far worse before anything cuts. Here, on the FRESH 3s LTP, we DETECT
+      // whether an exit condition the slow lane already approves is true RIGHT
+      // NOW, and if so kick the tested close lane early. Reuses existing
+      // decisions — no new risk math; the actual close still runs the normal
+      // path (verdict-check + dedup + reverse entry).
+      // SHADOW default: log-only. ENFORCE: kick onAutoTradeDeepTick() early.
+      {
+        const feLane = fastExitLaneMode();
+        if (feLane !== 'off' && Array.isArray(deepMon?.trades) && deepMon.trades.length > 0) {
+          const apxMode = adverseProtectiveExitMode();
+          let anyTrip = false;
+          let tripReasons = [];
+          for (const tr of deepMon.trades) {
+            const apx = evaluateAdverseProtectiveExit({
+              mode: apxMode,
+              side: tr.side ?? null,
+              currentR: tr.currentR ?? 0,
+              peakR: tr.peakR ?? 0,
+              contraTier: tr.reversalGuardV2?.tier ?? 0,
+              contraReason: tr.reversalGuardV2?.reason ?? null,
+              boardFlipped: tr.reversalDetected === true,
+              tp2Hit: tr.tp2Hit === true,
+            });
+            const tw = evaluateFastExitTripwire({
+              mode: feLane,
+              executionMode: tr.executionMode || 'PAPER',
+              shouldReversalGuardClose: tr.shouldReversalGuardClose === true,
+              reversalDetected: tr.reversalDetected === true,
+              shouldBookProfitNow: tr.shouldBookProfitNow === true,
+              reversalGuardTier: tr.reversalGuardV2?.tier ?? 0,
+              reversalGuardReason: tr.reversalGuardV2?.reason ?? null,
+              currentR: tr.currentR ?? 0,
+              peakR: tr.peakR ?? 0,
+              apxWouldExit: apx.wouldExit,
+              apxMode,
+            });
+            if (tw.wouldExit) {
+              anyTrip = true;
+              tripReasons.push(`${tr.symbol || '?'}: ${tw.reason}`);
+            }
+          }
+          if (anyTrip) {
+            const nowMs = Date.now();
+            if (nowMs - _fastExitLastTrip >= FAST_EXIT_TRIP_COOLDOWN_MS) {
+              if (feLane === 'enforce') {
+                _fastExitLastTrip = nowMs;
+                try { await onAutoTradeDeepTick(); } catch (e) { console.error('[fast-exit] early close lane failed:', e?.message || e); }
+              } else {
+                // shadow: observe only — the 30s lane still acts; this is the
+                // evidence that shows the 3s lane COULD have cut earlier.
+                console.log(`[fast-exit:shadow] would trip NOW (fresh 3s LTP): ${tripReasons.join(' | ')} — flip fastExitLane to enforce to cut in ~3s`);
+              }
             }
           }
         }

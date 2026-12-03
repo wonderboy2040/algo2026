@@ -96,6 +96,7 @@ import {
 import {
   normalizeGuardMode, evaluateEntryGuards, evaluateReversalGuardV2,
   evaluateRunnerAfterTp2, evaluateStallExit, buildScoreCalibration,
+  evaluateAdverseProtectiveExit, classifyPullbackVsReversal,
 } from './tradeGuards.js';
 // v21.29.0 [R11 VALIDATION HARNESS] — shadow evidence + acceptance gates.
 import { recordShadowDecision, shadowHarnessView } from './shadowHarness.js';
@@ -470,6 +471,36 @@ export const MTF_AUTO_DEFAULTS = {
   stallExit: 'off',
   stallExitMin: 45,
   stallExitMinPeakR: 0.25,
+  // v21.46.x [ADVERSE-PROTECTIVE EXIT] — cuts a red trade (peakR<1.0, no
+  // profit to lock) EARLY at a bounded loss when a confirmed contra-signal
+  // (RV2 tier / board-flip) is present, instead of riding to the far −1R
+  // stop. SHADOW by default (logs `wouldExit`, acts on nothing) — flip to
+  // `enforce` to act, `off` to disable. Bounded + additive: the exchange
+  // stop is still the backstop; it only ever cuts EARLIER, never loosens.
+  adverseProtectiveExit: 'shadow',
+  adverseProtectiveThresholdR: -0.35,
+  adverseProtectiveFloorR: -1.0,
+  adverseProtectivePeakRMax: 1.0,
+  // v21.46.x [FAST-EXIT TRIPWIRE] — closes the 3s-vs-30s desync: on the 3s
+  // SL-trail lane, DETECT an already-approved exit condition (reversal-guard-
+  // close / reversal profit-book / APX) on the fresh LTP and kick the existing
+  // tested close lane EARLY instead of waiting for the 30s board-recheck.
+  // Reuses the same conditions the slow lane approves — no new risk logic,
+  // just an earlier detect. SHADOW default (logs `wouldExit`, no early close)
+  // — flip to `enforce` to cut reversals in ~3s. The close still runs through
+  // the normal path (live-close verdict-check + dedup + reverse entry).
+  fastExitLane: 'shadow',
+  // v21.46.x [PULLBACK-vs-REVERSAL DISCRIMINATOR] — the advance-level fix
+  // for the flip-churn: only a structurally-CONFIRMED reversal (1d+4h HTF
+  // against / pakka opposing fused score >= 65 / dual-TF agreement) drives
+  // flip-reverse + minimal-loss + APX. A single-TF pullback flick is HELD,
+  // and the SL trail manages it — the engine no longer flip-reverses a still-
+  // valid trade on a dip. ENFORCE = the protection is active (bug fixed).
+  // SHADOW = log the classification but keep legacy acting. OFF = pure legacy.
+  // Holding a pullback is strictly SAFER than cutting it, so ENFORCE is the
+  // safe default (never removes the SL-trail backstop; only stops bad cuts).
+  pullbackReversalGate: 'enforce',
+  pullbackReversalMinScore: 65,
   // v21.37.0 [SIGNAL-FIDELITY GATE] — evidence-driven pre-entry filter built
   // from 178 live-ish resolved ledger rows (directionVerified + score ≥75 +
   // triggerFired, 2.8 days):
@@ -820,6 +851,14 @@ function _sanitizeCfg(cfg) {
   out.scoreCalibration = normalizeGuardMode(cfg.scoreCalibration, 'off');
   out.runnerAfterTp2 = normalizeGuardMode(cfg.runnerAfterTp2, 'off');
   out.stallExit = normalizeGuardMode(cfg.stallExit, 'off');
+  // v21.46.x [ADVERSE-PROTECTIVE EXIT] — shadow default (observe, don't act).
+  out.adverseProtectiveExit = normalizeGuardMode(cfg.adverseProtectiveExit, 'shadow');
+  // v21.46.x [FAST-EXIT TRIPWIRE] — shadow default (detect-only, no early close).
+  out.fastExitLane = normalizeGuardMode(cfg.fastExitLane, 'shadow');
+  // v21.46.x [PULLBACK-vs-REVERSAL DISCRIMINATOR] — ENFORCE default (the
+  // protection is on; holding a pullback is strictly safer than cutting it).
+  out.pullbackReversalGate = normalizeGuardMode(cfg.pullbackReversalGate, 'enforce');
+  out.pullbackReversalMinScore = clampN(cfg.pullbackReversalMinScore, 50, 95, 65);
   // v21.35.4 [PRE-TRADE HIGHER-PROFIT GATES] — v21.36.3: ENFORCE default.
   // Explicit operator values (shadow/off/enforce) are always honored; an
   // unknown/legacy value now falls back to the enforce default (the live
@@ -1688,6 +1727,13 @@ export function clusterGuardMode() { return _guardMode('clusterGuard', 'CLUSTER_
 export function scoreCalibrationMode() { return _guardMode('scoreCalibration', 'SCORE_CALIBRATION', 'off'); }
 export function runnerAfterTp2Mode() { return _guardMode('runnerAfterTp2', 'RUNNER_AFTER_TP2', 'off'); }
 export function stallExitMode() { return _guardMode('stallExit', 'STALL_EXIT', 'off'); }
+// v21.46.x [ADVERSE-PROTECTIVE EXIT] — SHADOW default (observe `wouldExit`).
+export function adverseProtectiveExitMode() { return _guardMode('adverseProtectiveExit', 'ADVERSE_PROTECTIVE_EXIT', 'shadow'); }
+// v21.46.x [FAST-EXIT TRIPWIRE] — SHADOW default (detect-only).
+export function fastExitLaneMode() { return _guardMode('fastExitLane', 'FAST_EXIT_LANE', 'shadow'); }
+// v21.46.x [PULLBACK-vs-REVERSAL DISCRIMINATOR] — ENFORCE default (bug fix
+// stays on; hold a pullback, only cut a structurally-confirmed reversal).
+export function pullbackReversalGateMode() { return _guardMode('pullbackReversalGate', 'PULLBACK_REVERSAL_GATE', 'enforce'); }
 export function entryTimingGuardMode() { return _guardMode('entryTimingGuard', 'ENTRY_TIMING_GUARD', 'enforce'); }
 // v21.35.4 — pre-trade higher-profit gates. v21.36.3: ENFORCE default (live
 // recheck decision — weak/late entries were the user-visible "against-signal"
@@ -3752,7 +3798,14 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
       return null;
     }
 
-    const leverage = isSim ? 1 : riskCaps.effectiveLeverage;
+    // v21.46.x [FLIP-REVERSE LEVERAGE PARITY]: a stop-reversal re-entry must
+    // ride the SAME per-symbol leverage map as the initial entry (main path
+    // 5164) — BTC/ETH 20x, XAU 50x, XAG 25x. Previously this path used only
+    // the wallet-tier (10x/5x), so a 20x/50x entry was reversed into a much
+    // smaller-notional position the monitor/journal never expected. Non-core
+    // symbols return null → wallet-tier fallback (unchanged behaviour).
+    const flipSymLev = isSim ? null : symbolLeverageFor(cfg, sym);
+    const leverage = isSim ? 1 : (flipSymLev != null ? flipSymLev : riskCaps.effectiveLeverage);
     const w95 = computeWallet95Deployment({ walletINR: effectiveWalletINR, leverage, fxRate, deployPct: riskCaps.effectiveWalletDeployPct, cfg });
     const feeBePrice = feeBreakevenFloor({ entry, side, market: execMarket });
 
@@ -3795,6 +3848,16 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
     const wantLiveOrder = !isSim && priorWasLive
       && (cfg.executionMode === 'live' || Boolean(siteLiveForDesk(p, b.market) && cfg.autoSyncSiteLive !== false));
     if (wantLiveOrder) {
+      // v21.46.x [CONFIG-GEN FENCE] (flip-reverse): same as the main entry
+      // path — if the config was re-saved since this tick snapshotted it,
+      // abort the live reverse dispatch (a live→paper save must not still
+      // fire a live order). Only-ever-stops guard.
+      if (loadMtfAutoConfig() !== cfg) {
+        _voidRollbackPaperTrade(paper, res, p.quotes);
+        out.skipped.push(`${sym}: config re-saved mid-tick — flip-reverse live dispatch aborted`);
+        _logEvent('flip-skip', `⚠ UC FLIP-REVERSE ${sym}: config generation changed mid-tick — live reverse aborted (fence)`);
+        return null;
+      }
       if (typeof p.liveExecute !== 'function') {
         _voidRollbackPaperTrade(paper, res, p.quotes);
         _stampLiveAttemptFailure(sym, 'flip-reverse: live handler unavailable', now);
@@ -4041,6 +4104,26 @@ export async function mtfAutoTick(p = {}) {
         ...(mktBoard?.equitySimRows || []),
       ];
       let boardRow = allBoardRows.find(r => normalizeLinkSymbol(r?.symbol, b.market) === b.symbol);
+      // v21.46.x [LIVE-LTP OPEN-TRADE RE-ANCHOR]: the open-trade quote (same
+      // liveFeed/USDT tick the card price reads) is now fetched BEFORE the row
+      // build and passed as `liveLtp`, so the plan + reversal/exit signal
+      // re-anchor to the LIVE price. Previously this buildDualRow call passed
+      // no liveLtp → the open position's direction/entry/SL/TP recomputed off
+      // the STALE cached close (up to the 2-min 5m candle cache), while the
+      // card showed the live tick — that gap is exactly the "opposite / late
+      // signal, extra SL hits" the board-vs-live disconnect. The closed-bar
+      // trigger confirmation (v21.28.0 F1 anti-repaint) is unchanged; only the
+      // price the plan is anchored to becomes live.
+      const liveTickNow = (() => {
+        if (b.ccy === 'USDT' && p.usdtQuotes) {
+          const u = p.usdtQuotes instanceof Map ? p.usdtQuotes.get(b.symbol) : p.usdtQuotes[b.symbol];
+          if (Number(u) > 0) return Number(u);
+        }
+        const qObj = p.quotes?.[`${b.execMarket || b.market}|${b.symbol}`] ?? (b.ccy === 'USDT' ? null : p.quotes?.[b.symbol]);
+        const qPrice = typeof qObj === 'object' ? Number(qObj?.price ?? qObj?.ltp) : Number(qObj);
+        if (Number(qPrice) > 0) return qPrice;
+        return null;
+      })();
       // [TOP-6 FLIP-BLINDSPOT] Top-6 rotation ke baad 120s snapshot expire ho
       // jata tha — open trade ka symbol board se bahar reh jaye to opposite
       // signal kabhi evaluate hi nahi hota tha. Open trade ke liye fresh row
@@ -4054,6 +4137,7 @@ export async function mtfAutoTick(p = {}) {
             modeId: String(b.mode || cfg.mode || 'INTRADAY').toUpperCase(),
             holdMin: b.holdMin || cfg.holdMin || null,
             fx: p.fx ?? cfg.inrPerUsdt,
+            liveLtp: liveTickNow,
           });
           if (fresh?.ok) boardRow = fresh;
         } catch { /* non-fatal — snapshot fallback below */ }
@@ -4088,6 +4172,19 @@ export async function mtfAutoTick(p = {}) {
           || (effRow.context?.dir != null && ((b.side === 'LONG' && effRow.context.dir < 0 && effRow.triggerDir < 0) || (b.side === 'SHORT' && effRow.context.dir > 0 && effRow.triggerDir > 0)))
         )
       );
+      // v21.46.x [PULLBACK-vs-REVERSAL DISCRIMINATOR] — the ACTING flip signal.
+      // `revByRow` only means "the board flicked against for now". On ENFORCE
+      // (the default) we require a STRUCTURALLY-CONFIRMED reversal (HTF against
+      // / pakka opposing fused score>=65 / dual-TF agreement) before flip-
+      // reversing, minimal-loss-exiting, or adverse-cutting. A weak flick (a
+      // normal pullback) is HELD — the SL trail manages it — so the engine
+      // stops flip-reversing a still-valid trade on every dip (the churn that
+      // produced repeated UC_FLIP / ADVERSE_PROTECTIVE loss exits at peakR~0).
+      const _pbCls = classifyPullbackVsReversal({ side: b.side, boardRow: effRow, minPakkaScore: Number(cfg.pullbackReversalMinScore) || 65 });
+      const flipConfirmed = (pullbackReversalGateMode() === 'enforce') ? _pbCls.confirmed : revByRow;
+      if (_pbCls.verdict === 'PULLBACK') {
+        _logEvent('pullback-held', `🛡 PULLBACK HELD ${b.symbol} ${b.side} — board flicked ${oppSide} but not a confirmed reversal (score ${effRow?.superScore ?? '—'} · HTF ${effRow?.htfBias ?? '—'}) — holding, SL trail manages it (gate=${pullbackReversalGateMode()})`);
+      }
 
       const effectiveCurSl = (() => {
         const s1 = Number(b.trailedStopLoss ?? b.stopLoss) || 0;
@@ -4323,7 +4420,12 @@ export async function mtfAutoTick(p = {}) {
       // fee-guard HOLD nahi — MINIMAL-LOSS protective exit + turant reverse entry.
       // "Thoda pullback" (board same-side) kabhi flip nahi hota — pullback trades
       // SL-trail/vol-adaptive profile ke saath SAFALTA se chalte hain (TP1/TP2 tak).
-      const ucFlipConfirmed = revByRow;
+      // v21.46.x [PULLBACK-vs-REVERSAL GATE]: the loss-side flip + APX exits
+      // now key off `flipConfirmed` (structurally-confirmed reversal), NOT the
+      // raw flick `revByRow` — so a pullback holds the trade instead of being
+      // flip-reversed / adverse-cut. revByRow still feeds revEval (profit-book)
+      // and the deep monitor's reversal telemetry.
+      const ucFlipConfirmed = flipConfirmed;
       const ucFlipAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? UC_FLIP_MIN_AGE_MS_LIVE : UC_FLIP_MIN_AGE_MS_PAPER);
       const ucFlipProtectiveExit = Boolean(
         ucFlipConfirmed
@@ -4332,7 +4434,36 @@ export async function mtfAutoTick(p = {}) {
         && !deepEval.tp2Hit
         && !shouldExitByReversalOrTrail
       );
-      const shouldExitNow = shouldExitByReversalOrTrail || ucFlipProtectiveExit;
+      // v21.46.x [ADVERSE-PROTECTIVE EXIT] — a red trade (peakR < 1.0, so the
+      // no-loss trail has nothing to lock) that now shows a CONFIRMED
+      // contra-signal (RV2 tier ≥ 1 / board-flip) is cut at a bounded loss
+      // instead of bleeding to the far −1R stop. Shadow default: `wouldExit`
+      // is logged as evidence, no close. Enforce: folds into shouldExitNow and
+      // reuses the live-close verdict-check + 90s grace below. Only-ever-cuts-
+      // earlier — the exchange stop stays the backstop; it never loosens risk.
+      const apx = evaluateAdverseProtectiveExit({
+        mode: adverseProtectiveExitMode(),
+        side: b.side,
+        currentR: deepEval.currentR,
+        peakR: deepEval.peakR,
+        contraTier: deepEval.reversalGuardV2?.tier ?? 0,
+        contraReason: deepEval.reversalGuardV2?.reason ?? null,
+        // v21.46.x: gate the board-flip contra-signal on a CONFIRMED reversal,
+        // so a pullback flicker can't trigger the adverse cut. The RV2
+        // contraTier path above is independent (closed-candle structure).
+        boardFlipped: flipConfirmed,
+        tp2Hit: deepEval.tp2Hit,
+        adverseThresholdR: Number(cfg.adverseProtectiveThresholdR ?? -0.35),
+        adverseFloorR: Number(cfg.adverseProtectiveFloorR ?? -1.0),
+        peakRMax: Number(cfg.adverseProtectivePeakRMax ?? 1.0),
+      });
+      // Respect the same 90s live grace as the reversal/trail path: never
+      // software-cut a freshly-opened LIVE position in its first 90s.
+      const adverseProtectiveExit = apx.shouldExit && (isLivePos ? allowLiveExitAfterGrace : true);
+      if (apx.wouldExit && adverseProtectiveExitMode() === 'shadow' && !adverseProtectiveExit) {
+        _logEvent('apx-shadow', `🛡️ ADVERSE-PROTECTIVE SHADOW ${b.symbol} ${b.side} @ ${rawQuote} (${deepEval.currentR}R · ${apx.reason}) — would cut now at a bounded loss; flip adverseProtectiveExit to enforce to act`);
+      }
+      const shouldExitNow = shouldExitByReversalOrTrail || ucFlipProtectiveExit || adverseProtectiveExit;
 
       if (shouldExitNow) {
         // v21.23.10 [LIVE-CLOSE-VERDICT]: exchange close ka verdict CHECK hota
@@ -4368,7 +4499,9 @@ export async function mtfAutoTick(p = {}) {
         }
         const closeReason = ucFlipProtectiveExit
           ? 'UC_FLIP_MINIMAL_LOSS_EXIT'
-          : (revEval?.shouldExit ? revEval.stage : (deepEval.exitReason || 'DEEP_MONITOR_PROFIT_BOOK'));
+          : adverseProtectiveExit
+            ? 'ADVERSE_PROTECTIVE_LOSS_EXIT'
+            : (revEval?.shouldExit ? revEval.stage : (deepEval.exitReason || 'DEEP_MONITOR_PROFIT_BOOK'));
         const r = paper.closePaperTrade(b.paperId, {
           ...(p.quotes || {}),
           [b.symbol]: { price: rawQuote },
@@ -5733,6 +5866,20 @@ export async function mtfAutoTick(p = {}) {
       let finalT1 = t1;
       let finalT2 = t2;
       if (wantLiveOrder) {
+        // v21.46.x [CONFIG-GEN FENCE]: this tick snapshotted `cfg` at start
+        // (line ~3954). A live→paper save POSTed mid-tick replaces the
+        // in-memory config object; if the config was re-saved since this
+        // tick's snapshot, ABORT the live dispatch for this candidate —
+        // never fire a live order the operator just pulled. Only-ever-stops
+        // guard: a mid-tick save can't ADD live orders, so this only ever
+        // prevents a dispatch, never creates one. The next tick re-reads and
+        // re-evaluates cleanly.
+        if (loadMtfAutoConfig() !== cfg) {
+          _voidRollbackPaperTrade(paper, res, p.quotes);
+          out.skipped.push(`${sym}: config re-saved mid-tick — live dispatch aborted (live/paper may have changed; next tick re-evaluates)`);
+          _logEvent('live-skip', `⚠ ${sym}: config generation changed mid-tick — live order aborted (fence)`);
+          continue;
+        }
         if (typeof p.liveExecute !== 'function') {
           _voidRollbackPaperTrade(paper, res, p.quotes);
           _stampLiveAttemptFailure(sym, 'live execution handler unavailable', now);
@@ -6654,6 +6801,15 @@ export async function mtfAutoSuperAgentManage(input = {}) {
       || (effRow.context?.dir != null && ((side === 'LONG' && effRow.context.dir < 0 && effRow.triggerDir < 0) || (side === 'SHORT' && effRow.context.dir > 0 && effRow.triggerDir > 0)))
     )
   );
+  // v21.46.x [PULLBACK-vs-REVERSAL GATE] (super-agent lane): the loss-side
+  // flip / minimal-loss / adverse exits key off `flipConfirmed` (structurally-
+  // confirmed reversal), not the raw flick `revByRow` — so a pullback holds
+  // the trade instead of being flip-reversed on a dip.
+  const _pbClsSA = classifyPullbackVsReversal({ side, boardRow: effRow, minPakkaScore: Number(cfg.pullbackReversalMinScore) || 65 });
+  const flipConfirmed = (pullbackReversalGateMode() === 'enforce') ? _pbClsSA.confirmed : revByRow;
+  if (_pbClsSA.verdict === 'PULLBACK') {
+    _logEvent('pullback-held', `🛡 PULLBACK HELD ${b.symbol} ${side} — board flicked ${oppSide} but not a confirmed reversal (score ${effRow?.superScore ?? '—'} · HTF ${effRow?.htfBias ?? '—'}) — holding, SL trail manages it (super-agent lane, gate=${pullbackReversalGateMode()})`);
+  }
 
   const tickAgeMs = Number(input.tickAgeMs);
   const tickFresh = !(Number.isFinite(tickAgeMs) && tickAgeMs > 5_000);
@@ -6724,7 +6880,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   b.superAgentVelocityAdverse = Boolean(input.velocityAdverse);
   b.superAgentTrendPct = Number.isFinite(Number(input.trendPct)) ? Number(input.trendPct) : 0;
   b.superAgentTrendAdverse = input.trendAdverse === true;
-  b.superAgentAdverseConfirmed = Boolean(revByRow || input.velocityAdverse);
+  b.superAgentAdverseConfirmed = Boolean(flipConfirmed || input.velocityAdverse);
   b.superAgentMinLossR = clampN(cfg.superAgentMinLossR, -0.90, -0.10, -0.35);
 
   // ---- TP1 partial: book it on THIS tick (no 3s sweep wait) ----
@@ -6834,7 +6990,9 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   );
 
   const ucFlipAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? UC_FLIP_MIN_AGE_MS_LIVE : UC_FLIP_MIN_AGE_MS_PAPER);
-  const ucFlipConfirmed = revByRow;
+  // v21.46.x [PULLBACK-vs-REVERSAL GATE]: loss-side flip/minimal-loss keys off
+  // `flipConfirmed` (structurally-confirmed reversal), not the raw flick.
+  const ucFlipConfirmed = flipConfirmed;
   const ucFlipProtectiveExit = Boolean(
     ucFlipConfirmed
     && cfg.ucFlipReverse !== false

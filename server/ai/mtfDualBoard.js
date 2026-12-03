@@ -68,6 +68,9 @@ import { feeBreakevenFloor, defaultRoundTripFeePct } from '../exec/sizing.js';
 // SL logic, risk caps, position caps, direction certificate untouched.
 import { getSymbolProfile, profileEntryBoost, optimizeTpTargets } from './symbolProfiles.js';
 import { fetchFuturesPrices } from './futures.js';
+// v21.46.x [WS-BOOK-FIRST LIVE PRICE] — the live WS book is the SAME source
+// the card/SSE price reads (cxBookState, ~1/sec). A leaf module, no cycle.
+import { futBookSnapshot } from './cxBookState.js';
 import { resolveDirection, checkDirectionLock } from './directionLock.js';
 import { classifyRowRegime } from './mtfRegime.js';
 // v21.25.0 DIRECTION CERTIFICATE — one strict shared contract for signal side
@@ -1500,6 +1503,50 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
     const ageBlocker = `main AI-BOARD signal sirf ${Math.max(0, Math.round(row.mainSignalAgeMs / 60_000))}m old - stability confirm pending`;
     row.autoBlockers = Array.from(new Set([...(row.autoBlockers || []), ageBlocker]));
   }
+  // v21.46.x [LIVE-AGAINST ENTRY GATE] — the trigger confirmation is a stable
+  // CLOSED-bar read (anti-repaint, up to 5m old by design), but the card price
+  // is SSE-live. If the LIVE tick has already moved AGAINST the confirming side
+  // by a meaningful fraction of the risk, this is a LATE/chase setup: the move
+  // the board confirms has partly happened and started back — entering now has
+  // the high-SL-hit probability the operator reported ("board old, card live,
+  // signal opposite / late, extra SL hits"). We measure the against-move against
+  // the CONFIRMING closed-bar entry (the anti-repaint anchor), NOT the live-
+  // anchored plan entry (which would read ~0 by construction).
+  // SHADOW by default: exposes `liveAgainst` evidence on the row + a driver; it
+  // only TIGHTENS auto-eligibility when flipped to enforce. Never loosens.
+  {
+    const gateMode = String(process.env.MTF_LIVE_AGAINST_GATE || 'shadow').trim().toLowerCase();
+    const threshR = Number(process.env.MTF_LIVE_AGAINST_THRESH_R) > 0
+      ? Number(process.env.MTF_LIVE_AGAINST_THRESH_R) : 0.20;
+    const refEntry = Number(closedSnap?.entry ?? plan?.plan?.entry) || 0;
+    const refSl = Number(closedSnap?.stopLoss ?? plan?.plan?.stopLoss) || 0;
+    const risk = Math.abs(refEntry - refSl);
+    const live = Number(effectiveLiveLtp) || 0;
+    const dir = fuse.side;
+    const againstR = (dir === 'LONG' || dir === 'SHORT') && refEntry > 0 && risk > 0 && live > 0
+      ? (dir === 'LONG' ? (refEntry - live) : (live - refEntry)) / risk
+      : 0;
+    const liveAgainst = againstR >= threshR;
+    row.liveAgainst = liveAgainst;
+    row.liveAgainstPct = +Math.max(0, againstR).toFixed(3);
+    row.liveAgainstGate = gateMode === 'enforce' ? 'enforce' : 'shadow';
+    if (liveAgainst && gateMode === 'enforce') {
+      // enforce: TIGHTEN auto-eligibility — never loosen. The late/chase entry
+      // is blocked; the UI shows the exact reason.
+      row.autoEligible = false;
+      row.autoBlockers = Array.from(new Set([
+        ...(row.autoBlockers || []),
+        `live tick already ${againstR.toFixed(2)}R against the ${dir} setup (≥${threshR}R) — late/chase, would hit SL (live-against gate, enforce)`,
+      ]));
+    } else if (liveAgainst) {
+      // shadow: surface as a visible autoBlocker reason (UI shows it) but do
+      // NOT flip autoEligible — this is observation-only, no behavior change.
+      row.autoBlockers = Array.from(new Set([
+        ...(row.autoBlockers || []),
+        `⚠ live-against ${againstR.toFixed(2)}R vs ${dir} setup (≥${threshR}R) — late/chase risk (SHADOW: not blocking; MTF_LIVE_AGAINST_GATE=enforce to block)`,
+      ]));
+    }
+  }
   ROW_CACHE.set(key, { at: Date.now(), row });
   while (ROW_CACHE.size > ROW_CACHE_MAX) {
     const k = ROW_CACHE.keys().next().value;
@@ -1749,13 +1796,36 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   const livePriceBySym = new Map();
   if (typeof candlesFor !== 'function') {
     try {
-      const fpx = await fetchFuturesPrices({ maxAgeMs: fresh ? 700 : 1200 });
-      const fpxRows = Array.isArray(fpx) ? fpx : (fpx?.rows || []);
-      for (const row of fpxRows) {
-        const symKey = String(row?.base || row?.symbol || '').toUpperCase();
-        const px = Number(row?.last ?? row?.ltp ?? row?.mark);
-        if (symKey && px > 0) {
-          livePriceBySym.set(symKey, px);
+      // v21.46.x [WS-BOOK-FIRST LIVE PRICE]: the live WS book (cxBookState)
+      // is the SAME ~1/sec CoinDCX feed the card / SSE price reads — and the
+      // SAME source the candle overlay's forming bar uses (cxWsCandles._futTick).
+      // It is FRESHER than fetchFuturesPrices, which serves CoinDCX REST
+      // (internally ~20s-cached) whenever REST is up. So the board's row `ltp`
+      // (card price + entry anchor) is now SEEDed from the live WS book; REST
+      // only gap-fills symbols the book has no fresh row for (a quiet pair
+      // still contributes its last traded price — the book's heartbeat keeps
+      // `at` fresh). Headless (no client driving the socket → empty book)
+      // falls back to REST wholesale, so the board is never left without a
+      // price. This closes the "board price trails the live CoinDCX price"
+      // gap: both now come from the same live feed.
+      const book = futBookSnapshot(60_000);
+      for (const [pair, bRow] of book.entries()) {
+        const symKey = String(bRow?.base || pair).toUpperCase();
+        const px = Number(bRow?.last);
+        if (symKey && px > 0) livePriceBySym.set(symKey, px);
+      }
+      // Per-symbol REST gap-fill: only for symbols the live book didn't cover.
+      // When the book is populated (site open) this is a no-op for the fresh
+      // symbols, so the board never rides the laggier REST price; when the
+      // book is empty (headless) it fills everything exactly as before.
+      if (livePriceBySym.size === 0 || book.size < targetPool.length) {
+        const fpx = await fetchFuturesPrices({ maxAgeMs: fresh ? 700 : 1200 });
+        const fpxRows = Array.isArray(fpx) ? fpx : (fpx?.rows || []);
+        for (const row of fpxRows) {
+          const symKey = String(row?.base || row?.symbol || '').toUpperCase();
+          if (symKey && livePriceBySym.has(symKey)) continue; // live WS wins
+          const px = Number(row?.last ?? row?.ltp ?? row?.mark);
+          if (symKey && px > 0) livePriceBySym.set(symKey, px);
         }
       }
     } catch { /* non-fatal */ }

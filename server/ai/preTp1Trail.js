@@ -30,11 +30,16 @@ export const PRE_TP1_TRAIL_MODES = Object.freeze(['enforce', 'shadow', 'off']);
 // before the fee-protected floor is locked; givebackR is the distance kept
 // behind the favourable peak; bufferR is the profit cushion above the exact
 // fee-breakeven level.
+// v21.46.x [WIDER PRE-TP1 TRAIL] (user: "beech beech pullback me SL hit
+// hota hai, highest profit book karo"): the pre-TP1 giveback room is widened
+// across all classes so a NORMAL dip no longer stops the runner out — the
+// fee+buffer floor still holds, so the stop can never turn a profit into a
+// loss. armR / bufferR unchanged.
 export const PRE_TP1_VOL_PROFILE = Object.freeze({
-  LOW: Object.freeze({ armR: 0.30, givebackR: 0.30, bufferR: 0.06 }),
-  NORMAL: Object.freeze({ armR: 0.38, givebackR: 0.42, bufferR: 0.10 }),
-  HIGH: Object.freeze({ armR: 0.50, givebackR: 0.60, bufferR: 0.16 }),
-  EXTREME: Object.freeze({ armR: 0.65, givebackR: 0.80, bufferR: 0.22 }),
+  LOW: Object.freeze({ armR: 0.30, givebackR: 0.45, bufferR: 0.06 }),
+  NORMAL: Object.freeze({ armR: 0.38, givebackR: 0.55, bufferR: 0.10 }),
+  HIGH: Object.freeze({ armR: 0.50, givebackR: 0.75, bufferR: 0.16 }),
+  EXTREME: Object.freeze({ armR: 0.65, givebackR: 1.00, bufferR: 0.22 }),
 });
 
 const MOMENTUM_FACTOR = Object.freeze({
@@ -68,11 +73,16 @@ const STRONG_ADVERSE_TREND_PCT = -0.02;
 
 /** [minPeakR, lockPct] steps — peak >= minPeakR (after vol/momentum shift)
  *  par peak-move ka lockPct × VOL_LOCK_SCALE × vol/momentum-gated lock hota
- *  hai. Monotone: higher step = higher %. */
+ *  hai. Monotone: higher step = higher %.
+ *  v21.46.x [WIDER PRE-TP1 TRAIL]: the EARLY steps (≤1.0R, the band where a
+ *  normal dip stops the runner out) are softened so the no-loss floor rises
+ *  more slowly and the trade gets room through routine pullbacks. The
+ *  1.5R+ RUNNER-LOCK steps (80/85/90) are UNCHANGED — a big move still books
+ *  near TP1/TP2. The fee+buffer floor always holds, so it stays no-loss. */
 const PROGRESSIVE_LOCK_STEPS = Object.freeze([
-  Object.freeze({ minPeakR: 0.45, lockPct: 0.40 }),
-  Object.freeze({ minPeakR: 0.70, lockPct: 0.55 }),
-  Object.freeze({ minPeakR: 1.00, lockPct: 0.70 }),
+  Object.freeze({ minPeakR: 0.45, lockPct: 0.30 }),
+  Object.freeze({ minPeakR: 0.70, lockPct: 0.45 }),
+  Object.freeze({ minPeakR: 1.00, lockPct: 0.60 }),
   // v21.35.5 [RUNNER-LOCK]: runner TP1/TP2 ki taraf bade hi — 1.5R+ se 80%,
   // 2.0R+ se 85%, 3.0R+ se 90% lock. High-vol HIGH/EXTREME ke liye
   // LOCK_VOL_SCALE se smooth chhota (whipsaw-safe) par monotonically

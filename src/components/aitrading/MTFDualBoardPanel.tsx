@@ -426,7 +426,13 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     const core4 = market === 'CRYPTO' ? ['BTC', 'ETH', 'XAU', 'XAG'] : [];
     // SORT so a re-rank (same set, new order) does not tear down the socket
     // (the exact churn v18.5 fixed in useCxLivePrices).
-    return [...new Set([...syms, ...core4])].sort().slice(0, 24).join(',');
+    // v21.46.x CORE-SAFE CUT: the non-core symbols are capped to 24 but the
+    // 4 core symbols are ALWAYS kept — a board cap raised past 24 rows would
+    // otherwise let a core-4 symbol sort into the tail and silently drop off
+    // the fast SSE watch (breaking the "core-4 always realtime" contract).
+    const isCore4 = (s: string) => core4.includes(s);
+    const nonCore = [...new Set(syms)].filter(s => !isCore4(s)).slice(0, 24);
+    return [...new Set([...nonCore, ...core4])].sort().join(',');
   }, [deskFilter, rows, metalsRows, equitySimRows, market]);
 
   useEffect(() => {
@@ -1355,8 +1361,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                   </span>
                 )}
               </div>
-              <span className="text-[9px] font-mono text-slate-400">
-                ⚡ 3s Ultra-Fast Auto SL Trail + Live Direction Follow-Through Verification
+              <span className="text-[9px] font-mono text-slate-400" title="SL-trail = 3s fast loop (exchange SL re-sync ~4.5s). Reversal / adverse-protective / flip exit DECISIONS run on the 30s board-recheck lane.">
+                ⚡ 3s Auto SL Trail · 30s board exit-decision lane (reversal / APX / flip)
               </span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
