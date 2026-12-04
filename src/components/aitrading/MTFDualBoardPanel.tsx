@@ -388,6 +388,48 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     }
   }, [notify]);
 
+  // v21.47.3 [MANUAL EXIT LEVERS] — one-shot config flips for the three
+  // manual-decision levers the operator wants ON/OFF control over in LIVE
+  // trading: the SL-trail guard (preTp1Trail), the adverse-protective loss
+  // exit, and the UC flip-reverse minimal-loss exit. Each reads its live
+  // state off the status object and flips via the config API (server-side
+  // sanitizer owns the normalization — no restart needed).
+  const toggleGuard = useCallback(async (key: 'preTp1Trail' | 'adverseProtectiveExit', next: string) => {
+    setBusy(true);
+    try {
+      const res = await updateMtfAutoConfigApi({ [key]: next } as Record<string, string>);
+      setBusy(false);
+      if (res.ok) {
+        applyAutoStatus(res.status);
+        void loadAuto();
+        notify(true, `${key === 'preTp1Trail' ? 'SL-TRAIL' : 'ADVERSE-PROTECTIVE EXIT'} ${next.toUpperCase()}`);
+      } else {
+        notify(false, `${key} toggle fail — ${res.error}`);
+      }
+    } catch (e) {
+      setBusy(false);
+      notify(false, `${key} toggle error — ${(e as Error)?.message || e}`);
+    }
+  }, [notify, applyAutoStatus, loadAuto]);
+
+  const toggleUcFlip = useCallback(async (next: boolean) => {
+    setBusy(true);
+    try {
+      const res = await updateMtfAutoConfigApi({ ucFlipReverse: next });
+      setBusy(false);
+      if (res.ok) {
+        applyAutoStatus(res.status);
+        void loadAuto();
+        notify(true, `UC-FLIP MINIMAL-LOSS EXIT ${next ? 'ON' : 'OFF'}`);
+      } else {
+        notify(false, `ucFlipReverse toggle fail — ${res.error}`);
+      }
+    } catch (e) {
+      setBusy(false);
+      notify(false, `ucFlipReverse toggle error — ${(e as Error)?.message || e}`);
+    }
+  }, [notify, applyAutoStatus, loadAuto]);
+
   const { wallet: liveWallet } = useWalletPoll();
   const counts = board?.counts;
   const rows = useMemo(() => board?.rows || [], [board?.rows]);
@@ -1265,6 +1307,50 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                 : 'Sniper entry OFF — entry 60s mtf-auto tick cycle se hi hoga'}>
               🎯 {sniper?.running ? 'SNIPER ON' : 'SNIPER OFF'}
               {sniper?.pending ? <span className="ml-1 text-[9px] opacity-80">({sniper.pending} pending)</span> : null}
+            </button>
+            {/* v21.47.3 [MANUAL EXIT LEVERS] — 3 ON/OFF toggles so the operator
+                can take manual decisions on the loss-side exits in LIVE: SL-trail
+                (no-loss pre-TP1 guard), ADVERSE-PROTECTIVE loss cut, and UC-FLIP
+                minimal-loss exit. Each flips its config key; OFF lets the trade
+                ride to its SL instead of the guarded early-exit. */}
+            <button
+              type="button"
+              data-testid="mtf-sltrail-toggle"
+              disabled={busy}
+              onClick={() => void toggleGuard('preTp1Trail', preTp1Mode === 'enforce' ? 'off' : 'enforce')}
+              className={`px-3 py-2 rounded-xl text-[11px] font-black tracking-wider border transition-all flex items-center gap-1 shadow-md ${
+                preTp1Mode === 'enforce'
+                  ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
+                  : 'border-slate-500/50 bg-slate-700/40 text-slate-300'
+              } disabled:opacity-50`}
+              title="SL-TRAIL (pre-TP1 no-loss guard) — ON: green trades lock to fee-breakeven. OFF: trade rides to its initial SL.">
+              {preTp1Mode === 'enforce' ? '🔒 SL-TRAIL ON' : '🔓 SL-TRAIL OFF'}
+            </button>
+            <button
+              type="button"
+              data-testid="mtf-apx-toggle"
+              disabled={busy}
+              onClick={() => void toggleGuard('adverseProtectiveExit', String(auto?.adverseProtectiveExit || 'shadow') === 'enforce' ? 'shadow' : 'enforce')}
+              className={`px-3 py-2 rounded-xl text-[11px] font-black tracking-wider border transition-all flex items-center gap-1 shadow-md ${
+                String(auto?.adverseProtectiveExit || 'shadow') === 'enforce'
+                  ? 'border-rose-400 bg-rose-500/25 text-rose-100'
+                  : 'border-slate-500/50 bg-slate-700/40 text-slate-300'
+              } disabled:opacity-50`}
+              title="ADVERSE-PROTECTIVE LOSS EXIT — ON (enforce): red+reversing trade cuts at a bounded loss. OFF (shadow): observes only, rides to SL.">
+              {String(auto?.adverseProtectiveExit || 'shadow') === 'enforce' ? '🛡 APX ON' : '⚪ APX OFF'}
+            </button>
+            <button
+              type="button"
+              data-testid="mtf-ucflip-toggle"
+              disabled={busy}
+              onClick={() => void toggleUcFlip(!(auto?.ucFlipReverse !== false))}
+              className={`px-3 py-2 rounded-xl text-[11px] font-black tracking-wider border transition-all flex items-center gap-1 shadow-md ${
+                auto?.ucFlipReverse !== false
+                  ? 'border-violet-400 bg-violet-500/25 text-violet-100'
+                  : 'border-slate-500/50 bg-slate-700/40 text-slate-300'
+              } disabled:opacity-50`}
+              title="UC-FLIP MINIMAL-LOSS EXIT — ON: a confirmed flip closes at minimal loss + reverses. OFF: no flip-reverse (close-only).">
+              {auto?.ucFlipReverse !== false ? '🔁 UC-FLIP ON' : '⚪ UC-FLIP OFF'}
             </button>
             {armed && (
               <button

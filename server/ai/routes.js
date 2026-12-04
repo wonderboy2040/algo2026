@@ -4862,6 +4862,20 @@ export function registerAITradingRoutes(app, deps) {
     notify: sendTelegram,
   });
 
+  // v21.47.3 [SNIPER-ON-AT-START] — the sniper entry engine was only armed on
+  // a manual toggle, so at server start it was OFF even when cfg.sniperMode
+  // was true. Now: if the saved config has sniperMode enabled AND auto-trade
+  // is enabled, arm it at boot so the 24×7 live-tick entry lane is live from
+  // the first tick (both paper + live desks). startSniper() self-gates on
+  // cfg.sniperMode === true, so this is a no-op when sniper is disabled.
+  try {
+    const _bootCfg = loadMtfAutoConfig();
+    if (_bootCfg?.sniperMode === true && mtfAutoEnabled()) {
+      startSniper();
+      console.log(`[sniper] booted ON at server start (sniperMode=true, auto enabled) — live-tick entry lane live from first tick`);
+    }
+  } catch (e) { /* non-fatal — manual toggle still works */ }
+
   // v10.16 SECTION 2: the MANUAL TRADE monitor — 5s LTP sweep + 30s
   // conviction re-vote (cached deep path) + telegram pushes on flip /
   // SL-approach / target-hits / stagnant check-ins. Parks at 60s idle

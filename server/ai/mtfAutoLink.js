@@ -6557,6 +6557,11 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     },
     proExitPolicy: cfg.proExitPolicy !== false,
     preTp1Trail: preTp1TrailMode(),
+    // v21.47.3 [MANUAL EXIT LEVERS] — surface the two loss-side exit guards so
+    // the UI's ON/OFF toggles can read + flip them (adverse-protective cut +
+    // UC flip-reverse minimal-loss exit).
+    adverseProtectiveExit: adverseProtectiveExitMode(),
+    ucFlipReverse: cfg.ucFlipReverse !== false,
     maxOpenPositions: cfg.maxOpenPositions,
     cooldownMin: cfg.cooldownMin,
     desks: cfg.desks,

@@ -1276,6 +1276,10 @@ export interface MtfAutoStatus {
   proExitPolicy?: boolean;
   /** v21.31.0: pre-TP1 no-loss smart trail mode (enforce | shadow | off). */
   preTp1Trail?: string;
+  /** v21.47.3 [MANUAL EXIT LEVERS]: adverse-protective loss exit (enforce | shadow | off). */
+  adverseProtectiveExit?: string;
+  /** v21.47.3 [MANUAL EXIT LEVERS]: UC flip-reverse minimal-loss exit on/off. */
+  ucFlipReverse?: boolean;
   desks?: { india: boolean; crypto: boolean }; timeStopEnabled?: boolean;
   inrPerUsdt?: number; ccyMode?: string;
   executionMode?: 'paper' | 'live';
