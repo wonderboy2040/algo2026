@@ -764,6 +764,8 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
 const ROW_CACHE = new Map(); // key → { at, row }
 const ROW_TTL_MS = 2_000;    // v21.23.13: 2s ultra-fast 24x7 direct price & candle refresh
 const ROW_CACHE_MAX = 200;
+const BOARD_TTL_MS = 2_000;  // board-level cache TTL
+const BOARD_MAX_STALE_MS = 30_000; // v21.47.0: force rebuild if cached board > 30s old
 
 // v21.33.0 [PHASE C F9]: BTC reference closes for relative-strength —
 // per context-TF 10s cache (har row par fetch nahi karte). Custom
@@ -1807,7 +1809,11 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   const key = `${mkt}:${modeId}:${hold}:${minScore}:${entryFloor ?? ''}:${maxRows}:${boardSigs.length}:${sigFp}:${fxTag}`;
   const now = Date.now();
   const hit = _boardCache.get(key);
-  if (hit && !fresh && !force && typeof candlesFor !== 'function' && now - hit.at < BOARD_TTL_MS) return { ...hit.payload, cached: true };
+  // v21.47.0 [STALE-CACHE GUARD]: cache is fresh only within TTL AND within
+  // max-stale bound. A stuck candle source must never silently serve rows
+  // older than BOARD_MAX_STALE_MS (30s) even if the 2s TTL hasn't fired yet.
+  const staleBound = Math.max(BOARD_TTL_MS, BOARD_MAX_STALE_MS);
+  if (hit && !fresh && !force && typeof candlesFor !== 'function' && now - hit.at < staleBound) return { ...hit.payload, cached: true };
 
   // Build candidate pool: ALWAYS use the core liquid universe symbols
   // (DEFAULT_DUAL_SYMBOLS: BTC, ETH, SOL, DOGE, XRP, BNB, SUI, NEAR, AVAX, LINK, ZRO, WLD, XAU, XAG, etc.)
