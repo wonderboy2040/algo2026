@@ -2338,11 +2338,17 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
       'EARLY RADAR = sirf leading/unconfirmed setups (fresh ignition ya trigger fired, PAKKA verify pending). Auto/live buttons radar rows par nahi hote — PAKKA confirm hone par wahi setup main card me promote hota hai.',
     ],
   };
-  _boardCache.set(key, { at: now, payload });
-  while (_boardCache.size > 24) {
-    const k = _boardCache.keys().next().value;
-    if (k === undefined) break;
-    _boardCache.delete(k);
+  // v21.47.0 [STALE-CACHE FIX]: only cache if at least one row has a real
+  // score. A fully-failed rebuild (all rows ok:false) would otherwise cache
+  // with a fresh timestamp and silently serve stale data forever.
+  const viableCount = (payload.rows || []).filter(r => Number(r.superScore) > 0).length;
+  if (viableCount > 0) {
+    _boardCache.set(key, { at: now, payload });
+    while (_boardCache.size > 24) {
+      const k = _boardCache.keys().next().value;
+      if (k === undefined) break;
+      _boardCache.delete(k);
+    }
   }
   return payload;
 }
