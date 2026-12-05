@@ -1611,7 +1611,6 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
 // 3) BOARD VIEW (matches) — Top 6 Deep-Trend (LONG or SHORT) symbols
 //    + GOLD & SILVER (XAU/XAG Perps) + EQUITY SIM (US Global)
 // ------------------------------------------------------------
-const BOARD_TTL_MS = 2_000;
 const _boardCache = new Map();
 
 // v21.36.7 [BOARD MUST STAY 2s — deep lane NEVER blocks the board build]
