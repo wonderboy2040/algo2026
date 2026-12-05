@@ -369,7 +369,7 @@ export const MTF_AUTO_DEFAULTS = {
   // Missing data FAILS OPEN. `shadow` records would-blocks; env:
   // PRE_ENTRY_RECHECK.
   preEntryRecheck: 'enforce',
-  preEntryMaxChaseRiskRatio: 0.25,
+  preEntryMaxChaseRiskRatio: 0.15,
   preEntryMaxAdverseRiskRatio: 0.20,
   preEntryMaxRowAgeMs: 120_000,
   // v21.44.0 [ENTRY QUALITY CONSENSUS]: the auto lane's seven independent

@@ -77,21 +77,21 @@ export const PLAN_MODES = {
     // 5m trigger FAST entry timing deta hai; 90-min window sirf T1 ko
     // reachable banati hai — 18 bars, abhi bhi ultra-fast (1.5h ka trade).
     defaultHoldMin: 90, minHoldMin: 30, maxHoldMin: 180,
-    atrSlMult: 1.35,
+    atrSlMult: 1.8,
   },
   INTRADAY: {
     id: 'INTRADAY', label: '15m → 5m', tag: 'INTRADAY',
     contextTf: '15m', triggerTf: '5m',
     contextMin: 15, triggerMin: 5,
     defaultHoldMin: 45, minHoldMin: 10, maxHoldMin: 180,
-    atrSlMult: 1.4,
+    atrSlMult: 1.85,
   },
   SWING: {
     id: 'SWING', label: '1h → 15m', tag: 'SWING',
     contextTf: '1h', triggerTf: '15m',
     contextMin: 60, triggerMin: 15,
     defaultHoldMin: 150, minHoldMin: 30, maxHoldMin: 600,
-    atrSlMult: 1.45,
+    atrSlMult: 1.9,
   },
   SCALP: {
     id: 'SCALP', label: '5m → 1m', tag: 'SCALP',
@@ -883,7 +883,7 @@ export function buildPlanFromCandles(p = {}) {
   const atrStop = side === 'LONG'
     ? Math.min(rawAtrStop, refStopAnchor - 0.5 * trigAtr)
     : Math.max(rawAtrStop, refStopAnchor + 0.5 * trigAtr);
-  const minStopDist = (p.capital == null ? 1.15 : 0.9) * trigAtr;
+  const minStopDist = (p.capital == null ? 1.6 : 0.9) * trigAtr;
   const maxStopDist = 2.6 * trigAtr;
   const rawCands = [
     ...(p.capital == null && Number.isFinite(instObStop) && Math.abs(entry - instObStop) <= maxStopDist
