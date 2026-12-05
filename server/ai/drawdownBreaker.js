@@ -1,10 +1,14 @@
 // Drawdown Circuit Breaker — tracks daily/weekly P&L, enforces pause limits.
-// Uses the same CFG_FILE as mtfAutoLink.js for state persistence.
+// Respects MTF_AUTO_DATA_DIR / SMARTAI_DATA_DIR (same contract as mtfAutoLink.js).
 
 import fs from 'node:fs';
 import path from 'node:path';
 
-const CFG_FILE = () => path.join(process.cwd(), 'server', 'data', 'mtf-auto-config.json');
+const DATA_DIR = (() => {
+  const d = process.env.MTF_AUTO_DATA_DIR || process.env.SMARTAI_DATA_DIR;
+  return d ? path.resolve(d) : path.join(process.cwd(), 'server', 'data');
+})();
+const STATE_FILE = () => path.join(DATA_DIR, 'drawdown-state.json');
 
 let _state = loadState();
 
@@ -37,8 +41,7 @@ export function recordTrade(pnl) {
 }
 
 export function evaluateLimits() {
-  const cfg = loadCfg();
-  const capital = cfg.startingCapital || 100000;
+  const capital = _state._capital || 100000;
   const dailyLossPct = _state.todayPnl / capital * 100;
   const weeklyLossPct = _state.weekPnl / capital * 100;
   const monthlyLossPct = _state.monthPnl / capital * 100;
@@ -76,6 +79,8 @@ export function resetForTesting() {
 
 export function getState() { return _state; }
 
+export function setCapital(v) { _state._capital = v; saveState(); }
+
 function startOfTomorrow() {
   const d = new Date(); d.setHours(24, 0, 0, 0); return d.getTime();
 }
@@ -87,24 +92,16 @@ function freshState() {
 
 function loadState() {
   try {
-    const raw = JSON.parse(fs.readFileSync(CFG_FILE(), 'utf8'));
-    const ds = raw.drawdownState;
-    if (ds && typeof ds === 'object') return { ...freshState(), ...ds };
+    if (fs.existsSync(STATE_FILE())) {
+      const raw = JSON.parse(fs.readFileSync(STATE_FILE(), 'utf8'));
+      return { ...freshState(), ...raw };
+    }
   } catch {}
   return freshState();
 }
 
 function saveState() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(CFG_FILE(), 'utf8'));
-    raw.drawdownState = _state;
-    raw.updatedAt = Date.now();
-    fs.writeFileSync(CFG_FILE(), JSON.stringify(raw, null, 2));
-  } catch {}
-}
-
-function loadCfg() {
-  try { return JSON.parse(fs.readFileSync(CFG_FILE(), 'utf8')); } catch { return {}; }
+  try { fs.writeFileSync(STATE_FILE(), JSON.stringify(_state, null, 2)); } catch {}
 }
 
 function dayKey() {
