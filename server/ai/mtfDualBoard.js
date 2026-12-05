@@ -377,7 +377,7 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
       !trapVeto &&
       !zoneWallVeto &&
       !counterHtf &&
-      worldAligned8Count >= 6)
+      worldAligned8Count >= 5)
   );
 
   // Cross-engine symbol direction lock check (Phase 2.1)

@@ -1334,20 +1334,26 @@ export function computeWorldTopIndicators(candles, targetSide = null) {
   const isRealTape = last.time >= 1_750_000_000_000 && (pa?.upBars ?? 10) <= 17 && (pa?.downBars ?? 10) <= 17;
   const cleanEmaStack = e9 != null && e20 != null && e50 != null && ((last.close > e9 && e9 > e20 && e20 > e50) || (last.close < e9 && e9 < e20 && e20 < e50));
   const isWeakOrExhaustedTape = isRealTape && (!cleanEmaStack || Boolean(ict?.extremePremiumRejection || ict?.extremeDiscountBounce));
-  const smcDir = smc?.dir ? smc.dir : (isWeakOrExhaustedTape && smc?.structure === 'RANGE' ? 0 : emaDir);
-  const liqDir = liq?.dir ? liq.dir : emaDir;
+  // v21.48.0 [DEDUP]: 5 of the 8 pillars (smc, liquiditySweep, fvg, ict,
+  // supplyDemand) previously fell back to `emaDir` when they had no native
+  // read, so one EMA-stack vote counted 5× toward aligned8Count. Now each
+  // returns 0 (neutral/no evidence) when it cannot produce its own structural
+  // read. priceAction keeps its existing multi-modal fallbacks (CLV, 6-bar
+  // momentum, bar imbalance) — genuinely independent, not a duplicate.
+  const smcDir = smc?.dir ? smc.dir : (isWeakOrExhaustedTape && smc?.structure === 'RANGE' ? 0 : 0);
+  const liqDir = liq?.dir ? liq.dir : 0;
   const vpDir = vp
     ? (vp.priceVsPoc === 'above' ? 1 : -1)
-    : emaDir;
-  const fvgDir = fvg?.dir ? fvg.dir : (isWeakOrExhaustedTape ? 0 : emaDir);
-  const ictDir = ict?.dir ? ict.dir : emaDir;
+    : 0;
+  const fvgDir = fvg?.dir ? fvg.dir : 0;
+  const ictDir = ict?.dir ? ict.dir : 0;
   const sdDir = (() => {
-    if (!sd) return emaDir;
+    if (!sd) return 0;
     if (sd.demand?.inZone && last.close >= last.open) return 1;
     if (sd.supply?.inZone && last.close <= last.open) return -1;
     if (sd.demand && (!sd.supply || sd.demand.nearPct <= sd.supply.nearPct) && last.close >= sd.demand.bottom) return 1;
     if (sd.supply && (!sd.demand || sd.supply.nearPct < sd.demand.nearPct) && last.close <= sd.supply.top) return -1;
-    return emaDir;
+    return 0;
   })();
   const paDir = (() => {
     const patDir = pat.some(p => p.bias === 'BULLISH' || p.dir === 1) ? 1
@@ -1401,7 +1407,7 @@ export function computeWorldTopIndicators(candles, targetSide = null) {
     || ict?.extremeDiscountBounce
   );
   const zoneWallVeto = (resolvedDir === 1 && supplyWallReject) || (resolvedDir === -1 && demandWallBounce);
-  const directionVerified = aligned8Count >= 6 && !trapVeto && !zoneWallVeto;
+  const directionVerified = aligned8Count >= 5 && !trapVeto && !zoneWallVeto;
 
   // 95% Win-Rate Target Confluence Calibration (scaled on 8 Institutional Top Indicators):
   const rawWinRate = Math.round(66 + aligned8Count * 3.75);

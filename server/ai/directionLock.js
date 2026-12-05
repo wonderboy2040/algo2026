@@ -225,7 +225,7 @@ export function resolveDirection({
     && !reversalRisk
     && !trapVeto
     && !zoneWallVeto
-    && indCount >= 6
+    && indCount >= 5
   );
   const verified = Boolean(baseVerified && !boardOpposes && !svaOpposes && !councilHardNo && !mtf6Opposes && !lockConflict);
   const hasConflict = Boolean(boardOpposes || svaOpposes || councilHardNo || mtf6Opposes || lockConflict);
