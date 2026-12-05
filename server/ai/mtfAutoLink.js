@@ -76,6 +76,9 @@ import {
 // and ratchet-only giveback, armed before TP1. Pure module; this file owns the
 // wiring into the PRO ladder. Trend is used only to tighten, never to loosen.
 import { evaluatePreTp1NoLossTrail } from './preTp1Trail.js';
+import { computePosition } from './lib/positionSizer.js';
+import { recordTrade, evaluateLimits, getSizeMultiplier } from './drawdownBreaker.js';
+import { detectRegime } from './macroRegime.js';
 // v21.24.0 SMART TRAIL v2: noise-aware ratchet + rolling TP2 (shadow default; SMART_TRAIL_V2=enforce to act).
 import { smartTrailMode, smartTrailConfig, smartTrailPlan, smartExtendTarget } from './smartTrail.js';
 // v21.25.0 DIRECTION CERTIFICATE — strict side vocabulary + explicit
@@ -4031,6 +4034,27 @@ export async function mtfAutoTick(p = {}) {
 
   if (!cfg.enabled && _openLinked().length === 0) { out.skipped.push('auto-link OFF'); return out; }
   if (p.killSwitch) { out.skipped.push('global kill-switch ON'); return out; }
+
+  // v21.48.0 [DRAWDOWN]: circuit breaker gate — pause trading if limits hit
+  let ddCheck;
+  try {
+    const ddResult = evaluateLimits ? evaluateLimits() : { canTrade: true, sizeMultiplier: 1 };
+    ddCheck = ddResult;
+  } catch {
+    ddCheck = { canTrade: true, sizeMultiplier: 1 };
+  }
+  if (!ddCheck.canTrade) {
+    const overrideFlag = cfg.operatorDrawdownOverride === true;
+    if (!overrideFlag) {
+      out.skipped.push(`drawdown-breaker: ${ddCheck.reason || 'limits breached'}`);
+      return out;
+    }
+  }
+  const sizeMultiplier = ddCheck.sizeMultiplier || 1.0;
+
+  // v21.48.0 [MACRO REGIME]: detect regime for strategy weight adjustment
+  let regime = null;
+  try { if (typeof detectRegime === 'function') regime = detectRegime(p.candles, p.prevRegime); } catch {}
 
   const paper = p.paper || {};
   const summary = typeof paper.getPaperSummary === 'function' ? paper.getPaperSummary() : { open: [] };
