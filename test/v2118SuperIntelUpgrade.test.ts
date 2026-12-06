@@ -34,12 +34,12 @@ describe('v21.18.0 — Dual-TF Superintelligence Board + FreeLLMAPI + Wallet 10x
     __resetMtfAutoForTests();
   });
 
-  it('1) restricts Dual-TF modes to 3 modes: PRIMARY_5M (5m trigger), INTRADAY (15m+5m), SWING (1h+15m)', () => {
-    expect(DUAL_BOARD_MODES).toEqual(['PRIMARY_5M', 'INTRADAY', 'SWING']);
+  it('1) restricts Dual-TF modes to 4 modes: PRIMARY_5M, INTRADAY, SWING, SCALP (5m+1m ultra-fast)', () => {
+    expect(DUAL_BOARD_MODES).toEqual(['PRIMARY_5M', 'INTRADAY', 'SWING', 'SCALP']);
     const panelSrc = fs.readFileSync(path.resolve('src/components/aitrading/MTFDualBoardPanel.tsx'), 'utf8');
     expect(panelSrc).toContain('15m Deep + 5m Action');
     expect(panelSrc).toContain('1h Deep + 15m Action');
-    expect(panelSrc).not.toContain("id: 'SCALP'");
+    expect(panelSrc).toContain("id: 'SCALP'");
 
     // Integrated inside Section 01 · Superintelligence Signal Board on both desks
     const cxSrc = fs.readFileSync(path.resolve('src/components/tabs/CoinDcxTab.tsx'), 'utf8');
