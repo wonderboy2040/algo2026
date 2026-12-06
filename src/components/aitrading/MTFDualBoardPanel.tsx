@@ -53,10 +53,12 @@ interface Props {
   onExecuteLive?: (row: MtfDualRow, leverage: number) => void;
 }
 
-// v21.18.0 USER SPEC: sirf 2 dual-timeframe modes — 15m Deep + 5m Action, ya 1h Deep + 15m Action
+// v21.18.0 USER SPEC: dual-timeframe modes — 5m/1m ultra-fast scalp + 15m/5m intraday + 1h/15m swing
 const MODES: Array<{ id: TradePlanModeId; label: string; tf: string; hold: number }> = [
-  { id: 'INTRADAY', label: '⚡ 15m Deep + 5m Action', tf: '15m deep · 5m action', hold: 45 },
-  { id: 'SWING', label: '🕐 1h Deep + 15m Action', tf: '1h deep · 15m action', hold: 120 },
+  { id: 'SCALP', label: '⚡ 5m Deep + 1m Action', tf: '5m deep · 1m action', hold: 20 },
+  { id: 'PRIMARY_5M', label: '5m Deep + 5m Action', tf: '5m deep · 5m action', hold: 90 },
+  { id: 'INTRADAY', label: '15m Deep + 5m Action', tf: '15m deep · 5m action', hold: 45 },
+  { id: 'SWING', label: '1h Deep + 15m Action', tf: '1h deep · 15m action', hold: 120 },
 ];
 
 // v21.26.0 [AUTO-MODE PARITY]: the board MUST open on the mode the AUTO

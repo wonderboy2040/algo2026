@@ -110,11 +110,13 @@ export function __resetMtfLedgerHydrationForTests() { _mtfLedgerHydrated = false
  *  __reloadLedgerForBoot jaisa hi pattern). */
 export function __reloadMtfRowLedgerForBoot() { _mtfLedgerHydrated = false; }
 
-/** v21.18.0 USER SPEC: sirf 2 dual-timeframe modes on the integrated board:
- *   • INTRADAY : 15m deep (context) + 5m action (trigger)
- *   • SWING    : 1h  deep (context) + 15m action (trigger)
+/** v21.18.0 USER SPEC: dual-timeframe modes on the integrated board:
+ *   • PRIMARY_5M : 5m deep (context) + 5m action (trigger) — default ultra-fast
+ *   • INTRADAY   : 15m deep + 5m action
+ *   • SWING      : 1h deep + 15m action
+ *   • SCALP      : 5m deep + 1m action — ultra-fast entry
  */
-export const DUAL_BOARD_MODES = Object.freeze(['PRIMARY_5M', 'INTRADAY', 'SWING']);
+export const DUAL_BOARD_MODES = Object.freeze(['PRIMARY_5M', 'INTRADAY', 'SWING', 'SCALP']);
 /** v21.20.0 USER SPEC: Keep ONLY the Top 6 Deep-Trend (LONG or SHORT) symbols on the MTF Signals Board. */
 export const TOP_DEEP_TREND_LIMIT = 6;
 

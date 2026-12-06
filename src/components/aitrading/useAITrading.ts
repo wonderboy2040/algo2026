@@ -838,7 +838,7 @@ export async function fetchSwingBoard(market: MarketKind): Promise<SwingBoard | 
 }
 
 // ---------------- v21.15.0 MTF TRADE PLAN (15m→5m · 1h→15m · 5m→1m) ----------------
-export type TradePlanModeId = 'INTRADAY' | 'SWING' | 'SCALP';
+export type TradePlanModeId = 'PRIMARY_5M' | 'INTRADAY' | 'SWING' | 'SCALP';
 
 export interface TradePlanView {
   ok: boolean;
