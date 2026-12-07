@@ -31,6 +31,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isNseMarketOpen, freshEntriesAllowedFor } from '../intraday/time.js';
 import { getMtfBoard, MTF_AUTO_BAR, MTF_MODES } from './mtfBoard.js';
+import { buildDirectionCertificate } from './directionCertificate.js';
+import { superTier } from './superIntel.js';
 
 // v21.16.0 [LIVE-FIX] QUOTE-SCALE PARITY: MTF crypto board ke levels
 // USDT-scale (Binance/Bybit candle chain) hote hain, jabki paper watcher
@@ -150,6 +152,127 @@ export function setMtfAutoEnabled(enabled) {
   return mtfAutoStatus();
 }
 
+// ------------------------------------------------------------
+// v21.49.0 — PRO SIGNAL FILTER (strict MTF board filter)
+// ------------------------------------------------------------
+// USER SPEC (5-condition PAKKA filter, verbatim intent):
+//   "sirf ELITE tier ke, auto-trade eligible, daily bias ==
+//    action bias, NON-CONFLICT, PAKKA direction-certificate
+//    verified signals ko auto-trade lane me chalo"
+//
+// Adapted to the REAL signal shape produced by buildMtfBoardSignal
+// (mtfBoard.js) — the pasted pseudocode's field names map onto:
+//   • super?.tier === 'ELITE'          → real (ELITE = 85+ super bar)
+//   • autoTrade?.eligible              → real
+//   • analysis?.bias === action?.bias  → no action.bias on the signal;
+//     the faithful equivalent is "deep-TF bias still agrees with the
+//     tradeable side" (sideOfBias(analysis.bias) === signal.side) AND
+//     the action TF has ARMED a trigger (action.state === 'ARMED').
+//   • state !== 'CONFLICT'             → real (top-level state + action.state)
+//   • directionCertificate PAKKA      → MTF signals carry no cert; build
+//     one (side → order-side map + entry/SL/T1/T2 geometry + zero
+//     conflicts) via the shared buildDirectionCertificate — for MTF that
+//     is exactly the PAKKA-equivalent. A pre-stamped cert (dual-board
+//     rows) is honored instead.
+//
+// Pure, never throws — malformed signals fail CLOSED (excluded), because
+// a missing certificate on the LIVE entry path is evidence, not a
+// contradiction.
+const ELITE_TIER = 'ELITE';
+export const MTF_SIGNAL_FILTER_VERSION = 'mtf-strict-filter-v1';
+
+function _sideOfBias(bias) {
+  const b = String(bias ?? '').trim().toUpperCase();
+  if (b === 'BULLISH' || b === 'LONG') return 'LONG';
+  if (b === 'BEARISH' || b === 'SHORT') return 'SHORT';
+  return null;
+}
+
+function _pakkaVerdict(signal) {
+  // 1) pre-stamped certificate wins (dual-board rows carry one)
+  const cert = signal?.directionCertificate || signal?.directionCert;
+  if (cert && typeof cert === 'object') {
+    const v = String(cert.verdict ?? cert.verificationStatus ?? '').toUpperCase();
+    return cert.pakka === true || v.includes('PAKKA');
+  }
+  // 2) build the MTF PAKKA-equivalent: valid side + order map +
+  //    complete geometry (SL/T1/T2 on the correct side, ordered),
+  //    no opposing trigger, no stale flag, zero conflicts.
+  const side = String(signal?.side ?? '').toUpperCase();
+  const act = signal?.action || {};
+  const entry = Number(act.entry), sl = Number(act.stopLoss), t1 = Number(act.target1);
+  if (side !== 'LONG' && side !== 'SHORT') return false;
+  if (!(entry > 0) || !(sl > 0) || !(t1 > 0)) return false;
+  if (side === 'LONG' && (sl >= entry || t1 <= entry)) return false;
+  if (side === 'SHORT' && (sl <= entry || t1 >= entry)) return false;
+  const t2 = act.target2 != null ? Number(act.target2) : null;
+  if (t2 != null) {
+    if (side === 'LONG' && t2 < t1) return false;
+    if (side === 'SHORT' && t2 > t1) return false;
+  }
+  if (act.opposingFlow === true || act.postPeakTrap === true || act.overextended === true) return false;
+  if (signal?.stale === true) return false;
+  // directionVerified=true is justified here: the alignment evidence it
+  // certifies (deep-TF bias == side, action TF ARMED, zero conflicts,
+  // complete geometry) is exactly what conditions 3–4 of this filter
+  // already verified before this line runs. The certificate then
+  // certifies the ORDER MAP + geometry integrity as PAKKA.
+  const built = buildDirectionCertificate({
+    symbol: signal?.symbol ?? null,
+    market: signal?.market ?? null,
+    side,
+    entry, stopLoss: sl, t1, t2,
+    orderSide: side === 'LONG' ? 'buy' : 'sell',
+    directionVerified: true,
+  });
+  return built.pakka === true;
+}
+
+/**
+ * The strict MTF auto-trade signal filter.
+ *
+ * @param {Array<object>} signals  board signals (getMtfBoard().signals)
+ * @param {object} [opts]
+ * @param {'ELITE'|'STRONG'} [opts.minTier='ELITE']  tier floor (super.tier ladder)
+ * @returns {{ ok: boolean, signals: Array<object>, dropped: Array<object>, version: string, minTier: string }}
+ */
+export function filterMtfSignals(signals, opts = {}) {
+  const list = Array.isArray(signals) ? signals : [];
+  const minTier = String(opts?.minTier || ELITE_TIER).toUpperCase() === 'STRONG' ? 'STRONG' : ELITE_TIER;
+  const tierRank = { ELITE: 4, STRONG: 3, ACTION: 2, WATCH: 1, NEUTRAL: 0 };
+  const floorRank = tierRank[minTier] ?? 4;
+
+  const out = [];
+  const dropped = [];
+  for (const sig of list) {
+    if (!sig || typeof sig !== 'object') continue;
+    const reasons = [];
+    // 1) tier floor — user spec: ELITE (85+) only by default
+    const tier = sig.super?.tier ?? superTier(sig.super?.aiScore);
+    if ((tierRank[tier] ?? 0) < floorRank) reasons.push(`tier ${tier || '—'} < ${minTier}`);
+    // 2) engine-stamped auto-trade eligibility (fresh data + complete blueprint)
+    if (sig.autoTrade?.eligible !== true) reasons.push('autoTrade not eligible');
+    // 3) daily/analysis TF bias still agrees with the tradeable side
+    const side = String(sig.side ?? '').toUpperCase();
+    if (side === 'LONG' || side === 'SHORT') {
+      if (_sideOfBias(sig.analysis?.bias) !== side) {
+        reasons.push(`analysis bias ${sig.analysis?.bias || '—'} ≠ side ${side}`);
+      }
+    } else {
+      reasons.push('no tradeable side');
+    }
+    // 4) NOT in CONFLICT state (top-level state OR action TF conflict)
+    if (String(sig.state ?? '').toUpperCase() === 'CONFLICT') reasons.push('state CONFLICT');
+    if (String(sig.action?.state ?? '').toUpperCase() === 'CONFLICT') reasons.push('action state CONFLICT');
+    // 5) PAKKA direction certificate verified (built or pre-stamped)
+    if (!_pakkaVerdict(sig)) reasons.push('direction certificate not PAKKA');
+
+    if (reasons.length === 0) out.push(sig);
+    else dropped.push({ symbol: sig.symbol ?? null, side: side || null, aiScore: sig.super?.aiScore ?? null, reasons });
+  }
+  return { ok: true, signals: out, dropped, version: MTF_SIGNAL_FILTER_VERSION, minTier };
+}
+
 // ---- sizing (notional-based, min-qty honest) ----
 // CRYPTO entries INR-scale par khulti hain (CoinDCX watcher parity) —
 // isliye crypto qty bhi notionalINR se. INDIA pehle jaisa ₹-scale.
@@ -234,16 +357,21 @@ async function _mtfAutoTickInner(deps, sendTelegram) {
     return at > 0 && (now - at) < Number(cfg.cooldownMin) * 60000;
   };
 
-  // ---- candidates: ARMED + 75+ + eligible, super-score desc ----
+  // ---- candidates: strict PAKKA filter (v21.49.0), super-score desc ----
+  // v21.49.0 [PRO SIGNAL FILTER]: the old inline filter
+  // (ARMED + minScore + eligible + level sanity) is replaced by
+  // filterMtfSignals() — ELITE tier (85+) · autoTrade-eligible ·
+  // analysis-bias == trade-side · NOT CONFLICT · PAKKA direction
+  // certificate. Per-board, because candidates keep their board ref.
   const minScore = Math.max(50, Number(cfg.minScore) || MTF_AUTO_BAR);
   const candidates = [];
   for (const b of boards) {
-    for (const sig of (b.signals || [])) {
-      if (sig?.state !== 'ARMED') continue;
-      if (sig.stale) continue;
+    const allSignals = b.signals || [];
+    const filteredSignals = filterMtfSignals(allSignals);
+    for (const sig of filteredSignals.signals) {
+      if (sig?.state !== 'ARMED') continue; // engine contract: auto-trade fires on ARMED only
       const aiScore = Number(sig.super?.aiScore ?? 0);
-      if (aiScore < minScore) continue;
-      if (!sig.autoTrade?.eligible) continue;
+      if (aiScore < minScore) continue; // config bar (80) — always ≤ the ELITE floor
       const act = sig.action || {};
       const entry = Number(act.entry), sl = Number(act.stopLoss);
       const t1 = Number(act.target1), t2 = act.target2 != null ? Number(act.target2) : null;

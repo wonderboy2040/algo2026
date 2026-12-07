@@ -43,6 +43,7 @@ import { rawTfCandles } from './mtf.js';
 import { computeIndicatorsFromCandles, atr as atrOf, emaSeries } from './lib/indicators.js';
 import { CRYPTO_UNIVERSE } from './data.js';
 import { computeSuperScore, superTier, buildSuperBlueprint } from './superIntel.js';
+import { buildDirectionCertificate } from './directionCertificate.js';
 
 // ---------------- mode config ----------------
 export const MTF_MODES = {
@@ -152,6 +153,14 @@ function candleQuality(candles, n = 3) {
   const closePos = Math.round((closePosSum / last.length) * 100);
   const dir = bullCount >= 2 ? 1 : bullCount === 0 ? -1 : 0;
   return { bars: last.length, bodyPct, closePos, dir };
+}
+
+// v21.49.0: bias ↔ side mapping (analysis bias BULLISH/BEARISH → LONG/SHORT)
+function side2Bias(sideOrBias) {
+  const s = String(sideOrBias ?? '').trim().toUpperCase();
+  if (s === 'LONG' || s === 'BULLISH') return 'BULLISH';
+  if (s === 'SHORT' || s === 'BEARISH') return 'BEARISH';
+  return null;
 }
 
 // ------------------------------------------------------------
@@ -680,6 +689,9 @@ export async function buildMtfBoardSignal(symbol, market, modeKey, _opts = {}) {
   analysis.tf = cfg.analysisTf;
 
   const action = buildActionPlan(actionCandles, analysis, mkt, cfg);
+  // v21.49.0: the action TF's effective bias — which bias its ARMED trigger
+  // acts on (the analysis bias it was built from). No trigger → null.
+  const actionBias = action?.trigger ? side2Bias(analysis.bias) : null;
 
   // LTP + change% from the analysis series (honest, candle-derived)
   const closes = analysisCandles.map(c => c.close);
@@ -694,11 +706,40 @@ export async function buildMtfBoardSignal(symbol, market, modeKey, _opts = {}) {
 
   const score = confluenceScore(analysis, action, cfg);
   const side = analysis.bias === 'BULLISH' ? 'LONG' : analysis.bias === 'BEARISH' ? 'SHORT' : null;
+  const dailyTrend = analysis.bias || null;
 
   // v21.16.0 SUPERINTELLIGENCE — composite score + tier + expert
   // factors + quality flags + auto-link eligibility (mtfAutoEntry.js
   // isko consume karta hai)
   const sup = superLayer(analysis, action, cfg, score, stale);
+
+  // v21.49.0 PAKKA DIRECTION CERTIFICATE — every MTF signal row now
+  // carries the shared buildDirectionCertificate contract (LONG→buy /
+  // SHORT→sell + entry/SL/T1/T2 geometry + conflict list). PAKKA verdict
+  // only when: side resolved, order-side maps, geometry valid, deep-TF
+  // bias aligns with the side, and NO conflicts. `directionVerified` /
+  // `conflictList` / `directionStatus` are stamped so the strict
+  // frontend filter + mtfAutoEntry.filterMtfSignals can read them.
+  const conflictList = [];
+  if (stale) conflictList.push('stale-data');
+  if (action?.state === 'CONFLICT') conflictList.push('lthf-conflict');
+  if (action?.state === 'NO-BIAS') conflictList.push('no-bias');
+  const biasAligned = side ? side2Bias(side) === analysis.bias : false;
+  const cert = buildDirectionCertificate({
+    symbol: sym,
+    market: mkt,
+    side: side || null,
+    entry: action?.entry ?? null,
+    stopLoss: action?.stopLoss ?? null,
+    t1: action?.target1 ?? null,
+    t2: action?.target2 ?? null,
+    requireTargets: true,
+    orderSide: side === 'LONG' ? 'buy' : side === 'SHORT' ? 'sell' : null,
+    directionVerified: biasAligned && !stale && (action?.state === 'ARMED'),
+    conflicts: conflictList,
+    source: 'mtf-dual-board',
+  });
+  const pakka = cert.pakka === true;
 
   // v21.16.0 SUPER BLUEPRINT — ARMED signals ke liye staged-exit
   // pro-trader ticket (T1 40% + BE-lock / T2 40% / runner 20% trail).
@@ -757,8 +798,17 @@ export async function buildMtfBoardSignal(symbol, market, modeKey, _opts = {}) {
       smc: analysis.smc, priceAction: analysis.priceAction,
       reasons: analysis.reasons,
     },
+    // v21.49.0 PAKKA stamps — shared direction-certificate contract
+    dailyTrend,
+    htfBias: dailyTrend,
+    pakka,
+    directionVerified: cert.directionVerified === true,
+    directionStatus: cert.verdict || 'UNKNOWN',
+    conflictList,
+    directionCertificate: cert,
     action: action ? {
       tf: action.tf, trigger: action.trigger, state: action.state, triggerNote: action.triggerNote,
+      bias: actionBias,
       entry: action.entry, entryZone: action.entryZone, stopLoss: action.stopLoss,
       target1: action.target1, target2: action.target2, rr: action.rr, riskPct: action.riskPct,
       slBasis: action.slBasis, timing: action.timing, rsi: action.rsi,

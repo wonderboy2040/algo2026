@@ -297,6 +297,8 @@ export const MTFSignalsBoardPanel = memo(function MTFSignalsBoardPanel({ market 
   // v21.16.0 AUTO-LINK state (server loop status + toggle)
   const [autoSt, setAutoSt] = useState<MtfAutoStatus | null>(null);
   const [autoBusy, setAutoBusy] = useState(false);
+  // v21.49.0 STRICT FILTER toggle — PAKKA + auto-ready + daily-bias-matched, non-conflict
+  const [strictMode, setStrictMode] = useState(false);
   // stale-response guard (SwingDeskPanel discipline) + 5s auto-refresh (P4)
   const seqRef = useRef(0);
   const modeRef = useRef(mode);
@@ -348,6 +350,30 @@ export const MTFSignalsBoardPanel = memo(function MTFSignalsBoardPanel({ market 
   const autoOn = autoSt?.enabled ?? false;
   const lastEntry = autoSt?.lastEntry;
   const lastEntryAgeMin = lastEntry?.at ? Math.max(0, Math.round((Date.now() - lastEntry.at) / 60000)) : null;
+
+  // v21.49.0 STRICT FILTER — show only PAKKA-verified, auto-ready, daily-bias-matched, non-conflict signals
+  const allSignals = board?.signals ?? [];
+  const displaySignals = strictMode
+    ? allSignals.filter(s => {
+        const isPakka = s.pakka === true || s.directionStatus?.includes('PAKKA');
+        const isAutoReady = s.autoTrade?.eligible === true;
+        const dailyBias = s.dailyTrend || s.htfBias || s.analysis?.bias;
+        const actionBias = s.action?.bias;
+        const isDbTrend = !!(dailyBias && actionBias && dailyBias === actionBias);
+        const isConflict = s.state === 'CONFLICT';
+        const isElite = s.super?.tier === 'ELITE';
+        const excludeEliteConflict = !(isElite && isConflict);
+        return isPakka && isAutoReady && isDbTrend && excludeEliteConflict;
+      })
+    : allSignals;
+  const displayCounts = strictMode && counts
+    ? {
+        ...counts,
+        armed: displaySignals.filter(s => s.state === 'ARMED').length,
+        wait: displaySignals.filter(s => s.state === 'WAIT').length,
+        conflict: displaySignals.filter(s => s.state === 'CONFLICT').length,
+      }
+    : counts;
 
   return (
     <div className="quantum-panel rounded-2xl p-4">
@@ -431,18 +457,37 @@ export const MTFSignalsBoardPanel = memo(function MTFSignalsBoardPanel({ market 
         {ageS != null && <span className="text-[9px] font-mono text-slate-600 ml-auto">{ageS}s ago · {board?.scanned ?? 0} scanned</span>}
       </div>
 
+      {/* v21.49.0 STRICT FILTER toggle — PAKKA + auto-ready + daily-bias-matched */}
+      <div className="flex items-center gap-3 mb-2 flex-wrap">
+        <label className="text-xs opacity-70">Strict Filter (PAKKA + auto-ready + daily bias)</label>
+        <label className="relative inline-flex items-center cursor-pointer">
+          <input
+            type="checkbox"
+            checked={strictMode}
+            onChange={(e) => setStrictMode(e.target.checked)}
+            className="sr-only"
+          />
+          <span className={`w-10 h-6 rounded-full transition-colors ${strictMode ? 'bg-green-500' : 'bg-gray-600'}`}>
+            <span className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full transition-transform ${strictMode ? 'translate-x-4' : 'translate-x-1'}`}></span>
+          </span>
+        </label>
+        {strictMode && (
+          <span className="text-[9px] font-mono text-emerald-300/70">{displaySignals.length} PAKKA / auto-ready shown</span>
+        )}
+      </div>
+
       {/* counts strip */}
-      {counts && (
+      {board && displayCounts && (
         <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono mb-2.5">
-          <span className="px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">🎯 armed {counts.armed}</span>
-          {counts.autoReady != null && counts.autoReady > 0 && (
+          <span className="px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">🎯 armed {displayCounts.armed}</span>
+          {displayCounts.autoReady != null && displayCounts.autoReady > 0 && (
             <span className={`px-2 py-1 rounded-lg border ${autoOn ? 'bg-amber-400/15 text-amber-200 border-amber-400/40' : 'bg-black/30 text-amber-300/70 border-amber-500/20'}`} title="75+ ARMED fresh signals — auto-link eligible">
-              ⚡ auto-ready {counts.autoReady}
+              ⚡ auto-ready {displayCounts.autoReady}
             </span>
           )}
-          <span className="px-2 py-1 rounded-lg bg-amber-500/10 text-amber-300 border border-amber-500/25">⏳ wait {counts.wait}</span>
-          <span className="px-2 py-1 rounded-lg bg-red-500/10 text-red-300 border border-red-500/25">⚔ conflict {counts.conflict}</span>
-          <span className="px-2 py-1 rounded-lg bg-black/30 text-slate-500 border border-slate-700/40">flat {counts.noBias}</span>
+          <span className="px-2 py-1 rounded-lg bg-amber-500/10 text-amber-300 border border-amber-500/25">⏳ wait {displayCounts.wait}</span>
+          <span className="px-2 py-1 rounded-lg bg-red-500/10 text-red-300 border border-red-500/25">⚔ conflict {displayCounts.conflict}</span>
+          <span className="px-2 py-1 rounded-lg bg-black/30 text-slate-500 border border-slate-700/40">flat {displayCounts.noBias}</span>
           {board?.conflictSymbols?.length > 0 && (
             <span className="text-[9px] text-slate-600" title={`LTF in against of HTF bias — no-trade zone: ${board.conflictSymbols.join(', ')}`}>
               ({board.conflictSymbols.slice(0, 5).join(', ')}{board.conflictSymbols.length > 5 ? '…' : ''})
@@ -462,9 +507,14 @@ export const MTFSignalsBoardPanel = memo(function MTFSignalsBoardPanel({ market 
           {loading ? 'Scanning…' : 'Koi confluence setup nahi — analysis TF flat ya sab LTF conflict me hai. Yahi honest no-trade zone hai (signals manufacture nahi hote).'}
         </div>
       )}
-      {board?.ok && board.signals.length > 0 && (
+      {board?.ok && displaySignals.length === 0 && allSignals.length > 0 && (
+        <div className="py-4 text-center text-[11px] text-slate-500">
+          Strict filter ON par koi PAKKA / auto-ready / daily-bias-matched signal nahi — {allSignals.length} total me se {displaySignals.length} qualify hain. Filter off karo to sab dikhe.
+        </div>
+      )}
+      {board?.ok && displaySignals.length > 0 && (
         <div className="grid gap-2 xl:grid-cols-2">
-          {board.signals.map(s => (
+          {displaySignals.map(s => (
             <MtfSignalCard key={`${s.mode}-${s.symbol}`} sig={s} market={market} modeLabel={board.modeCfg?.label ?? ''} />
           ))}
         </div>

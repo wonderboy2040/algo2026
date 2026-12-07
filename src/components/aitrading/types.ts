@@ -2134,6 +2134,8 @@ export interface MtfActionPlan {
   tf: string | null;
   trigger: string | null;
   state: MtfSignalState | string;
+  /** v21.49.0 — the bias the action TF's trigger acts on (null when no trigger). */
+  bias?: 'BULLISH' | 'BEARISH' | null;
   triggerNote?: string | null;
   rsi?: number | null;
   macdHist?: number | null;
@@ -2204,6 +2206,13 @@ export interface MtfBoardSignal {
   autoTrade: MtfSignalAutoTrade | null;
   analysis: MtfAnalysisRead | null;
   action: MtfActionPlan | null;
+  // v21.49.0 — PAKKA direction-certificate stamps (server buildMtfBoardSignal)
+  pakka?: boolean;
+  directionVerified?: boolean;
+  directionStatus?: string;
+  conflictList?: string[];
+  htfBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  dailyTrend?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   exit: {
     holdWindowMin: [number, number];
     expectedBars: string;
