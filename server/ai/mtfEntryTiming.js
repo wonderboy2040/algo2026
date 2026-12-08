@@ -16,9 +16,9 @@
 // ============================================================
 
 export const ENTRY_TIMING_DEFAULTS = Object.freeze({
-  maxChaseRiskRatio: 0.35,   // live already >35% of risk past entry = late
-  maxAdverseRiskRatio: 0.15, // live already >15% of risk toward SL = reversal
-  maxRowAgeMs: 90_000,       // board row older than 90s = stale signal
+  maxChaseRiskRatio: 0.10,   // v21.48.0: max 10% past entry = no chasing
+  maxAdverseRiskRatio: 0.15, // v21.48.0: max 15% adverse = early reversal block
+  maxRowAgeMs: 30_000,       // v21.48.0: 30s max age = ultrafast signal
 });
 
 function num(v) {

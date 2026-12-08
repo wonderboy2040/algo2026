@@ -24,10 +24,9 @@ import { RefreshCw, Power } from 'lucide-react';
 import {
   fetchMtfDualBoard, fetchMtfAutoStatus, runMtfAutoTick,
   setMtfAutoEnabledApi, updateMtfAutoConfigApi, openMtfBoardLive, openMtfBoardPaper,
-  fetchSniperStatus,
-} from './useAITrading';
-import {
+  fetchSniperStatus, fetchCryptoUniversalBoard,
   type MtfDualBoardView, type MtfDualRow, type MtfAutoStatus, type TradePlanModeId, type SniperStatus,
+  type CryptoUniversalView,
 } from './useAITrading';
 import { useWalletPoll } from './useWalletPoll';
 // v21.33.0 [PHASE K1/K3]: accuracy & health strip + flag matrix (read-only view).
@@ -184,8 +183,9 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const [mode, setMode] = useState<TradePlanModeId>(STORED_AUTO_VIEW.mode);
   const [holdMin, setHoldMin] = useState<number>(STORED_AUTO_VIEW.holdMin);
   const [minScore, setMinScore] = useState<number>(STORED_AUTO_VIEW.minScore);
-  const [deskFilter, setDeskFilter] = useState<'ALL' | 'MAIN' | 'METALS' | 'EQUITY_SIM'>('ALL');
+  const [deskFilter, setDeskFilter] = useState<'ALL' | 'MAIN' | 'METALS' | 'EQUITY_SIM' | 'UNIVERSAL'>('ALL');
   const [board, setBoard] = useState<MtfDualBoardView | null>(null);
+  const [universalBoard, setUniversalBoard] = useState<CryptoUniversalView | null>(null);
   const [boardBusy, setBoardBusy] = useState(false);
   const [auto, setAuto] = useState<MtfAutoStatus | null>(null);
   const [autoFresh, setAutoFresh] = useState(false);
@@ -216,7 +216,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   }, [mode, holdMin, minScore]);
 
   const loadBoard = useCallback(async () => {
-    if (boardInflightRef.current) return; // 2s poll: slow response kabhi request pile-up na kare
+    if (boardInflightRef.current) return;
     boardInflightRef.current = true;
     const id = ++reqRef.current;
     setBoardBusy(true);
@@ -228,6 +228,20 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       if (reqRef.current === id) setBoardBusy(false);
     }
   }, [market, debounced]);
+
+  const loadUniversal = useCallback(async () => {
+    if (boardInflightRef.current) return;
+    boardInflightRef.current = true;
+    const id = ++reqRef.current;
+    setBoardBusy(true);
+    try {
+      const u = await fetchCryptoUniversalBoard({ mode, holdMin, minScore, fresh: true });
+      if (reqRef.current === id) { setUniversalBoard(u); }
+    } finally {
+      boardInflightRef.current = false;
+      if (reqRef.current === id) setBoardBusy(false);
+    }
+  }, [mode, holdMin, minScore]);
 
   const loadAuto = useCallback(async () => {
     // Single-flight: poll + button-click overlap me request pile-up nahi.
@@ -307,6 +321,10 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     const t = window.setInterval(() => { if (!document.hidden) void loadAuto(); }, cadenceMs);
     return () => window.clearInterval(t);
   }, [loadAuto, auto?.openCount, auto?.deepMonitor?.activeCount]);
+  // v21.47.x [CRYPTO UNIVERSAL]: auto-load universal board when filter is UNIVERSAL
+  useEffect(() => {
+    if (deskFilter === 'UNIVERSAL' && market === 'CRYPTO') { void loadUniversal(); }
+  }, [deskFilter, market, loadUniversal]);
   useEffect(() => {
     // v21.23.13 ULTRA-FAST 24x7 DIRECT PRICE FETCHING: poll board every 2s
     const t = window.setInterval(() => { if (!document.hidden) void loadBoard(); }, 2_000);
@@ -442,6 +460,14 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     if (deskFilter === 'METALS') return metalsRows;
     if (deskFilter === 'EQUITY_SIM') return equitySimRows;
     if (deskFilter === 'MAIN') return rows;
+    if (deskFilter === 'UNIVERSAL') {
+      const u = universalBoard;
+      if (!u) return [];
+      return [
+        ...(u.longs || []).map(r => ({ ...r, _univGroup: 'LONG' as const })),
+        ...(u.shorts || []).map(r => ({ ...r, _univGroup: 'SHORT' as const })),
+      ];
+    }
     // 'ALL': combine Top 6 + Gold/Silver (XAU/XAG) + Equity Sim (deduped by symbol)
     const seen = new Set<string>();
     const combined: MtfDualRow[] = [];
@@ -451,7 +477,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       combined.push(r);
     }
     return combined;
-  }, [deskFilter, rows, metalsRows, equitySimRows]);
+  }, [deskFilter, rows, metalsRows, equitySimRows, universalBoard]);
 
   // P4 (ultra-fast prices): the 2s poll (declared earlier) is the SAFETY FLOOR.
   // On top of it we ride the same /api/stream SSE wire the live-price hooks
@@ -1129,6 +1155,14 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             onClick={() => setDeskFilter('EQUITY_SIM')}
             className={`px-2 py-0.5 rounded text-[10px] font-black border ${deskFilter === 'EQUITY_SIM' ? 'border-sky-400/70 text-sky-200 bg-sky-500/20' : 'border-sky-500/30 text-sky-300/80 hover:border-sky-400/60'}`}>
             🌎 EQUITY SIM ({equitySimRows.length})
+          </button>)}
+          {/* v21.47.x [CRYPTO UNIVERSAL]: top 4 LONG + top 4 SHORT trending, BTC/ETH/XAU/XAG excluded */}
+          {market === 'CRYPTO' && (
+          <button
+            type="button"
+            onClick={() => { setDeskFilter('UNIVERSAL'); loadUniversal(); }}
+            className={`px-2 py-0.5 rounded text-[10px] font-black border ${deskFilter === 'UNIVERSAL' ? 'border-fuchsia-400/70 text-fuchsia-200 bg-fuchsia-500/20' : 'border-fuchsia-500/30 text-fuchsia-300/80 hover:border-fuchsia-400/60'}`}>
+            🌐 UNIVERSAL {universalBoard ? `(${universalBoard.totalScanned})` : ''}
           </button>)}
           <span className="text-[9px] text-slate-500 ml-1">HOLD</span>
           <input type="number" min={5} max={600} value={holdMin} onChange={e => setHoldMin(Math.max(5, Math.min(600, Number(e.target.value) || 45)))}

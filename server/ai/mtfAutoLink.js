@@ -369,9 +369,9 @@ export const MTF_AUTO_DEFAULTS = {
   // Missing data FAILS OPEN. `shadow` records would-blocks; env:
   // PRE_ENTRY_RECHECK.
   preEntryRecheck: 'enforce',
-  preEntryMaxChaseRiskRatio: 0.15,
-  preEntryMaxAdverseRiskRatio: 0.20,
-  preEntryMaxRowAgeMs: 120_000,
+  preEntryMaxChaseRiskRatio: 0.10,  // v21.48.0: max 10% past entry = no chasing
+  preEntryMaxAdverseRiskRatio: 0.15, // v21.48.0: max 15% adverse = early reversal block
+  preEntryMaxRowAgeMs: 30_000,       // v21.48.0: 30s max age = ultrafast signal
   // v21.44.0 [ENTRY QUALITY CONSENSUS]: the auto lane's seven independent
   // quality vetoes (entry timing, pre-entry timing, fidelity, MC odds,
   // breakout, late wave, live entry quality) now vote. A single quality gate
@@ -5093,6 +5093,20 @@ export async function mtfAutoTick(p = {}) {
       };
       const sym = normalizeLinkSymbol(row.symbol, market);
       if (!sym || openSymbols.has(sym)) { out.skipped.push(`${sym}: already open`); continue; }
+      // ---------- v21.50.0 [LIQUID-UNIVERSE RESTRICTION] ----------
+      // Operator config `liquidUniverseRestrict` (default true) limits auto
+      // candidates to `liquidUniverse` (default: BTC/ETH/XAU/XAG/SOL/XRP). The
+      // SL-ledger analysis showed the midcap/micro universe (SOL 70%, DOGE
+      // 67%, WLD 45% SL-hit) is the dominant loss driver; restricting the auto
+      // lane to the liquid set cuts that. Disabled when the flag is false or
+      // the universe list is empty (fail-open).
+      if (cfg.liquidUniverseRestrict !== false) {
+        const uni = Array.isArray(cfg.liquidUniverse) ? cfg.liquidUniverse.map(x => String(x).toUpperCase()).filter(Boolean) : ['BTC', 'ETH', 'XAU', 'XAG', 'SOL', 'XRP'];
+        if (uni.length > 0 && !uni.includes(sym)) {
+          out.skipped.push(`${sym}: outside liquid-universe (${uni.join('/')}) — auto lane restricted`);
+          continue;
+        }
+      }
       // v21.30.0 [S4 PERP ENRICHMENT] — add the missing positioning fields
       // without mutating the cached board row. `dataStatus` makes coverage
       // explicit so a shadow veto can be distinguished from missing data.
@@ -5188,6 +5202,9 @@ export async function mtfAutoTick(p = {}) {
       })();
       const timingEval = evaluateEntryTiming({
         row, side: row.side, livePrice: timingQuote, now,
+        maxChaseRiskRatio: Number(cfg.preEntryMaxChaseRiskRatio) || 0.10,
+        maxAdverseRiskRatio: Number(cfg.preEntryMaxAdverseRiskRatio) || 0.15,
+        maxRowAgeMs: Number(cfg.preEntryMaxRowAgeMs) || 60_000,
       });
       if (timingMode !== 'off' && timingEval.ok !== true) {
         for (const reason of timingEval.blockers) {
@@ -5286,13 +5303,84 @@ export async function mtfAutoTick(p = {}) {
       const effectiveWalletINR = Number(p.walletEquityINR) > 0 ? Number(p.walletEquityINR) : Number(cfg.walletAmountINR) || 10000;
       const riskCaps = computeEffectiveRiskCaps(cfg, effectiveWalletINR);
 
+      // v21.48.0 [DYNAMIC ENTRY RECALCULATION]: static plan prices are stale by
+      // execution. Recalculate entry/SL/T1/T2 from CURRENT live price so qty +
+      // order always reflect actual market. SHORT: if price rose above plan entry,
+      // pull back 30% toward plan entry (better limit). LONG: if price dropped,
+      // pull back 30% up. Risk distance preserved, targets shift proportionally.
+      const dynRecalc = (() => {
+        const px = timingQuote || Number(row.ltp) || 0;
+        const sl0 = Number(row.plan?.stopLoss) || 0;
+        const t1_0 = Number(row.plan?.t1) || 0;
+        const t2_0 = Number(row.plan?.t2) || 0;
+        if (!(px > 0) || !(sl0 > 0) || !(t1_0 > 0) || !(t2_0 > 0)) return null;
+        const risk = Math.abs(entry - sl0);
+        const isLong = row.side === 'LONG';
+        const pb = isLong
+          ? Math.max(entry - risk * 0.1, entry + 0.3 * Math.max(0, px - entry))
+          : Math.min(entry + risk * 0.1, entry - 0.3 * Math.max(0, entry - px));
+        const pbE = +pb.toFixed(4);
+        const pbSl = isLong ? Math.min(sl0, pbE - risk) : Math.max(sl0, pbE + risk);
+        const pbT1 = isLong ? pbE + (t1_0 - entry) : pbE - (entry - t1_0);
+        const pbT2 = isLong ? pbE + (t2_0 - entry) : pbE - (entry - t2_0);
+        const pbRisk = Math.abs(pbE - pbSl);
+        return { entry: pbE, sl: +pbSl.toFixed(4), t1: +pbT1.toFixed(4), t2: +pbT2.toFixed(4), risk: pbRisk };
+      })();
+      const dyn = dynRecalc?.risk > 0 ? dynRecalc : null;
+
+      // Use dynamic values for qty + order; fall back to plan values
+      const _entry = dyn ? dyn.entry : entry;
+      const _sl = dyn ? dyn.sl : sl;
+      const _t1 = dyn ? dyn.t1 : t1;
+      const _t2 = dyn ? dyn.t2 : t2;
+      const _risk = dyn ? dyn.risk : riskPerUnit;
+
+      // ---------- v21.50.0 [LIVE-LTP RE-ANCHOR GUARD] (fix #1 + #2) ----------
+      // LEDGER EVIDENCE: 12 of 18 INITIAL_SL_PROTECTIVE_EXIT rows closed in
+      // 0.1–1.7 s of opening — the entry price was stamped from a STALE board
+      // row while live price had already moved, so the trade opened born-dead
+      // and the deep monitor protective-closed it a moment later. Two hard
+      // invariants must hold AT OPEN TIME, re-checked against the freshest
+      // live price (dynRecalc re-anchors entry/SL/targets but never rejects a
+      // setup whose live price has already run through the stop):
+      //   (a) GEOMETRY — LONG: SL strictly below entry; SHORT: SL strictly
+      //       above. A violated geometry is a wrong-side stop: NEVER open it.
+      //   (b) LIVE BREACH — if live price has already run through the stop,
+      //       OR has moved adversely more than the configured adverse ratio
+      //       (≈0.1–0.15 R past the trigger), the signal is stale: REJECT, do
+      //       not chase. (preEntryRecheck above measures chase/adverse on the
+      //       row's own entry; this is the open-time check on the RE-ANCHORED
+      //       _entry/_sl actually about to be sent.)
+      {
+        const livePx = timingQuote != null ? timingQuote : (Number(row.ltp) > 0 ? Number(row.ltp) : 0);
+        const lLong = row.side === 'LONG';
+        const tolPx = Math.max(1e-9, _risk * 1e-4);
+        const geoOk = _entry > 0 && _sl > 0 && (lLong ? (_sl < _entry - tolPx) : (_sl > _entry + tolPx));
+        if (!geoOk) {
+          out.skipped.push(`${sym}: open blocked — inverted stop geometry (${row.side} entry ${_entry} · SL ${_sl}); wrong-side stop, no open`);
+          _logEvent('geometry-reject', `${sym}: ${row.side} entry ${_entry} SL ${_sl} on the wrong side of entry — rejected (no open)`);
+          continue;
+        }
+        if (livePx > 0 && _risk > 0) {
+          const stopBreached = lLong ? (livePx >= _sl - tolPx) : (livePx <= _sl + tolPx);
+          const adverseMove = lLong ? (_entry - livePx) : (livePx - _entry); // how far live ran against plan entry
+          const adverseRatio = Number(cfg.preEntryMaxAdverseRiskRatio) || 0.15;
+          const staleAdverse = adverseMove > adverseRatio * _risk;
+          if (stopBreached || staleAdverse) {
+            out.skipped.push(`${sym}: open blocked — live ${livePx} ${stopBreached ? 'breached stop' : 'stale'} ${row.side} (entry ${_entry} · SL ${_sl} · adverse ${adverseMove.toFixed(4)}${stopBreached ? ' · breach' : ` · >${adverseRatio}R`}); no chase`);
+            _logEvent('live-reanchor-reject', `${sym}: ${row.side} live ${livePx} vs entry ${_entry} / SL ${_sl} — ${stopBreached ? 'stop already breached' : `adverse ${adverseMove.toFixed(4)} > ${adverseRatio}R`} → rejected stale entry`);
+            continue;
+          }
+        }
+      }
+
       // qty: risk-based (₹ → USDT risk for usd desks), rounded, notional-capped
       // v21.35.6 [UNIVERSAL MULTI-TRADE]: batch me har trade ko wallet ka
       // (1/plannedCount) hissa — total margin budget ek single full-size
       // trade ke barabar rehta hai, na ki N×. Legacy mode: plannedCount=1.
       const riskBudget = (isUsd ? riskCaps.effectiveRiskINR / fxRate : riskCaps.effectiveRiskINR)
         / (plannedCount > 1 ? plannedCount : 1); // USDT | INR
-      const rawQty = riskBudget / riskPerUnit;
+      const rawQty = riskBudget / _risk;
       let qty = isUsd ? Math.floor(rawQty * 10000) / 10000 : Math.floor(rawQty);
       // v21.35.6: the per-trade notional headroom is also split across the
       // planned batch (each trade gets ≤ (total-notional-budget)/N), so a
@@ -5301,10 +5389,10 @@ export async function mtfAutoTick(p = {}) {
         cfg.maxNotionalPerTradeINR,
         (cfg.maxPositionsINR - _openNotionalINR(isLiveSession)) / (plannedCount > 1 ? plannedCount : 1),
       );
-      const capQty = isUsd ? (notionalCapINR / fxRate) / entry : notionalCapINR / entry;
+      const capQty = isUsd ? (notionalCapINR / fxRate) / _entry : notionalCapINR / _entry;
       if (qty > capQty) qty = isUsd ? Math.floor(capQty * 10000) / 10000 : Math.floor(capQty);
       const minQty = isUsd ? 0.0001 : 1;
-      if (!(qty >= minQty)) { out.skipped.push(`${sym}: qty too small after caps (SL ${riskPerUnit.toFixed(4)})`); continue; }
+      if (!(qty >= minQty)) { out.skipped.push(`${sym}: qty too small after caps (SL ${_risk.toFixed(4)})`); continue; }
 
       // v21.36.9 [METALS-ONLY XAU/XAG]: per-symbol leverage override —
       // XAU 50x / XAG 25x. The generic wallet-tier leverage (10x) is bypassed
@@ -5326,8 +5414,8 @@ export async function mtfAutoTick(p = {}) {
         walletINR: effectiveWalletINR,
         riskPerTradeINR: riskCaps.effectiveRiskINR,
         riskPerTradePct: riskCaps.activeRiskPct,
-        entry,
-        stopLoss: sl,
+        entry: _entry,
+        stopLoss: _sl,
         maxNotionalINR: notionalCapINR,
         leverage,
         fxRate: isUsd ? fxRate : 1,
@@ -5344,7 +5432,7 @@ export async function mtfAutoTick(p = {}) {
           : riskCaps.effectiveWalletDeployPct,
         cfg,
       });
-      const feeBePrice = feeBreakevenFloor({ entry, side: row.side, market: execMarket });
+      const feeBePrice = feeBreakevenFloor({ entry: _entry, side: row.side, market: execMarket });
       // P2.1: strict live-only mode (executionMode==='live') enforces the
       // ACTION floor (65); paper/notify keep the stored universalLiveFloor so
       // backtests stay byte-identical.
@@ -5429,9 +5517,9 @@ export async function mtfAutoTick(p = {}) {
           quoteAgeMs: preFreshness ? preFreshness.ageMs : null,
           quoteSource: preFreshness ? preFreshness.source : null,
           thresholds: {
-            maxChaseRiskRatio: Number(cfg.preEntryMaxChaseRiskRatio) || 0.25,
-            maxAdverseRiskRatio: Number(cfg.preEntryMaxAdverseRiskRatio) || 0.20,
-            maxRowAgeMs: Number(cfg.preEntryMaxRowAgeMs) || 120_000,
+            maxChaseRiskRatio: Number(cfg.preEntryMaxChaseRiskRatio) || 0.10,
+            maxAdverseRiskRatio: Number(cfg.preEntryMaxAdverseRiskRatio) || 0.15,
+            maxRowAgeMs: Number(cfg.preEntryMaxRowAgeMs) || 60_000,
             maxQuoteAgeMs: Number(cfg.preEntryMaxQuoteAgeMs) || 5_000,
           },
         });
@@ -5573,10 +5661,10 @@ export async function mtfAutoTick(p = {}) {
           continue;
         }
         const liveQuality = evaluateLiveEntryQuality(row, {
-          entry,
-          stopLoss: sl,
+          entry: _entry,
+          stopLoss: _sl,
           atrPct: entryAtrPct,
-          atr: measuredRowAtr({ ...row, entry, stopLoss: sl }),
+          atr: measuredRowAtr({ ...row, entry: _entry, stopLoss: _sl }),
         });
         if (liveQuality.blocked) {
           // v21.44.0: direction remains a hard safety block (also enforced
@@ -5858,7 +5946,7 @@ export async function mtfAutoTick(p = {}) {
       const res = paper.openPaperTrade?.({
         symbol: sym,
         direction: row.side,
-        entry, qty, stopLoss: sl, target1: t1, target2: t2,
+        entry: _entry, qty, stopLoss: _sl, target1: _t1, target2: _t2,
         market: execMarket,
         leverage,
         feeBreakevenPrice: feeBePrice,
@@ -5917,7 +6005,7 @@ export async function mtfAutoTick(p = {}) {
 
           liveOrderResult = await p.liveExecute({
             symbol: sym, market: execMarket, side: row.side,
-            entry, stopLoss: sl, target1: t1, target2: t2,
+            entry: _entry, stopLoss: _sl, target1: _t1, target2: _t2,
             qty, leverage, marginUSDT: marginUsdtVal,
             walletINR: effectiveWalletINR,
             walletDeployPct: w95.walletDeployPct,
@@ -7035,7 +7123,16 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   // normal pullback never qualifies — that is the whipsaw firewall.
   const minLossR = clampN(cfg.superAgentMinLossR, -0.90, -0.10, -0.35);
   const superAgentAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? Math.max(UC_FLIP_MIN_AGE_MS_LIVE, 60_000) : UC_FLIP_MIN_AGE_MS_PAPER);
-  const adverseConfirmed = Boolean(ucFlipConfirmed || (input.velocityAdverse === true && tickFresh));
+  // v21.50.0 [FIX #4 — MINIMAL-LOSS ONLY ON 15m STRUCTURE BREAK]: a raw WS
+  // tick-velocity flick (velocityAdverse) used to confirm the minimal-loss exit
+  // on its own and cut 36 trades at ~-0.3R while 15m structure was still intact
+  // (many still held 0.2–0.6R MFE, recoverable). The flick now only confirms
+  // when the BOARD structure has actually broken against us (revByRow: fused
+  // board row flipped the side / context dir reversed + trigger). A pullback
+  // with an intact 15m HTF no longer triggers the exit. The confirmed-flip
+  // path (ucFlipConfirmed — structurally-confirmed reversal) is unchanged.
+  const velocityFlickConfirmed = Boolean(input.velocityAdverse === true && tickFresh && revByRow === true);
+  const adverseConfirmed = Boolean(ucFlipConfirmed || velocityFlickConfirmed);
   const superAgentMinimalLossExit = Boolean(
     cfg.superAgentEnabled !== false
     && cfg.superAgentMinimalLossExit !== false

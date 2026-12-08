@@ -1263,6 +1263,30 @@ export async function fetchMtfDualBoard(
   } catch { return null; }
 }
 
+export interface CryptoUniversalView {
+  ok: boolean;
+  market: string;
+  mode: string;
+  view: string;
+  longs: MtfDualRow[];
+  shorts: MtfDualRow[];
+  totalScanned: number;
+  asOf: number | null;
+}
+
+export async function fetchCryptoUniversalBoard(opts: { mode?: TradePlanModeId; holdMin?: number; minScore?: number; fresh?: boolean } = {}): Promise<CryptoUniversalView | null> {
+  try {
+    const qs = new URLSearchParams();
+    if (opts.mode) qs.set('mode', opts.mode);
+    if (opts.holdMin) qs.set('hold', String(Math.round(opts.holdMin)));
+    if (opts.minScore) qs.set('minScore', String(Math.round(opts.minScore)));
+    if (opts.fresh) qs.set('fresh', '1');
+    const r = await apiFetch(`${getProxyBase()}/api/ai/mtf-dual/crypto-universal?${qs.toString()}&t=${Date.now()}`, { signal: AbortSignal.timeout(120000) });
+    const j = await r.json().catch(() => null);
+    return j as CryptoUniversalView | null;
+  } catch { return null; }
+}
+
 export interface MtfAutoStatus {
   ok: boolean; enabled: boolean; mode?: TradePlanModeId; holdMin?: number | null;
   /** v21.24.0 Phase 0: naye LIVE/UC-flip entries paused; existing positions managed. */

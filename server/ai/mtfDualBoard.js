@@ -1681,19 +1681,17 @@ function _candidateUniverseSize(mkt) {
   return 20;
 }
 
-// P3: widened CRYPTO liquid-perps universe. The original 19 are kept in place
-// FIRST so the default-18 slice is byte-identical to the pre-P3 board; the
-// appended symbols only surface when MTF_BOARD_CRYPTO_UNIVERSE is raised.
-// Every symbol is scored by the SAME honest engine (no weight/cap changes) —
-// a wider pool simply gives more rows the chance to reach 80+.
-// USER SPEC: CRYPTO board me sirf BTC + ETH — baaki sab generic cryptos
-// (SOL, BNB, XRP, DOGE, ADA, AVAX, LINK, SUI, NEAR, INJ, ARB, OP, DOT,
-// WLD, ZRO, LTC, BCH, ETC, TRX, POL, AAVE, UNI, ATOM, FIL, APT, TIA,
-// LDO, MKR, ENA, IMX, JUP, PYTH, ORDI, SEI, EIGEN, PEPE, SHIB, WIF,
-// GRT, RNDR, FET, KAS, SNX, BOND, XLM) PERMANENTLY REMOVED.
-// XAU + XAG METALS untouched (already separate METALS lane).
+// v21.47.x [CRYPTO UNIVERSE RESTORE]: full liquid perps list for board + auto.
+// USER SPEC: "Crypto Universal" button — BTC/ETH/XAU/XAG exclude, top 4 LONG + top 4 SHORT trending.
+// PINNED assets (BTC/ETH/XAU/XAG) board me sticky rehti hain via PINNED_SYMBOLS;
+// universal view me unko EXCLUDE karke sirf trending mid-caps dikhate hain.
 const _CRYPTO_UNIVERSE = [
-  'BTC', 'ETH',
+  'BTC','ETH','SOL','BNB','XRP','DOGE','ADA','AVAX','LINK',
+  'SUI','NEAR','INJ','ARB','OP','DOT','WLD','ZRO','LTC',
+  'BCH','ETC','TRX','POL','AAVE','UNI','ATOM','FIL','APT',
+  'TIA','LDO','MKR','ENA','IMX','JUP','PYTH','ORDI','SEI',
+  'EIGEN','PEPE','SHIB','WIF','GRT','RNDR','FET','KAS','SNX',
+  'BOND','XLM','ONDO','TRB','DYDX','PENDLE','MEME',
 ];
 
 export const DEFAULT_DUAL_SYMBOLS = {
@@ -1729,8 +1727,18 @@ function rankDualRows(rows, minBar = 75) {
     const bFresh = (b.earlyIgnition || b.trigger?.pullbackReclaim || ((b.context?.barsInTrend ?? 5) <= 8)) ? 3 : 0;
     const aAi = (a.aiGuard?.approvedCount ?? 0) >= 3 ? 2 : 0;
     const bAi = (b.aiGuard?.approvedCount ?? 0) >= 3 ? 2 : 0;
-    const aEff = (a.superScore ?? 0) + (a.directionVerified ? 4 : 0) + aFresh + aAi + (a.dualAligned ? 1 : 0);
-    const bEff = (b.superScore ?? 0) + (b.directionVerified ? 4 : 0) + bFresh + bAi + (b.dualAligned ? 1 : 0);
+    // v21.50.0 [FIX #3 — PAKKA RECALIBRATION]: the accuracy lab (30d/9sym)
+    // found PAKKA-certified (directionVerified) rows underperforming on NET R
+    // vs CONFLICT-survivor rows, so the certificate was "working backwards"
+    // when it got the dominant +4 boost here — fresh, genuinely-clean signals
+    // were being crowded out of top priority by the PAKKA flag. De-weight the
+    // PAKKA bonus to +1 (still a tie-breaker, no longer the primary key) so
+    // ranking keys off real signal strength first. The ENFORCE gate
+    // (mtfAutoLink row.directionVerified !== true blocks live/paper entry) is
+    // deliberately UNTOUCHED — this is signal-quality recalibration only, not
+    // loosening an MTF entry gate.
+    const aEff = (a.superScore ?? 0) + (a.directionVerified ? 1 : 0) + aFresh + aAi + (a.dualAligned ? 1 : 0);
+    const bEff = (b.superScore ?? 0) + (b.directionVerified ? 1 : 0) + bFresh + bAi + (b.dualAligned ? 1 : 0);
     return bEff - aEff;
   });
   return candidateRows;
@@ -2353,6 +2361,29 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     }
   }
   return payload;
+}
+
+/**
+ * v21.47.x [CRYPTO UNIVERSAL VIEW]: analyze ALL crypto symbols (BTC/ETH/XAU/XAG excluded)
+ * and return top 4 LONG + top 4 SHORT trending by superScore.
+ * Used by the "Crypto Universal" button on the MTF Dual Board.
+ */
+export async function getCryptoUniversalBoard(opts = {}) {
+  const fullBoard = await getDualMtfBoard({ market: 'CRYPTO', mode: opts.mode || 'PRIMARY_5M', holdMin: opts.holdMin, minScore: opts.minScore || 65, limit: 50, fresh: opts.fresh });
+  const EXCLUDE = new Set(['BTC', 'ETH', 'XAU', 'XAG']);
+  const midcaps = (fullBoard.rows || []).filter(r => r.ok && !EXCLUDE.has(String(r.symbol || '').toUpperCase()));
+  const longs = midcaps.filter(r => r.side === 'LONG').sort((a, b) => (b.superScore ?? 0) - (a.superScore ?? 0)).slice(0, 4);
+  const shorts = midcaps.filter(r => r.side === 'SHORT').sort((a, b) => (b.superScore ?? 0) - (a.superScore ?? 0)).slice(0, 4);
+  return {
+    ok: true,
+    market: 'CRYPTO',
+    mode: fullBoard.mode,
+    view: 'UNIVERSAL',
+    longs,
+    shorts,
+    totalScanned: midcaps.length,
+    asOf: Date.now(),
+  };
 }
 
 /** Return all warm cached MTF Dual Boards (within 90s) so the 15s Signal Recheck

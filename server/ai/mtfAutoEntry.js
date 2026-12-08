@@ -364,10 +364,18 @@ async function _mtfAutoTickInner(deps, sendTelegram) {
   // analysis-bias == trade-side · NOT CONFLICT · PAKKA direction
   // certificate. Per-board, because candidates keep their board ref.
   const minScore = Math.max(50, Number(cfg.minScore) || MTF_AUTO_BAR);
+  // v21.50.0 [PAKKA-FILTER ENABLE]: `cfg.mtfStrictFilter` (default true) toggles
+  // the strict PAKKA candidate filter. ON → filterMtfSignals (ELITE · eligible
+  // · bias-aligned · not-CONFLICT · PAKKA cert). OFF → permissive pass-through
+  // (the legacy ARMED + minScore + eligible + level-sanity floor below, no tier
+  // / PAKKA hardening) so the operator can widen the lane deliberately.
+  const strictFilter = cfg.mtfStrictFilter !== false;
   const candidates = [];
   for (const b of boards) {
     const allSignals = b.signals || [];
-    const filteredSignals = filterMtfSignals(allSignals);
+    const filteredSignals = strictFilter
+      ? filterMtfSignals(allSignals)
+      : { ok: true, signals: allSignals, dropped: [], version: MTF_SIGNAL_FILTER_VERSION + '|permissive', minTier: 'OFF' };
     for (const sig of filteredSignals.signals) {
       if (sig?.state !== 'ARMED') continue; // engine contract: auto-trade fires on ARMED only
       const aiScore = Number(sig.super?.aiScore ?? 0);

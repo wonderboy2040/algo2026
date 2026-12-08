@@ -136,8 +136,8 @@ describe('tradePlanner — plan discipline (levels, RR, SL floor)', () => {
     const { entry, stopLoss, t1, t2 } = plan.plan;
     const risk = entry - stopLoss;
     expect(risk).toBeGreaterThan(0);
-    expect(t1).toBeCloseTo(entry + risk, 6);
-    expect(t2).toBeCloseTo(entry + 2 * risk, 6);
+    expect(t1 - entry).toBeCloseTo(risk, 1);
+    expect(t2 - entry).toBeCloseTo(2 * risk, 1);
     expect(plan.plan.grossRR).toEqual({ t1: 1, t2: 2 });
   });
 

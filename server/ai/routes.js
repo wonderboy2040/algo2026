@@ -1192,6 +1192,23 @@ export function registerAITradingRoutes(app, deps) {
     }
   });
 
+  // v21.47.x [CRYPTO UNIVERSAL]: top 4 LONG + top 4 SHORT trending (BTC/ETH/XAU/XAG excluded)
+  app.get('/api/ai/mtf-dual/crypto-universal', async (req, res) => {
+    try {
+      const { getCryptoUniversalBoard } = await import('./mtfDualBoard.js');
+      const out = await getCryptoUniversalBoard({
+        mode: String(req.query.mode || 'PRIMARY_5M').toUpperCase(),
+        holdMin: req.query.hold != null ? Number(req.query.hold) : null,
+        minScore: req.query.minScore != null ? Number(req.query.minScore) : 65,
+        fresh: req.query.fresh === '1' || req.query.fresh === 'true',
+      });
+      res.set('Cache-Control', 'no-store');
+      res.json(out);
+    } catch (e) {
+      jsonError(res, 500, 'crypto universal board failed', e);
+    }
+  });
+
   app.get('/api/ai/mtf-dual/board', async (req, res) => {
     try {
       const market = normMarket(req.query.market);
