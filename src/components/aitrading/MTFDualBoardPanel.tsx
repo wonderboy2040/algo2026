@@ -1817,8 +1817,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       )}
                       {isPakka && (r.side === 'LONG' || r.side === 'SHORT') && (
                         <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-black border ${long ? 'bg-emerald-500/25 text-emerald-100 border-emerald-400/60' : 'bg-rose-500/25 text-rose-100 border-rose-400/60'}`}
-                          title="Pakka Verified Direction Lock: Deep Context TF + Action Trigger TF + 8 Institutional Indicators Aligned + Zero Trap/Wall Veto + Cross-Engine Direction Match">
-                          🔒 PAKKA {r.side} VERIFIED
+                          title="PAKKA = ticket INTEGRITY certificate (direction lock + geometry + no trap/wall veto). Ye 'strong edge' nahi — measured edge niche MTF-FUSION (superScore) aur P(win) metric me dekho.">
+                          🔒 PAKKA · ticket OK
                         </span>
                       )}
                       {isHighConviction && (

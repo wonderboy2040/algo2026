@@ -37,6 +37,7 @@ import { sendTelegramMessage } from '../ai/secrets.js';
 import { makeOrbCrypto } from './strategies/orbCrypto.js';
 import { makeLvl } from './strategies/lvl.js';
 import orbIn from './strategies/orbIn.js';
+import { createMomentumStrategy } from './strategies/momentum.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -53,6 +54,12 @@ export const STRATEGIES = {
   orb_crypto_ny: { factory: () => makeOrbCrypto({ session: 'ny' }), symbols: () => ['BTC', 'ETH'], universe: 'crypto' },
   lvl: { factory: () => makeLvl({ desk: 'crypto' }), symbols: () => ['BTC', 'ETH'], universe: 'crypto' },
   lvl_in: { factory: () => makeLvl({ desk: 'india' }), symbols: () => ['NIFTY'], universe: 'india' },
+  momentum: { 
+    factory: () => createMomentumStrategy(), 
+    symbols: () => ['BTC', 'ETH', 'SOL', 'NIFTY'], 
+    universe: 'multi',
+    desk: 'crypto' 
+  },
 };
 
 export function botsEnabled(env = process.env) {
@@ -72,6 +79,7 @@ export class BotRunner {
     ai = null,                 // v21.14: { jev } provider registry (buildProviders se)
     execPort = null,           // PaperPort-like (open/setProtection/close)
     telegram = { enabled: false },
+    strategies = null,         // optional custom strategies map (for multi-bot system)
   } = {}) {
     this.stateDir = stateDir || env.BOT_STATE_DIR || DEFAULT_STATE_DIR;
     this.env = env;
@@ -96,6 +104,10 @@ export class BotRunner {
     }
     this.candleProvider = candleProvider;
     this.markPriceProvider = markPriceProvider;
+    // Store custom strategies for multi-bot system
+    if (strategies) {
+      this._customStrategies = strategies;
+    }
     // v21.2.0 (dual-provider plan Step-4): provider registry. Purana `jev`
     // param back-compat ke liye ai.jev pe map hota hai — existing callers
     // (tests, scripts) aise hi chalte rahenge. v21.14: laya removed.
@@ -122,6 +134,13 @@ export class BotRunner {
   }
 
   strategyFor(botId) {
+    // Use custom strategies if provided (for multi-bot system), otherwise use module-level STRATEGIES
+    if (this._customStrategies && this._customStrategies[botId]) {
+      const s = this._customStrategies[botId];
+      if (!this._strategies) this._strategies = {};
+      if (!this._strategies[botId]) this._strategies[botId] = s.factory();
+      return this._strategies[botId];
+    }
     const s = STRATEGIES[botId];
     if (!s) return null;
     if (!this._strategies) this._strategies = {};

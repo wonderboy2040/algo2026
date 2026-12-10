@@ -158,8 +158,9 @@ export const TradePlanPanel = memo(function TradePlanPanel({ symbol, market, sid
         <div className="flex items-center gap-1.5 flex-wrap">
           {plan && <span className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${biasChip.cls}`}>{biasChip.txt}</span>}
           {plan?.directionVerified && plan?.side && (
-            <span className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${plan.side === 'LONG' ? 'text-emerald-100 bg-emerald-500/20 border-emerald-400/50' : 'text-rose-100 bg-rose-500/20 border-rose-400/50'}`}>
-              🔒 PAKKA {plan.side} VERIFIED
+            <span className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${plan.side === 'LONG' ? 'text-emerald-100 bg-emerald-500/20 border-emerald-400/50' : 'text-rose-100 bg-rose-500/20 border-rose-400/50'}`}
+              title="PAKKA = ticket integrity certificate (direction + geometry + veto-free). Edge alag measured hota hai.">
+              🔒 PAKKA · ticket OK
             </span>
           )}
           {plan?.worldIndicators && (

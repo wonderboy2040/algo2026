@@ -47,6 +47,13 @@ import { registerIntradayRoutes } from './intraday/routes.js';
 import { registerTelegramWebhook } from './telegram/webhook.js';
 // v9.1: graceful-shutdown flushers for the debounced intraday writers.
 import { flushPaperState } from './intraday/paperTrading.js';
+// Multi-bot coordination imports
+import { registerMultiBotRoutes } from './bots/multiRoutes.js';
+import { BotRunner } from './bots/botRunner.js';
+import { makeOrbCrypto } from './bots/strategies/orbCrypto.js';
+import { makeLvl } from './bots/strategies/lvl.js';
+import orbIn from './bots/strategies/orbIn.js';
+import { createMomentumStrategy } from './bots/strategies/momentum.js';
 // v13.2 B6: bandwidth telemetry — REST wire bytes + SSE frame bytes + alerts
 import { bandwidthMiddleware, trackBytes, initBandwidthAlerts } from './ai/bandwidth.js';
 import { sendTelegramMessage } from './ai/secrets.js';
@@ -3783,4 +3790,41 @@ try {
   }, 3600000).unref?.();
 } catch (e) {
   console.log(`[champion] watch arm failed (non-fatal): ${String(e?.message || e).slice(0, 100)}`);
+}
+
+// ============================================================
+// MULTI-BOT COORDINATION ROUTES (v21.45.0)
+// ------------------------------------------------------------
+// Ultrafast signal aggregation from multiple specialized bots:
+//   • orb_crypto_utc, orb_crypto_london, orb_crypto_ny (ORB session bots)
+//   • lvl_crypto (Liquidity sweep detector)
+//   • momentum (EMA crossover momentum bot)
+//   • orb_in (India session ORB)
+// Combined using weighted consensus for strong trade signals
+// ============================================================
+try {
+  // Create candle provider for multi-bot system
+  const multiBotCandleProvider = async (symbol, desk) => {
+    const r = await provideBotsCandlesWithSource(symbol, desk);
+    if (r) markCacheNote(desk, symbol, r.bars);
+    return r ? r.bars : null;
+  };
+
+  const botRunner = new BotRunner({
+    stateDir: path.join(__dirname, 'data', 'bots'),
+    env: process.env,
+    candleProvider: multiBotCandleProvider,
+    strategies: {
+      orb_crypto_utc: { factory: () => makeOrbCrypto({ session: 'utc' }), symbols: () => ['BTC', 'ETH', 'SOL'], universe: 'crypto' },
+      orb_crypto_london: { factory: () => makeOrbCrypto({ session: 'london' }), symbols: () => ['BTC', 'ETH'], universe: 'crypto' },
+      orb_crypto_ny: { factory: () => makeOrbCrypto({ session: 'ny' }), symbols: () => ['BTC', 'ETH'], universe: 'crypto' },
+      orb_in: { factory: () => orbIn, symbols: () => ['NIFTY'], universe: 'india' },
+      lvl_crypto: { factory: () => makeLvl({ desk: 'crypto' }), symbols: () => ['BTC', 'ETH'], universe: 'crypto' },
+      momentum: { factory: () => createMomentumStrategy(), symbols: () => ['BTC', 'ETH', 'SOL', 'NIFTY'], universe: 'multi', desk: 'crypto' },
+    }
+  });
+  registerMultiBotRoutes(app, botRunner);
+  console.log('[multi-bot] Coordination routes registered: /api/bots/multi/*');
+} catch (e) {
+  console.error('[multi-bot] Failed to register routes:', e?.message || e);
 }

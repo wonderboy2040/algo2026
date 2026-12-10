@@ -1,7 +1,7 @@
 {
   "name": "advance-pro-intelligence",
   "private": true,
-  "version": "21.46.1",
+  "version": "21.51.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

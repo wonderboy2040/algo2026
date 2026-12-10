@@ -78,6 +78,12 @@ export const PLAN_MODES = {
     // reachable banati hai — 18 bars, abhi bhi ultra-fast (1.5h ka trade).
     defaultHoldMin: 90, minHoldMin: 30, maxHoldMin: 180,
     atrSlMult: 1.8,
+    // v21.51.0 [F3 — TARGET/HOLD STRUCTURE]: measured MFE (mtf-accuracy-lab,
+    // 30d, 9 symbols): 54.8% trades +0.5R tak pahunchte hain, sirf 29% +1R
+    // tak. Hard-coded T1 = 1.0R isliye majority trades me unreachable tha —
+    // price 0.6R par palat jata tha aur SL hit hota tha. T1 ko measured
+    // reachable zone me rakho; T2 (2R) runner hi rehta hai.
+    t1RMultiple: 0.6,
   },
   INTRADAY: {
     id: 'INTRADAY', label: '15m → 5m', tag: 'INTRADAY',
@@ -85,6 +91,7 @@ export const PLAN_MODES = {
     contextMin: 15, triggerMin: 5,
     defaultHoldMin: 45, minHoldMin: 10, maxHoldMin: 180,
     atrSlMult: 1.85,
+    t1RMultiple: 0.8,   // v21.51.0 F3 — 15m context ko thoda zyada room
   },
   SWING: {
     id: 'SWING', label: '1h → 15m', tag: 'SWING',
@@ -92,6 +99,7 @@ export const PLAN_MODES = {
     contextMin: 60, triggerMin: 15,
     defaultHoldMin: 150, minHoldMin: 30, maxHoldMin: 600,
     atrSlMult: 1.9,
+    t1RMultiple: 1.0,   // v21.51.0 F3 — swing me full 1R T1 (longer hold)
   },
   SCALP: {
     id: 'SCALP', label: '5m → 1m', tag: 'SCALP',
@@ -99,6 +107,7 @@ export const PLAN_MODES = {
     contextMin: 5, triggerMin: 1,
     defaultHoldMin: 20, minHoldMin: 5, maxHoldMin: 60,
     atrSlMult: 1.3,
+    t1RMultiple: 0.5,   // v21.51.0 F3 — 1m trigger, chhota measured target
   },
 };
 
@@ -943,7 +952,10 @@ export function buildPlanFromCandles(p = {}) {
   }
   const risk = Math.abs(entry - stopLoss);
   const riskPct = (risk / entry) * 100;
-  const t1 = side === 'LONG' ? entry + risk : entry - risk;
+  // v21.51.0 F3 — T1 ab mode-wise measured multiple (default 1R = purana
+  // behaviour). T2 2R par hi rehta hai: T1 partial-book, T2 runner.
+  const t1R = Number(mode.t1RMultiple) > 0 ? Number(mode.t1RMultiple) : 1;
+  const t1 = side === 'LONG' ? entry + t1R * risk : entry - t1R * risk;
   const t2 = side === 'LONG' ? entry + 2 * risk : entry - 2 * risk;
   const nearestStructTarget = side === 'LONG' ? swingHigh(p.ctxCandles, 20) : swingLow(p.ctxCandles, 20);
 
@@ -961,7 +973,7 @@ export function buildPlanFromCandles(p = {}) {
   const costPct = costTotal != null ? (costTotal / (qtyProbe * entry)) * 100 : (isUsdDesk ? 0.10 : 0.082);
   const costInR = costTotal != null ? costTotal : null;
   const costR = costPct / Math.max(0.01, riskPct); // cost in R units (1R = riskPct of price)
-  const netRR_T1 = (riskPct - costPct) / (riskPct + costPct); // (reward% − cost%) / (risk% + cost%)
+  const netRR_T1 = (t1R * riskPct - costPct) / (riskPct + costPct); // (reward% − cost%) / (risk% + cost%)
   const netRR_T2 = (2 * riskPct - costPct) / (riskPct + costPct);
 
   // ---- size (agar capital diya) ----
@@ -989,7 +1001,7 @@ export function buildPlanFromCandles(p = {}) {
   const fit = tfFit({
     triggerAtrPct: rawTrigAtrPct,
     holdMin, triggerMin: mode.triggerMin,
-    riskPct, t1Pct: riskPct, t2Pct: 2 * riskPct,
+    riskPct, t1Pct: t1R * riskPct, t2Pct: 2 * riskPct,
   });
 
   // ---- checklist ----
@@ -1002,7 +1014,7 @@ export function buildPlanFromCandles(p = {}) {
     { id: 'notExtended', label: 'Not overextended (chase nahi)', ok: !trigForSide?.overextended, detail: trigForSide?.overextended ? 'price EMA20 se bahut door — pullback ka wait' : 'entry ke liye reasonable distance' },
     { id: 'costOk', label: 'Cost ≤ 0.20R', ok: costR <= 0.2, detail: `round-trip cost ≈ ${costR.toFixed(3)}R (${costPct.toFixed(3)}% of price vs SL ${riskPct.toFixed(2)}%)` },
     { id: 'tfFit', label: `Hold window (${holdMin} min) TF ke saath fit`, ok: fit.verdict === 'GOOD' || fit.verdict === 'OK', detail: `${fit.verdict} — expected travel ${fit.expectedTravelPct}% vs T1 ${fit.t1Pct}%` },
-    { id: 'rr', label: 'Net RR (cost ke baad) ≥ 1.4', ok: netRR_T1 >= 1.4 || netRR_T2 >= 1.4, detail: `net RR: T1 ${netRR_T1.toFixed(2)} · T2 ${netRR_T2.toFixed(2)} (gross T1 1.0 / T2 2.0)` },
+    { id: 'rr', label: 'Net RR (cost ke baad) ≥ 1.4', ok: netRR_T1 >= 1.4 || netRR_T2 >= 1.4, detail: `net RR: T1 ${netRR_T1.toFixed(2)} · T2 ${netRR_T2.toFixed(2)} (gross T1 ${t1R.toFixed(2)} / T2 2.0)` },
   ];
 
   // ---- warnings ----
@@ -1095,13 +1107,13 @@ export function buildPlanFromCandles(p = {}) {
       stopLoss: ladder.stopLoss, stopBasis,
       stopPct: r2(riskPct), riskPerShare: pRound(risk),
       t1: ladder.t1, t2: ladder.t2,
-      t1RewardPct: r2(riskPct), t2RewardPct: r2(2 * riskPct),
+      t1RewardPct: r2(t1R * riskPct), t2RewardPct: r2(2 * riskPct),
       nearestStructureTarget: pRound(nearestStructTarget),
       wideStructureStop: pRound(wideStructAdj),
       wideStopNote: wideStructAdj != null && Math.abs(entry - wideStructAdj) > 1.8 * Math.abs(entry - stopLoss)
         ? `20-bar structure stop (${pRound(wideStructAdj)}) bahut wide hai — intraday ke liye plan wala tight stop use karo, wide stop swing-hold ke liye hai.`
         : null,
-      grossRR: { t1: 1, t2: 2 },
+      grossRR: { t1: t1R, t2: 2 },
       netRR: { t1: r2(netRR_T1), t2: r2(netRR_T2) },
       qty, qtyRaw: rawQty, qtyCapped, leverage, riskInr, capital: capital ?? null, riskPctPerTrade,
     },
@@ -1194,5 +1206,6 @@ export function planModeList() {
   return Object.values(PLAN_MODES).map(m => ({
     id: m.id, label: m.label, contextTf: m.contextTf, triggerTf: m.triggerTf,
     defaultHoldMin: m.defaultHoldMin, minHoldMin: m.minHoldMin, maxHoldMin: m.maxHoldMin,
+    t1RMultiple: m.t1RMultiple ?? 1,
   }));
 }

@@ -179,6 +179,17 @@ export const MTF_AUTO_DEFAULTS = {
   dailyLossPct: 0,                 // 0 = off; >0 = new-entry stop after -X% day
   mode: 'PRIMARY_5M',           // 5m → 5m primary (both context + trigger on 5m)
   holdMin: null,                // null → mode ka default (PRIMARY_5M 30 / INTRADAY 45 / SWING 120 / SCALP 25)
+  // v21.51.0 [LIQUID-UNIVERSE + PAKKA FILTER — CONFIG-PLUMBED]: dono keys pehle
+  // sirf read hoti thi (allowlist sanitizer unko drop kar deta tha), isliye
+  // operator ka saved value runtime par pahunchta hi nahi tha aur status me
+  // dikhta bhi nahi tha. Ab ye MTF_AUTO_DEFAULTS ka hissa hain: POST
+  // /api/ai/mtf-auto/config se settable, persisted, aur status me visible.
+  //   liquidUniverseRestrict: true → auto lane sirf `liquidUniverse` symbols.
+  //   mtfStrictFilter: true → strict PAKKA candidate filter (ELITE · bias-
+  //     aligned · not-CONFLICT · PAKKA cert); false = permissive legacy floor.
+  liquidUniverseRestrict: true,
+  liquidUniverse: ['BTC', 'ETH', 'XAU', 'XAG', 'SOL', 'XRP'],
+  mtfStrictFilter: true,
   minScore: 75,                    // user spec: 75+ ACTION/STRONG
   // v21.41.0 [STRONG/ELITE-ONLY AUTO]: default ON — auto entries (paper AND
   // live) require tier STRONG/ELITE (or superScore >= 80). `false` restores
@@ -838,6 +849,23 @@ function _sanitizeCfg(cfg) {
   );
   out.autoStrongOnly = cfg.autoStrongOnly !== false
     && String(process.env.MTF_AUTO_STRONG_ONLY || '').trim() !== '0';
+  // v21.51.0 [LIQUID UNIVERSE + PAKKA FILTER] — explicit normalization so a
+  // saved value actually reaches the runtime (the allowlist spread alone would
+  // pass it through, but arrays/strings need shape validation: a typo'd list
+  // must never brick the auto lane).
+  out.liquidUniverseRestrict = cfg.liquidUniverseRestrict !== false;
+  {
+    const list = Array.isArray(cfg.liquidUniverse)
+      ? cfg.liquidUniverse
+      : MTF_AUTO_DEFAULTS.liquidUniverse;
+    const norm = list
+      .map((x) => String(x || '').trim().toUpperCase())
+      .filter((s) => /^[A-Z0-9]{2,12}$/.test(s));
+    out.liquidUniverse = norm.length
+      ? Array.from(new Set(norm)).slice(0, 40)
+      : [...MTF_AUTO_DEFAULTS.liquidUniverse];
+  }
+  out.mtfStrictFilter = cfg.mtfStrictFilter !== false;
   out.paperLiveParity = cfg.paperLiveParity !== false;
   // v21.44.2 [LEAN ENTRY LANE] — default ON; explicit opt-out only. Env
   // MTF_LEAN_ENTRY_LANE=0 restores the full legacy gate stack (the same
@@ -2867,6 +2895,26 @@ function _loadState() {
     lastTick: raw.lastTick || null,
     updatedAt: Number(raw.updatedAt) || null,
   };
+  // v21.51.0 [GEOMETRY QUARANTINE]: an OPEN row with a wrong-side stop can
+  // never be managed — the monitor would close it at a fabricated loss on the
+  // first tick. Quarantine it on load (row kept for audit, never deleted).
+  try {
+    let changed = false;
+    for (const b of _state.book) {
+      if (b.status !== 'OPEN') continue;
+      const err = ticketGeometryError({
+        side: b.side, entry: b.entry, stopLoss: b.stopLoss, t1: b.t1, t2: b.t2,
+      });
+      if (!err) continue;
+      b.status = 'CLOSED';
+      b.closeReason = 'GEOMETRY_QUARANTINE';
+      b.closedAt = Date.now();
+      b.syncError = String(err).slice(0, 200);
+      b.pnl = null;
+      changed = true;
+    }
+    if (changed) _state.updatedAt = Date.now();
+  } catch { /* never block boot on the audit */ }
   return _state;
 }
 function _persistState() {
@@ -5101,7 +5149,9 @@ export async function mtfAutoTick(p = {}) {
       // lane to the liquid set cuts that. Disabled when the flag is false or
       // the universe list is empty (fail-open).
       if (cfg.liquidUniverseRestrict !== false) {
-        const uni = Array.isArray(cfg.liquidUniverse) ? cfg.liquidUniverse.map(x => String(x).toUpperCase()).filter(Boolean) : ['BTC', 'ETH', 'XAU', 'XAG', 'SOL', 'XRP'];
+        const uni = Array.isArray(cfg.liquidUniverse) && cfg.liquidUniverse.length
+          ? cfg.liquidUniverse
+          : MTF_AUTO_DEFAULTS.liquidUniverse;
         if (uni.length > 0 && !uni.includes(sym)) {
           out.skipped.push(`${sym}: outside liquid-universe (${uni.join('/')}) — auto lane restricted`);
           continue;
@@ -5362,7 +5412,13 @@ export async function mtfAutoTick(p = {}) {
           continue;
         }
         if (livePx > 0 && _risk > 0) {
-          const stopBreached = lLong ? (livePx >= _sl - tolPx) : (livePx <= _sl + tolPx);
+          // v21.51.1 [BREACH-COMPARE FIX]: the v21.50.0 comparisons were
+          // inverted — LONG "breached" fired whenever live price sat ABOVE the
+          // stop (the healthy side), so every momentum LONG/SHORT got
+          // rejected as "stale" on the very ticks it should have entered.
+          // Breach = live has RUN THROUGH the stop: below it for LONG,
+          // above it for SHORT.
+          const stopBreached = lLong ? (livePx <= _sl + tolPx) : (livePx >= _sl - tolPx);
           const adverseMove = lLong ? (_entry - livePx) : (livePx - _entry); // how far live ran against plan entry
           const adverseRatio = Number(cfg.preEntryMaxAdverseRiskRatio) || 0.15;
           const staleAdverse = adverseMove > adverseRatio * _risk;
@@ -6719,6 +6775,16 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     openCount: open.length,
     openNotionalINR: Math.round(_openNotionalINR()),
     book: st.book.filter(b => b.closeReason !== 'PURGED_UNTRADED_ENTRY').slice(-30).reverse(),
+    // v21.51.0 [BOOK GEOMETRY AUDIT] — count of impossible tickets still in the
+    // book (should be 0; quarantine on load keeps it there). Visible so the fix
+    // is verifiable from the status API, not just from logs.
+    bookAudit: {
+      geometryViolations: st.book.filter((b) => Boolean(ticketGeometryError({
+        side: b.side, entry: b.entry, stopLoss: b.stopLoss, t1: b.t1, t2: b.t2,
+      }))).length,
+      quarantined: st.book.filter((b) => b.closeReason === 'GEOMETRY_QUARANTINE').length,
+      openRows: st.book.filter((b) => b.status === 'OPEN').length,
+    },
     events: st.events.slice(-40).reverse(),
     lastTick: st.lastTick,
     paperOnly: cfg.executionMode !== 'live',
@@ -7472,6 +7538,38 @@ export function markAutoTradeSuperAgentIdle({ symbol, market = null, reason = 'T
 }
 
 /**
+ * v21.51.0 [TICKET GEOMETRY INVARIANT — every book lane]:
+ * A wrong-side stop is not a bad signal, it is an impossible ticket. LIVE me
+ * ye instant stop-out hai; PAPER me deep monitor pehle hi tick par
+ * protective-close kar deta hai (0.1–3.9s exits ka wahi source). `paperTrading`
+ * apni validation me ise reject karta hai, par manual board lane
+ * (`recordLiveMtfBoardTrade`) seedha book me push karta tha — isliye ye guard
+ * har lane ke liye yahan hai.
+ *
+ * @returns {string|null} error text (null = geometry OK)
+ */
+export function ticketGeometryError({ side, entry, stopLoss, t1, t2 } = {}) {
+  const e = Number(entry);
+  const sl = Number(stopLoss);
+  const a = Number(t1);
+  const b = Number(t2);
+  if (!(e > 0) || !(sl > 0)) return `entry/SL missing (entry ${entry} · SL ${stopLoss})`;
+  const tol = Math.max(1e-9, Math.abs(e - sl) * 1e-4);
+  if (side === 'LONG') {
+    if (!(sl < e - tol)) return `LONG stop ${sl} is not below entry ${e}`;
+    if (a > 0 && !(a > e)) return `LONG T1 ${a} is not above entry ${e}`;
+    if (a > 0 && b > 0 && !(b >= a)) return `LONG T2 ${b} is below T1 ${a}`;
+  } else if (side === 'SHORT') {
+    if (!(sl > e + tol)) return `SHORT stop ${sl} is not above entry ${e}`;
+    if (a > 0 && !(a < e)) return `SHORT T1 ${a} is not below entry ${e}`;
+    if (a > 0 && b > 0 && !(b <= a)) return `SHORT T2 ${b} is above T1 ${a}`;
+  } else {
+    return `invalid side "${side}"`;
+  }
+  return null;
+}
+
+/**
  * v21.22.0: Registers a direct live MTF Dual Board order (/api/ai/mtf-dual/live)
  * into the Auto-Trade Deep Monitor book so 15s Signal Recheck & Deep Monitor
  * track its SL trailing, TP1/TP2 progress, and reversal profit-booking in real time.
@@ -7635,6 +7733,19 @@ export function recordLiveMtfBoardTrade(item = {}) {
     }
     if (Number(item.t1) > 0) existing.t1 = Number(item.t1);
     if (Number(item.t2) > 0) existing.t2 = Number(item.t2);
+    // v21.51.0 [GEOMETRY GUARD] — re-anchor bhi ek naya lifecycle hai; wrong-side
+    // stop ko book me le jana hi mana hai (LIVE instant stop-out / PAPER 1-tick
+    // protective close). Fail = koi mutation nahi, loud log.
+    {
+      const geoErr = ticketGeometryError({
+        side: sideNorm, entry: existing.entry, stopLoss: existing.stopLoss,
+        t1: existing.t1, t2: existing.t2,
+      });
+      if (geoErr) {
+        _logEvent('geometry-reject', `${sym} ${sideNorm} re-anchor REJECTED — ${geoErr}`);
+        return null;
+      }
+    }
     // The re-anchored order carries its own native TP/SL. Reset rolling-TP2
     // and sync state so a stale "pending" flag from the previous lifecycle
     // cannot re-arm an old target/stop on the new position.
@@ -7696,6 +7807,17 @@ export function recordLiveMtfBoardTrade(item = {}) {
   const t1 = Number(item.t1) || 0;
   const t2 = Number(item.t2) || 0;
   const qty = Number(item.qty) || 1;
+  // v21.51.0 [GEOMETRY GUARD — manual board lane]: the ledger's 3 wrong-side
+  // stop rows (BTC/AVAX/XRP LONG with the stop ABOVE entry) came through this
+  // path, which pushed straight into the book. An impossible ticket is never
+  // bookable, whatever the lane.
+  {
+    const geoErr = ticketGeometryError({ side: sideNorm, entry, stopLoss: sl, t1, t2 });
+    if (geoErr) {
+      _logEvent('geometry-reject', `${sym} ${sideNorm} manual board entry REJECTED — ${geoErr}`);
+      throw new Error(`recordLiveMtfBoardTrade: ${geoErr} (geometry invariant)`);
+    }
+  }
   const fxRate = clampN(item.fx ?? cfg.inrPerUsdt, 40, 150, 102);
   const leverage = Number(item.leverage) || computeMtfWalletLeverage(item.walletINR || cfg.walletAmountINR, cfg);
   const w95 = computeWallet95Deployment({

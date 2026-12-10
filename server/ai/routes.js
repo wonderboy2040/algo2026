@@ -1722,28 +1722,41 @@ export function registerAITradingRoutes(app, deps) {
           source: 'mtf-auto',
           label: `MTF LIVE · ${row.tier} ${row.superScore} · ${filled.leverage ?? 10}x (100% Wallet)`,
         });
-        recordLiveMtfBoardTrade({
-          paperId: paperMirror?.trade?.id ?? null,
-          orderId: liveOut.orderId,
-          positionId: liveOut.position?.id ?? null,
-          symbol: baseSym,
-          market: 'CRYPTO',
-          side,
-          entry: Number(filled.price ?? row.plan?.entry),
-          stopLoss: Number(filled.stopLoss ?? row.plan?.stopLoss),
-          t1: Number(filled.t1 ?? row.plan?.t1),
-          t2: Number(filled.t2 ?? row.plan?.t2),
-          qty: Number(filled.qty ?? row.plan?.qty ?? 1),
-          leverage: Number(filled.leverage ?? body.leverage ?? 10),
-          walletINR: filled.walletTotalINR ? Math.round(filled.walletTotalINR) : (filled.walletDeployINR ? Math.round(filled.walletDeployINR) : cfg.walletAmountINR),
-          deployedWalletINR: filled.walletDeployINR ?? null,
-          buyingPowerINR: filled.buyingPowerINR ?? null,
-          superScore: row.superScore,
-          tier: row.tier,
-          mode: row.mode || mode,
-          holdMin: row.holdMin || holdMin,
-          fx: fxLive,
-        });
+        try {
+          recordLiveMtfBoardTrade({
+            paperId: paperMirror?.trade?.id ?? null,
+            orderId: liveOut.orderId,
+            positionId: liveOut.position?.id ?? null,
+            symbol: baseSym,
+            market: 'CRYPTO',
+            side,
+            entry: Number(filled.price ?? row.plan?.entry),
+            stopLoss: Number(filled.stopLoss ?? row.plan?.stopLoss),
+            t1: Number(filled.t1 ?? row.plan?.t1),
+            t2: Number(filled.t2 ?? row.plan?.t2),
+            qty: Number(filled.qty ?? row.plan?.qty ?? 1),
+            leverage: Number(filled.leverage ?? body.leverage ?? 10),
+            walletINR: filled.walletTotalINR ? Math.round(filled.walletTotalINR) : (filled.walletDeployINR ? Math.round(filled.walletDeployINR) : cfg.walletAmountINR),
+            deployedWalletINR: filled.walletDeployINR ?? null,
+            buyingPowerINR: filled.buyingPowerINR ?? null,
+            superScore: row.superScore,
+            tier: row.tier,
+            mode: row.mode || mode,
+            holdMin: row.holdMin || holdMin,
+            fx: fxLive,
+          });
+        } catch (_recErr) {
+          // v21.51.0 recheck: the broker order above is ALREADY FILLED and the
+          // paper mirror (openPaperTradeExec) is already OPEN. A geometry
+          // invariant rejection here must NOT 500 the request into "order
+          // failed" while a live position actually exists. Fail-soft at this
+          // POST-FILL book-registration site only: log + CRITICAL Telegram so
+          // a filled-but-untracked position is LOUD, not silent. The invariant
+          // `throw` inside recordLiveMtfBoardTrade is untouched — paper/manual/
+          // auto-seed callers still reject hard. No entry gate is loosened.
+          console.error('[mtf-board-live] recordLiveMtfBoardTrade FAILED post-fill (CRYPTO)', _recErr);
+          sendTelegram(`🚨 <b>MTF BOARD LIVE · UNTRACKED POSITION</b>\nCrypto order ${liveOut.orderId ?? 'n/a'} for ${baseSym} ${side} FILLED at broker + paper mirror open, but MTF auto-book registration was rejected (${String(_recErr?.message || _recErr).slice(0, 200)}). Manually adopt & monitor — it is NOT in the auto-book SL-trail/recheck.`).catch(() => {});
+        }
         return res.json({
           ok: true,
           mode: 'live',
@@ -1799,30 +1812,40 @@ export function registerAITradingRoutes(app, deps) {
         });
       } catch { /* lock is best-effort - a filled broker position must stay manageable */ }
       const iFilled = outIndia.filled || {};
-      recordLiveMtfBoardTrade({
-        orderId: outIndia.orderId ?? null,
-        // v21.23.15 recheck: without the India journal position id the
-        // deep-monitor close path cannot find the Dhan position (it used to
-        // fall through to the CoinDCX close handler).
-        positionId: outIndia.position?.id ?? outIndia.positionId ?? outIndia.orderId ?? null,
-        symbol: baseSym,
-        market: 'INDIA',
-        side,
-        // v21.23.14: anchor the live book to the BROKER fill, not the board
-        // plan. Dhan may fill with slippage/partial qty; plan levels would
-        // corrupt every downstream SL/TP/P&L calculation.
-        entry: Number(iFilled.price) > 0 ? Number(iFilled.price) : Number(row.plan?.entry),
-        stopLoss: Number(outIndia.position?.sl) > 0 ? Number(outIndia.position.sl) : Number(row.plan?.stopLoss),
-        t1: Number(outIndia.position?.tp) > 0 ? Number(outIndia.position.tp) : Number(row.plan?.t1),
-        t2: Number(outIndia.position?.tp2) > 0 ? Number(outIndia.position.tp2) : Number(row.plan?.t2),
-        qty: Number(iFilled.qty) > 0 ? Number(iFilled.qty) : Number(outIndia.position?.qty ?? row.plan?.qty ?? 1),
-        leverage: 5,
-        walletINR: cfg.walletAmountINR,
-        superScore: row.superScore,
-        tier: row.tier,
-        mode: row.mode || mode,
-        holdMin: row.holdMin || holdMin,
-      });
+      try {
+        recordLiveMtfBoardTrade({
+          orderId: outIndia.orderId ?? null,
+          // v21.23.15 recheck: without the India journal position id the
+          // deep-monitor close path cannot find the Dhan position (it used to
+          // fall through to the CoinDCX close handler).
+          positionId: outIndia.position?.id ?? outIndia.positionId ?? outIndia.orderId ?? null,
+          symbol: baseSym,
+          market: 'INDIA',
+          side,
+          // v21.23.14: anchor the live book to the BROKER fill, not the board
+          // plan. Dhan may fill with slippage/partial qty; plan levels would
+          // corrupt every downstream SL/TP/P&L calculation.
+          entry: Number(iFilled.price) > 0 ? Number(iFilled.price) : Number(row.plan?.entry),
+          stopLoss: Number(outIndia.position?.sl) > 0 ? Number(outIndia.position.sl) : Number(row.plan?.stopLoss),
+          t1: Number(outIndia.position?.tp) > 0 ? Number(outIndia.position.tp) : Number(row.plan?.t1),
+          t2: Number(outIndia.position?.tp2) > 0 ? Number(outIndia.position.tp2) : Number(row.plan?.t2),
+          qty: Number(iFilled.qty) > 0 ? Number(iFilled.qty) : Number(outIndia.position?.qty ?? row.plan?.qty ?? 1),
+          leverage: 5,
+          walletINR: cfg.walletAmountINR,
+          superScore: row.superScore,
+          tier: row.tier,
+          mode: row.mode || mode,
+          holdMin: row.holdMin || holdMin,
+        });
+      } catch (_recErr) {
+        // v21.51.0 recheck: the Dhan order above is ALREADY FILLED. A geometry
+        // invariant rejection here must NOT 500 into "order failed" while a
+        // live India position exists. Fail-soft at this POST-FILL site only:
+        // log + CRITICAL Telegram. The invariant `throw` is untouched for the
+        // paper/manual/auto-seed callers; no entry gate is loosened.
+        console.error('[mtf-board-live] recordLiveMtfBoardTrade FAILED post-fill (INDIA)', _recErr);
+        sendTelegram(`🚨 <b>MTF BOARD LIVE · UNTRACKED POSITION</b>\nIndia order ${outIndia.orderId ?? 'n/a'} for ${baseSym} ${side} FILLED at Dhan, but MTF auto-book registration was rejected (${String(_recErr?.message || _recErr).slice(0, 200)}). Manually adopt & monitor — it is NOT in the auto-book SL-trail/recheck.`).catch(() => {});
+      }
       return res.json({
         ok: true, mode: 'live', ...outIndia,
         orderSide: directionCertificate.orderSide,
