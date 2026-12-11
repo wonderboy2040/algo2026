@@ -216,7 +216,7 @@ export function setKillSwitch(stateDir, botId, state, note) {
     try {
       const content = fs.readFileSync(statePath, 'utf8');
       stateData = JSON.parse(content);
-    } catch {}
+    } catch { /* start with clean state object when file missing or invalid */ }
     stateData.killSwitch = state;
     if (note) stateData.killSwitchNote = note;
     fs.writeFileSync(statePath, JSON.stringify(stateData, null, 2), 'utf8');

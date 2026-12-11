@@ -23,6 +23,16 @@
 import crypto from 'node:crypto';
 import { isNseOpen } from './data.js';
 import { dhanConnected, dhanPlaceOrder, dhanCancelOrder, dhanOrderStatus, dhanPositions } from './dhan.js';
+import {
+  angelConnected, angelPlaceOrder, angelCancelOrder, angelOrderStatus, angelPositions,
+} from './angelOne.js';
+
+const indiaBrokerConnected = () => angelConnected() || dhanConnected();
+const indiaBrokerFor = (p) => (p?.broker ? p.broker === 'angelone' : angelConnected());
+const indiaPlace = (args, p = null) => (indiaBrokerFor(p) ? angelPlaceOrder(args) : dhanPlaceOrder(args));
+const indiaCancel = (id, p = null) => (indiaBrokerFor(p) ? angelCancelOrder(id, 'STOPLOSS') : dhanCancelOrder(id));
+const indiaStatus = (id, p = null) => (indiaBrokerFor(p) ? angelOrderStatus(id) : dhanOrderStatus(id));
+const indiaPositions = () => (angelConnected() ? angelPositions() : dhanPositions());
 import { fetchTVIndiaBatch } from './data.js';
 import { fetchGrowwNseQuote } from './growwQuote.js';
 import { computeTrailSl, evaluateExecutionGate, buildTradePlan, fitPlanToRiskCap } from './ensemble.js';
@@ -43,11 +53,11 @@ const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
  *  entry-path jaisa 3× poll (300/600/600ms): TRADED/FILLED/COMPLETE →
  *  filled=true; REJECT/TRANSIT-stuck → false (caller row OPEN rakhta
  *  hai + honest retry, SL-M kabhi nahi kholta). */
-async function _dhanVerifyFill(orderId, _label = 'close') {
+async function _dhanVerifyFill(orderId, _label = 'close', p = null) {
   if (!orderId) return false;
   for (let i = 0; i < 3; i++) {
     await new Promise(res => setTimeout(res, i === 0 ? 300 : 600));
-    const st = await dhanOrderStatus(orderId).catch(() => null);
+    const st = await indiaStatus(orderId, p).catch(() => null);
     const os = String(st?.orderStatus || '').toUpperCase();
     if (!os) continue;
     if (os.includes('TRADED') || os.includes('FILLED') || os.includes('COMPLETE')) return true;
@@ -116,8 +126,8 @@ export async function executeIndiaSignal(opts) {
   if (wantMode === 'live' && cfg.indiaMode !== 'live') {
     return reject('India LIVE mode is not enabled — type LIVE in the console first (India arming is separate from crypto)');
   }
-  if (wantMode === 'live' && !dhanConnected()) {
-    return reject('Dhan not connected — Client ID + Access Token required');
+  if (wantMode === 'live' && !indiaBrokerConnected()) {
+    return reject('Angel One SmartAPI not connected — API Key + Client Code + MPIN + TOTP required');
   }
 
   // --- gate 3: market clock (LIVE only; paper practice anytime) ---
@@ -356,7 +366,8 @@ export async function executeIndiaSignal(opts) {
 
     // --- LIVE: market entry + protective broker SL (SL-M at the plan stop) ---
     try {
-      const entryOrder = await dhanPlaceOrder({ symbol: sym, side: effectiveSignal.side, quantity: qty, kind: 'ENTRY' });
+      const useAngel = angelConnected();
+      const entryOrder = await indiaPlace({ symbol: sym, side: effectiveSignal.side, quantity: qty, kind: 'ENTRY' });
       // v18.9 FILL VERIFICATION — the old code assumed orderId ⇒ filled and
       // booked the PRE-order TV LTP as entryPrice. A margin/circuit reject
       // or partial fill after a TRANSIT reply left the journal carrying a
@@ -367,7 +378,7 @@ export async function executeIndiaSignal(opts) {
       if (entryOrder.orderId) {
         for (let i = 0; i < 3 && !fill; i++) {
           await new Promise(res => setTimeout(res, i === 0 ? 300 : 600));
-          const st = await dhanOrderStatus(entryOrder.orderId).catch(() => null);
+          const st = await indiaStatus(entryOrder.orderId).catch(() => null);
           const os = String(st?.orderStatus || '').toUpperCase();
           if (!os) continue;
           if (os.includes('TRADED') || os.includes('FILLED') || os.includes('COMPLETE')) { fill = st; break; }
@@ -376,9 +387,9 @@ export async function executeIndiaSignal(opts) {
         }
       }
       if (fill && /REJECT/i.test(String(fill.orderStatus || ''))) {
-        pushEntry(j, { ...entry, status: 'FAILED', exchangeOrderId: entryOrder.orderId, reason: `Dhan entry REJECTED: ${String(fill.rejectedReason || fill.orderStatus || '').slice(0, 120)} — no position booked` });
+        pushEntry(j, { ...entry, status: 'FAILED', exchangeOrderId: entryOrder.orderId, reason: `${useAngel ? 'Angel One' : 'Dhan'} entry REJECTED: ${String(fill.rejectedReason || fill.orderStatus || '').slice(0, 120)} — no position booked` });
         saveJournal(j);
-        return { ok: false, error: `Dhan entry order REJECTED (${String(fill.rejectedReason || fill.orderStatus || 'broker reject').slice(0, 120)}) — koi position book nahi hui` };
+        return { ok: false, error: `${useAngel ? 'Angel One' : 'Dhan'} entry order REJECTED (${String(fill.rejectedReason || fill.orderStatus || 'broker reject').slice(0, 120)}) — koi position book nahi hui` };
       }
       // real average fill price when the broker reports it (slippage truth)
       const fillPx = Number(fill?.averageTradedPrice ?? fill?.averagePrice ?? fill?.avgTradedPrice ?? NaN);
@@ -386,7 +397,7 @@ export async function executeIndiaSignal(opts) {
       let slOrderId = null;
       if (entryOrder.orderId && effectiveSignal.plan?.stopLoss > 0) {
         try {
-          const slOrder = await dhanPlaceOrder({
+          const slOrder = await indiaPlace({
             symbol: sym, side: effectiveSignal.side, quantity: qty, kind: 'SL',
             triggerPrice: effectiveSignal.plan.stopLoss,
           });
@@ -395,6 +406,7 @@ export async function executeIndiaSignal(opts) {
       }
       const position = {
         id: crypto.randomUUID(), pair: sym, symbol: sym, side: effectiveSignal.side, mode: 'live', market: 'INDIA', source,
+        broker: useAngel ? 'angelone' : 'dhan',
         exchangeOrderId: entryOrder.orderId, slOrderId,
         securityId: entryOrder.securityId || null,
         qty, originalQty: qty, exitStage: 'ENTRY', // v10.3 agent PRO-exit tiers (harmless on manual)
@@ -470,12 +482,12 @@ export async function watchIndiaPositions({ sendTelegram } = {}) {
       && p.openedAt && new Date(p.openedAt).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) !== today);
     if (stale.length > 0) {
       let brokerMap = null;
-      const anyLive = stale.some(p => p.mode === 'live' && dhanConnected());
+      const anyLive = stale.some(p => p.mode === 'live' && indiaBrokerConnected());
       if (anyLive) {
         try {
-          const resp = await dhanPositions();
+          const resp = await indiaPositions();
           const arr = Array.isArray(resp) ? resp : (Array.isArray(resp?.positions) ? resp.positions : []);
-          brokerMap = new Map(arr.map(x => [String(x?.securityId ?? x?.symbolId ?? ''), Number(x?.netQty ?? x?.qty ?? 0)]).filter(([k]) => k && k !== 'undefined'));
+          brokerMap = new Map(arr.map(x => [String(x?.securityId ?? x?.symbolId ?? x?.symboltoken ?? ''), Number(x?.netQty ?? x?.netqty ?? x?.qty ?? 0)]).filter(([k]) => k && k !== 'undefined'));
         } catch { brokerMap = null; /* honest degrade below */ }
       }
       for (const p of stale) {
@@ -566,12 +578,12 @@ export async function watchIndiaPositions({ sendTelegram } = {}) {
             // broker SL that was actually cancelled (server dies in that
             // window → live position with NO broker stop at all).
             if (p.mode === 'live' && p.slOrderId) {
-              await dhanCancelOrder(p.slOrderId).catch(() => { /* best-effort */ });
+              await indiaCancel(p.slOrderId, p).catch(() => { /* best-effort */ });
               p.slOrderId = null; // honest: broker SL offline until replace lands
             }
             if (p.mode === 'live' && trail.sl > 0) {
               try {
-                const o = await dhanPlaceOrder({ symbol: p.symbol, side: p.side, quantity: p.qty, kind: 'SL', triggerPrice: trail.sl });
+                const o = await indiaPlace({ symbol: p.symbol, side: p.side, quantity: p.qty, kind: 'SL', triggerPrice: trail.sl }, p);
                 if (o?.orderId) p.slOrderId = o.orderId;
               } catch { /* watcher still guards even if broker SL replace failed */ }
             }
@@ -593,13 +605,10 @@ export async function watchIndiaPositions({ sendTelegram } = {}) {
       if (!close) continue;
 
       let closed = false;
-      if (p.mode === 'live' && dhanConnected()) {
+      if (p.mode === 'live' && indiaBrokerConnected()) {
         try {
-          const exit = await dhanPlaceOrder({ symbol: p.symbol, side: long ? 'SELL' : 'BUY', quantity: p.qty, kind: 'ENTRY' });
-          // v21.23.12 [CLOSE FILL-VERIFY]: orderId ≠ filled (Dhan TRANSIT ack +
-          // async-reject). Unverified close = row OPEN + next-tick retry; SL-M
-          // cancel sirf VERIFIED fill ke baad (naked-shares disease).
-          closed = await _dhanVerifyFill(exit?.orderId, `watcher-close:${p.symbol}`);
+          const exit = await indiaPlace({ symbol: p.symbol, side: long ? 'SELL' : 'BUY', quantity: p.qty, kind: 'ENTRY' }, p);
+          closed = await _dhanVerifyFill(exit?.orderId, `watcher-close:${p.symbol}`, p);
           if (!closed) {
             pushEntry(j, { kind: 'WATCH_ERROR', day: todayIST(), pair: p.pair, symbol: p.symbol, market: 'INDIA', reason: `LIVE close UNVERIFIED (${close.kind}/${close.reason}) — broker TRANSIT/REJECT; position OPEN + SL-M armed, next tick retry` });
             dirty = true;
@@ -617,7 +626,7 @@ export async function watchIndiaPositions({ sendTelegram } = {}) {
 
       // non-SL closes: the protective broker SL order must not linger
       if (p.mode === 'live' && p.slOrderId && close.kind !== 'SL') {
-        dhanCancelOrder(p.slOrderId).catch(() => { /* best-effort */ });
+        indiaCancel(p.slOrderId, p).catch(() => { /* best-effort */ });
       }
 
       const pnlINR = (long ? price - p.entryPrice : p.entryPrice - price) * p.qty;
@@ -685,26 +694,24 @@ export async function closeIndiaPosition(positionId, opts = {}) {
 
     // ---- v10.3 PARTIAL leg (qty < remaining) ----
     if (closeQty < p.qty) {
-      if (p.mode === 'live' && dhanConnected()) {
+      if (p.mode === 'live' && indiaBrokerConnected()) {
         try {
-          const exit = await dhanPlaceOrder({ symbol: p.symbol, side: long ? 'SELL' : 'BUY', quantity: closeQty, kind: 'ENTRY' });
-          if (!exit.orderId) return { ok: false, error: 'Dhan partial close failed: no orderId returned' };
-          // v21.23.12 [CLOSE FILL-VERIFY]: partial leg bhi verified — unverified
-          // par qty/pnl book + SL cancel+replace KABHI nahi.
-          const partFilled = await _dhanVerifyFill(exit.orderId, `partial-close:${p.symbol}`);
+          const exit = await indiaPlace({ symbol: p.symbol, side: long ? 'SELL' : 'BUY', quantity: closeQty, kind: 'ENTRY' }, p);
+          if (!exit.orderId) return { ok: false, error: 'Broker partial close failed: no orderId returned' };
+          const partFilled = await _dhanVerifyFill(exit.orderId, `partial-close:${p.symbol}`, p);
           if (!partFilled) {
-            return { ok: false, error: `Dhan partial close UNVERIFIED (${exit.orderId}) — position as-is rakha gaya, SL intact, dobara try karo` };
+            return { ok: false, error: `Broker partial close UNVERIFIED (${exit.orderId}) — position as-is rakha gaya, SL intact, dobara try karo` };
           }
           // the protective SL must follow the REMAINING qty (cancel + replace)
-          if (p.slOrderId) { await dhanCancelOrder(p.slOrderId).catch(() => { /* best-effort */ }); p.slOrderId = null; }
+          if (p.slOrderId) { await indiaCancel(p.slOrderId, p).catch(() => { /* best-effort */ }); p.slOrderId = null; }
           if (p.sl > 0) {
             try {
-              const o = await dhanPlaceOrder({ symbol: p.symbol, side: p.side, quantity: p.qty - closeQty, kind: 'SL', triggerPrice: p.sl });
+              const o = await indiaPlace({ symbol: p.symbol, side: p.side, quantity: p.qty - closeQty, kind: 'SL', triggerPrice: p.sl }, p);
               if (o?.orderId) p.slOrderId = o.orderId;
             } catch { /* watcher still guards the remainder */ }
           }
         } catch (e) {
-          return { ok: false, error: `Dhan partial close failed: ${e?.message || e}` };
+          return { ok: false, error: `Broker partial close failed: ${e?.message || e}` };
         }
       }
       const legPnl = (long ? price - p.entryPrice : p.entryPrice - price) * closeQty;
@@ -719,20 +726,18 @@ export async function closeIndiaPosition(positionId, opts = {}) {
     }
 
     // ---- full close (original path; reason threaded through) ----
-    if (p.mode === 'live' && dhanConnected()) {
+    if (p.mode === 'live' && indiaBrokerConnected()) {
       try {
-        const exit = await dhanPlaceOrder({ symbol: p.symbol, side: long ? 'SELL' : 'BUY', quantity: p.qty, kind: 'ENTRY' });
-        if (!exit.orderId) return { ok: false, error: 'Dhan close failed: no orderId returned' };
-        // v21.23.12 [CLOSE FILL-VERIFY]: full close bhi entry-path jaisa
-        // verified — unverified par row CLOSED + SL-M cancel KABHI nahi.
-        const fullFilled = await _dhanVerifyFill(exit.orderId, `manual-close:${p.symbol}`);
+        const exit = await indiaPlace({ symbol: p.symbol, side: long ? 'SELL' : 'BUY', quantity: p.qty, kind: 'ENTRY' }, p);
+        if (!exit.orderId) return { ok: false, error: 'Broker close failed: no orderId returned' };
+        const fullFilled = await _dhanVerifyFill(exit.orderId, `manual-close:${p.symbol}`, p);
         if (!fullFilled) {
-          return { ok: false, error: `Dhan close UNVERIFIED (${exit.orderId} — broker TRANSIT/REJECT) — position OPEN rakha gaya, SL-M armed; dobara try karo (naked-close kabhi nahi)` };
+          return { ok: false, error: `Broker close UNVERIFIED (${exit.orderId}) — position OPEN rakha gaya, SL armed; dobara try karo (naked-close kabhi nahi)` };
         }
       } catch (e) {
-        return { ok: false, error: `Dhan close failed: ${e?.message || e}` };
+        return { ok: false, error: `Broker close failed: ${e?.message || e}` };
       }
-      if (p.slOrderId) dhanCancelOrder(p.slOrderId).catch(() => { /* best-effort */ });
+      if (p.slOrderId) indiaCancel(p.slOrderId, p).catch(() => { /* best-effort */ });
     }
     const pnlINR = (long ? price - p.entryPrice : p.entryPrice - price) * p.qty;
     p.status = 'CLOSED';

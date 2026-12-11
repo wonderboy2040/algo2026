@@ -1,0 +1,1280 @@
+// ============================================================
+// server/ai/angelOne.js — v21.53 ANGEL ONE SMARTAPI + WS 2.0
+// ------------------------------------------------------------
+// Full Angel One integration modelled directly on
+// `market-lab-main/lab/angel.py` and extended with SmartAPI v1
+// NFO / BFO (NIFTY & SENSEX Weekly Options) + NSE Equity order
+// placement, fill verification, and live 250ms tick streaming:
+//   • Auth: API Key + Client Code + MPIN + TOTP (RFC 6238 SHA1)
+//   • Scrip Master: OpenAPIScripMaster.json (OPTIDX NFO/BFO + NSE EQ)
+//   • Stream: wss://smartapisocket.angelone.in/smart-stream (WS 2.0 binary)
+//   • Live 1m OHLC candle builder + 5m/15m stitcher + liveFeed pub/sub
+//   • Execution: placeOrder / cancelOrder / getOrderBook / getPosition
+// ============================================================
+
+import crypto from 'node:crypto';
+import WebSocket from 'ws';
+import { loadJSON, saveJSON } from '../lib/store.js';
+import { setTick } from '../liveFeed.js';
+import { istDayKey, istMinutes } from '../intraday/time.js';
+
+const CREDS_FILE = 'mcp-angelone.json';
+const SCRIP_URL = 'https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json';
+const LOGIN_URL = 'https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword';
+const API_BASE = 'https://apiconnect.angelone.in';
+const WS_URL = 'wss://smartapisocket.angelone.in/smart-stream';
+
+export const ANGEL_INDEX_TOKENS = {
+  NIFTY: { exch: 'NSE', exchangeType: 1, token: '99926000' },
+  BANKNIFTY: { exch: 'NSE', exchangeType: 1, token: '99926009' },
+  FINNIFTY: { exch: 'NSE', exchangeType: 1, token: '99926037' },
+  MIDCPNIFTY: { exch: 'NSE', exchangeType: 1, token: '99926074' },
+  SENSEX: { exch: 'BSE', exchangeType: 3, token: '99919000' },
+};
+
+const EXCH_TYPE = {
+  NSE: 1,
+  NFO: 2,
+  BSE: 3,
+  BFO: 4,
+};
+
+const FNO_UNDERLYINGS = new Set(['NIFTY', 'SENSEX', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50']);
+const MONTHS_3 = { JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06', JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12' };
+
+const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
+const roundTick05 = (px) => {
+  const n = Number(px);
+  if (!Number.isFinite(n) || n <= 0) return 0.05;
+  return Math.max(0.05, Math.round(n * 20) / 20);
+};
+
+// ---------------- Credentials & Settings ----------------
+// Honors SMARTAI_DATA_DIR via store.js (tests stay hermetic). Env vars act
+// as fallback in non-test environments when no saved creds file overrides.
+let _envDisabledForTests = false;
+
+function readSavedCreds() {
+  const saved = loadJSON(CREDS_FILE, null);
+  if (saved && typeof saved === 'object' && saved.apiKey && saved.clientCode && saved.mpin && saved.totpSecret) {
+    return {
+      apiKey: String(saved.apiKey).trim(),
+      clientCode: String(saved.clientCode).trim(),
+      mpin: String(saved.mpin).trim(),
+      totpSecret: String(saved.totpSecret).trim(),
+      mode: saved.mode === 'free' ? 'free' : 'angel',
+      connectedAt: saved.connectedAt || null,
+    };
+  }
+  return null;
+}
+
+export function angelCreds() {
+  const saved = readSavedCreds();
+  if (saved) return saved;
+  if (_envDisabledForTests || process.env.VITEST === 'true') return null;
+  const apiKey = String(process.env.ANGELONE_API_KEY || '').trim();
+  const clientCode = String(process.env.ANGELONE_CLIENT_CODE || '').trim();
+  const mpin = String(process.env.ANGELONE_MPIN || '').trim();
+  const totpSecret = String(process.env.ANGELONE_TOTP_SECRET || '').trim();
+  if (apiKey && clientCode && mpin && totpSecret) {
+    return {
+      apiKey,
+      clientCode,
+      mpin,
+      totpSecret,
+      mode: process.env.ANGELONE_MODE === 'free' ? 'free' : 'angel',
+      connectedAt: null,
+    };
+  }
+  return null;
+}
+
+export function angelConnected() {
+  return !!angelCreds();
+}
+
+export function angelFeedMode() {
+  const c = angelCreds();
+  if (!c) return 'free';
+  return c.mode === 'free' ? 'free' : 'angel';
+}
+
+export function angelFeedEnabled() {
+  return angelConnected() && angelFeedMode() === 'angel';
+}
+
+// ---------------- RFC 6238 TOTP (Base32 -> HMAC-SHA1) ----------------
+function base32Decode(secretRaw) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = String(secretRaw || '').replace(/[\s=]+/g, '').toUpperCase();
+  if (!clean || !/^[A-Z2-7]+$/.test(clean)) {
+    throw Object.assign(
+      new Error('The TOTP secret is not valid Base32. Copy the text key shown under the QR code on smartapi.angelone.in/enable-totp.'),
+      { status: 400 },
+    );
+  }
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+  for (const ch of clean) {
+    const idx = alphabet.indexOf(ch);
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+export function generateAngelTotp(secret, nowSec = Math.floor(Date.now() / 1000)) {
+  const key = base32Decode(secret);
+  const counter = Math.floor(nowSec / 30);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter), 0);
+  const digest = crypto.createHmac('sha1', key).update(msg).digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const code = ((digest.readUInt32BE(offset) & 0x7fffffff) % 1_000_000);
+  return String(code).padStart(6, '0');
+}
+
+function validateCredFields({ apiKey, clientCode, mpin, totpSecret }) {
+  const k = {
+    apiKey: String(apiKey || '').trim(),
+    clientCode: String(clientCode || '').trim().toUpperCase(),
+    mpin: String(mpin || '').trim(),
+    totpSecret: String(totpSecret || '').trim().replace(/\s+/g, '').toUpperCase(),
+  };
+  if (!k.apiKey || k.apiKey.length < 4) {
+    throw Object.assign(new Error('Angel One API Key required (from smartapi.angelone.in → My Apps)'), { status: 400 });
+  }
+  if (!k.clientCode || !/^[A-Z0-9]{3,20}$/.test(k.clientCode)) {
+    throw Object.assign(new Error('Angel One Client Code must be 3-20 alphanumeric characters'), { status: 400 });
+  }
+  if (!k.mpin || k.mpin.length < 4) {
+    throw Object.assign(new Error('Angel One MPIN required (4-digit PIN)'), { status: 400 });
+  }
+  // Validates Base32 immediately before hitting Angel API
+  generateAngelTotp(k.totpSecret);
+  return k;
+}
+
+// ---------------- Session & SmartAPI Transport ----------------
+let _session = null; // { jwtToken, refreshToken, feedToken, apiKey, clientCode, dayIST, loggedInAt }
+
+function angelHeaders(apiKey, jwtToken = null) {
+  const h = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'X-UserType': 'USER',
+    'X-SourceID': 'WEB',
+    'X-ClientLocalIP': '127.0.0.1',
+    'X-ClientPublicIP': '127.0.0.1',
+    'X-MACAddress': '00:00:00:00:00:00',
+    'X-PrivateKey': String(apiKey || ''),
+  };
+  if (jwtToken) h.Authorization = `Bearer ${jwtToken}`;
+  return h;
+}
+
+export async function angelLogin(credsOverride = null) {
+  const c = credsOverride ? validateCredFields(credsOverride) : angelCreds();
+  if (!c) {
+    throw Object.assign(new Error('Angel One not connected — save API Key, Client Code, MPIN & TOTP Secret first'), { status: 401 });
+  }
+  const totp = generateAngelTotp(c.totpSecret);
+  let r;
+  try {
+    r = await fetch(LOGIN_URL, {
+      method: 'POST',
+      headers: angelHeaders(c.apiKey),
+      body: JSON.stringify({
+        clientcode: c.clientCode,
+        password: c.mpin,
+        totp,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (e) {
+    throw Object.assign(new Error(`Could not reach Angel One SmartAPI (${String(e?.message || e).slice(0, 100)})`), { status: 502 });
+  }
+  const j = await r.json().catch(() => null);
+  if (!r.ok || !j?.status || !j?.data?.jwtToken || !j?.data?.feedToken) {
+    const msg = j?.message || j?.errorcode || `HTTP ${r.status}`;
+    throw Object.assign(new Error(`Angel One refused login: ${msg}`), { status: r.status || 401 });
+  }
+  _session = {
+    jwtToken: j.data.jwtToken,
+    refreshToken: j.data.refreshToken || null,
+    feedToken: j.data.feedToken,
+    apiKey: c.apiKey,
+    clientCode: c.clientCode,
+    dayIST: istDayKey(),
+    loggedInAt: Date.now(),
+  };
+  _status.lastLoginAt = Date.now();
+  return _session;
+}
+
+async function ensureAngelSession(forceRefresh = false) {
+  const today = istDayKey();
+  if (!forceRefresh && _session?.jwtToken && _session?.feedToken && _session.dayIST === today) {
+    return _session;
+  }
+  return angelLogin();
+}
+
+export async function angelPrivate(apiPath, { method = 'POST', body, retryOn401 = true } = {}) {
+  const s = await ensureAngelSession(false);
+  const url = `${API_BASE}${apiPath}`;
+  const r = await fetch(url, {
+    method,
+    headers: angelHeaders(s.apiKey, s.jwtToken),
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(15_000),
+  });
+  const txt = await r.text().catch(() => '');
+  let json = null;
+  try { json = txt ? JSON.parse(txt) : null; } catch { json = null; }
+
+  if ((r.status === 401 || json?.errorcode === 'AG8001' || json?.errorcode === 'AG8002') && retryOn401) {
+    await ensureAngelSession(true);
+    return angelPrivate(apiPath, { method, body, retryOn401: false });
+  }
+
+  if (!r.ok || (json && json.status === false)) {
+    const msg = json?.message || json?.errorcode || txt || `Angel HTTP ${r.status}`;
+    throw Object.assign(new Error(String(msg).slice(0, 200)), { status: r.status || 400 });
+  }
+  return json?.data !== undefined ? json.data : json;
+}
+
+export async function angelProfile() {
+  const p = await angelPrivate('/rest/secure/angelbroking/user/v1/getProfile', { method: 'GET' });
+  return {
+    name: p?.name || null,
+    clientCode: p?.clientcode || _session?.clientCode || angelCreds()?.clientCode || null,
+    exchanges: p?.exchanges || [],
+  };
+}
+
+// ---------------- Connect / Import / Disconnect ----------------
+export async function angelConnect({ apiKey, clientCode, mpin, totpSecret, mode = 'angel' }) {
+  const k = validateCredFields({ apiKey, clientCode, mpin, totpSecret });
+  // Real login check first — never saves invalid keys (matches market-lab-main)
+  await angelLogin(k);
+  const payload = {
+    ...k,
+    mode: mode === 'free' ? 'free' : 'angel',
+    connectedAt: Date.now(),
+  };
+  saveJSON(CREDS_FILE, payload);
+  _envDisabledForTests = false;
+  if (payload.mode === 'angel') {
+    restartAngelFeed();
+  }
+  return {
+    ok: true,
+    mode: payload.mode,
+    clientCode: k.clientCode,
+  };
+}
+
+/**
+ * Supports importing `market-lab-main/data/settings.json` shape:
+ *   { mode: "angel", angel: { api_key, client_code, mpin, totp_secret } }
+ */
+export async function angelImportSettings(input) {
+  const obj = typeof input === 'string' ? JSON.parse(input) : input;
+  const a = obj?.angel || obj || {};
+  return angelConnect({
+    apiKey: a.api_key ?? a.apiKey,
+    clientCode: a.client_code ?? a.clientCode,
+    mpin: a.mpin,
+    totpSecret: a.totp_secret ?? a.totpSecret,
+    mode: obj?.mode === 'free' ? 'free' : 'angel',
+  });
+}
+
+export function angelSetFeedMode(mode) {
+  const m = mode === 'free' ? 'free' : mode === 'angel' ? 'angel' : null;
+  if (!m) throw Object.assign(new Error('mode must be "free" or "angel"'), { status: 400 });
+  const c = angelCreds();
+  if (m === 'angel' && !c) {
+    throw Object.assign(new Error('Save & verify your Angel One SmartAPI credentials first'), { status: 400 });
+  }
+  if (c) {
+    saveJSON(CREDS_FILE, { ...c, mode: m, connectedAt: c.connectedAt || Date.now() });
+  }
+  restartAngelFeed();
+  return angelPublicStatus();
+}
+
+export function angelDisconnect() {
+  saveJSON(CREDS_FILE, null);
+  _session = null;
+  _envDisabledForTests = true;
+  stopAngelFeed();
+  clearAngelTickCache();
+  return { ok: true };
+}
+
+// ---------------- OpenAPI Scrip Master (NFO / BFO OPTIDX + NSE EQ) ----------------
+function normAngelExpiry(raw) {
+  const s = String(raw || '').trim().toUpperCase();
+  if (!s) return null;
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = s.match(/^(\d{2})[-/](\d{2})[-/](\d{4})/);
+  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+  m = s.match(/^(\d{1,2})[-\s]?([A-Z]{3})[-\s]?(\d{4})$/);
+  if (m && MONTHS_3[m[2]]) return `${m[3]}-${MONTHS_3[m[2]]}-${m[1].padStart(2, '0')}`;
+  m = s.match(/^(\d{1,2})[-\s]?([A-Z]{3})[-\s]?(\d{2})$/);
+  if (m && MONTHS_3[m[2]]) return `20${m[3]}-${MONTHS_3[m[2]]}-${m[1].padStart(2, '0')}`;
+  return null;
+}
+
+function normAngelStrike(rawStrike) {
+  const n = Number(rawStrike);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  // Angel OpenAPIScripMaster stores strike in paise (* 100), e.g. 2480000 -> 24800
+  const scaled = n >= 200_000 ? n / 100 : n;
+  return Math.round(scaled * 100) / 100;
+}
+
+function makeFnoKey(underlying, expiry, strike, optType) {
+  return `${String(underlying || '').toUpperCase()}|${String(expiry || '').trim()}|${Math.round(Number(strike))}|${String(optType || '').toUpperCase()}`;
+}
+
+export function parseAngelScripMaster(records) {
+  const fnoByKey = Object.create(null);
+  const fnoBySymbol = Object.create(null);
+  const fnoByToken = Object.create(null);
+  const fnoContracts = [];
+  const equityBySymbol = Object.create(null);
+  const equityByToken = Object.create(null);
+
+  if (!Array.isArray(records)) {
+    return { fnoByKey, fnoBySymbol, fnoByToken, fnoContracts, equityBySymbol, equityByToken };
+  }
+
+  for (let i = 0; i < records.length; i++) {
+    const row = records[i];
+    if (!row || typeof row !== 'object') continue;
+    const exch = String(row.exch_seg || '').trim().toUpperCase();
+    const sym = String(row.symbol || '').trim().toUpperCase();
+    const token = String(row.token || '').trim();
+    if (!exch || !sym || !token) continue;
+
+    if (exch === 'NSE' && sym.endsWith('-EQ')) {
+      const base = sym.slice(0, -3);
+      if (!equityBySymbol[base]) {
+        const tickRaw = Number(row.tick_size);
+        const tickSize = Number.isFinite(tickRaw) && tickRaw > 0 ? (tickRaw >= 1 ? tickRaw / 100 : tickRaw) : 0.05;
+        const eq = {
+          symbol: base,
+          tradingSymbol: sym,
+          token,
+          exchange: 'NSE',
+          exchangeType: EXCH_TYPE.NSE,
+          lotSize: Math.max(1, Math.round(Number(row.lotsize) || 1)),
+          tickSize: Math.max(0.05, Math.round(tickSize * 100) / 100),
+        };
+        equityBySymbol[base] = eq;
+        equityByToken[token] = eq;
+      }
+      continue;
+    }
+
+    if ((exch === 'NFO' || exch === 'BFO') && String(row.instrumenttype || '').trim().toUpperCase() === 'OPTIDX') {
+      const nameRaw = String(row.name || '').trim().toUpperCase();
+      const underlying = FNO_UNDERLYINGS.has(nameRaw) ? nameRaw : null;
+      if (!underlying) continue;
+      if (underlying === 'SENSEX' && exch !== 'BFO') continue;
+      if (underlying === 'NIFTY' && exch !== 'NFO') continue;
+
+      const optMatch = sym.match(/(CE|PE)$/);
+      if (!optMatch) continue;
+      const optType = optMatch[1];
+
+      const strike = normAngelStrike(row.strike);
+      const expiry = normAngelExpiry(row.expiry);
+      if (!strike || !expiry) continue;
+
+      const tickRaw = Number(row.tick_size);
+      const tickSize = Number.isFinite(tickRaw) && tickRaw > 0 ? (tickRaw >= 1 ? tickRaw / 100 : tickRaw) : 0.05;
+      const lotSize = Math.max(1, Math.round(Number(row.lotsize) || (underlying === 'SENSEX' ? 20 : 75)));
+      const contract = {
+        underlying,
+        tradingSymbol: sym,
+        token,
+        exchange: exch, // 'NFO' | 'BFO'
+        exchangeType: exch === 'BFO' ? EXCH_TYPE.BFO : EXCH_TYPE.NFO,
+        expiry,
+        strike,
+        optType,
+        lotSize,
+        tickSize: Math.max(0.05, Math.round(tickSize * 100) / 100),
+      };
+      const k = makeFnoKey(underlying, expiry, strike, optType);
+      if (!fnoByKey[k]) fnoByKey[k] = contract;
+      fnoBySymbol[sym] = contract;
+      fnoByToken[`${contract.exchangeType}:${token}`] = contract;
+      fnoContracts.push(contract);
+    }
+  }
+
+  return { fnoByKey, fnoBySymbol, fnoByToken, fnoContracts, equityBySymbol, equityByToken };
+}
+
+let _scrips = { data: null, updatedAt: 0, loading: null };
+
+export async function loadAngelScripMaster(force = false) {
+  const now = Date.now();
+  if (!force && _scrips.data && now - _scrips.updatedAt < 20 * 3600_000) return _scrips.data;
+  if (_scrips.loading) return _scrips.loading;
+  _scrips.loading = (async () => {
+    try {
+      const r = await fetch(SCRIP_URL, { signal: AbortSignal.timeout(90_000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const json = await r.json();
+      const parsed = parseAngelScripMaster(json);
+      if (parsed.fnoContracts.length > 0 || Object.keys(parsed.equityBySymbol).length > 0) {
+        _scrips = { data: parsed, updatedAt: Date.now(), loading: null };
+      }
+    } catch { /* retain cached scrip master if download blips */ }
+    _scrips.loading = null;
+    return _scrips.data || parseAngelScripMaster([]);
+  })();
+  return _scrips.loading;
+}
+
+export async function resolveAngelOptionContract({ underlying, expiry, strike, optType, tradingSymbol = null }) {
+  const m = await loadAngelScripMaster();
+  if (tradingSymbol) {
+    const sym = String(tradingSymbol).trim().toUpperCase();
+    if (m.fnoBySymbol?.[sym]) return m.fnoBySymbol[sym];
+  }
+  const u = String(underlying || '').trim().toUpperCase();
+  const exp = normAngelExpiry(expiry) || String(expiry || '').trim();
+  const str = Math.round(Number(strike));
+  const ot = String(optType || '').trim().toUpperCase();
+  if (!u || !Number.isFinite(str) || str <= 0 || (ot !== 'CE' && ot !== 'PE')) return null;
+
+  if (exp) {
+    const exact = m.fnoByKey?.[makeFnoKey(u, exp, str, ot)];
+    if (exact) return exact;
+  }
+
+  // Holiday shift fallback (+/- 3 days)
+  const targetMs = exp ? Date.parse(`${exp}T00:00:00Z`) : NaN;
+  const sameStrike = (m.fnoContracts || []).filter(c => c.underlying === u && Math.round(c.strike) === str && c.optType === ot);
+  if (sameStrike.length === 0) return null;
+  if (Number.isFinite(targetMs)) {
+    let best = null;
+    let bestDiff = Infinity;
+    for (const c of sameStrike) {
+      const diff = Math.abs(Date.parse(`${c.expiry}T00:00:00Z`) - targetMs) / 86_400_000;
+      if (diff <= 3 && diff < bestDiff) {
+        best = c;
+        bestDiff = diff;
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+export async function resolveAngelEquitySymbol(symbol) {
+  const m = await loadAngelScripMaster();
+  const key = String(symbol || '').trim().toUpperCase().replace(/-EQ$/, '');
+  return m.equityBySymbol?.[key] || null;
+}
+
+export async function getAngelWeeklyOptionContracts(underlying, expiry, spot, strikesEachSide = 6) {
+  const m = await loadAngelScripMaster();
+  const u = String(underlying || '').toUpperCase();
+  const exp = normAngelExpiry(expiry) || String(expiry || '').trim();
+  if (!u || !exp || !(spot > 0)) return [];
+  const step = u === 'SENSEX' ? 100 : 50;
+  const atm = Math.round(spot / step) * step;
+  const lo = atm - strikesEachSide * step;
+  const hi = atm + strikesEachSide * step;
+  return (m.fnoContracts || []).filter(c =>
+    c.underlying === u && c.expiry === exp && c.strike >= lo && c.strike <= hi,
+  );
+}
+
+export function angelScripMasterStatus() {
+  const d = _scrips.data;
+  return {
+    cached: !!d,
+    fnoContracts: d?.fnoContracts?.length || 0,
+    equities: d ? Object.keys(d.equityBySymbol || {}).length : 0,
+    updatedAt: _scrips.updatedAt || null,
+  };
+}
+
+// ---------------- SmartAPI Orders (NFO / BFO F&O + NSE Equity) ----------------
+export function angelFnoOrderBody({
+  tradingSymbol,
+  token,
+  exchange = 'NFO',
+  side = 'BUY',
+  quantity,
+  kind = 'ENTRY',
+  orderType = null,
+  price = null,
+  triggerPrice = null,
+  productType = 'INTRADAY',
+}) {
+  const rawSide = String(side || '').toUpperCase();
+  const buy = rawSide === 'BUY' || rawSide === 'LONG';
+  const sell = rawSide === 'SELL' || rawSide === 'SHORT';
+  if (!buy && !sell) {
+    throw Object.assign(new Error(`angelFnoOrderBody: invalid side "${side}" — BUY/SELL/LONG/SHORT required`), { status: 400 });
+  }
+  const exch = String(exchange || '').toUpperCase();
+  if (exch !== 'NFO' && exch !== 'BFO') {
+    throw Object.assign(new Error(`angelFnoOrderBody: exchange must be NFO or BFO, got "${exchange}"`), { status: 400 });
+  }
+  const qty = Math.floor(Number(quantity));
+  if (!(qty >= 1)) {
+    throw Object.assign(new Error('angelFnoOrderBody: quantity must be >= 1'), { status: 400 });
+  }
+  const sym = String(tradingSymbol || '').trim().toUpperCase();
+  const tok = String(token || '').trim();
+  if (!sym || !tok) {
+    throw Object.assign(new Error('angelFnoOrderBody: tradingSymbol and token are required'), { status: 400 });
+  }
+  const prodRaw = String(productType || 'INTRADAY').toUpperCase();
+  const producttype = prodRaw === 'MARGIN' || prodRaw === 'CARRYFORWARD' ? 'CARRYFORWARD' : 'INTRADAY';
+  const transactiontype = kind === 'SL' ? (buy ? 'SELL' : 'BUY') : (buy ? 'BUY' : 'SELL');
+  const chosenType = orderType
+    ? String(orderType).toUpperCase()
+    : (kind === 'SL' ? 'STOPLOSS_LIMIT' : (Number(price) > 0 ? 'LIMIT' : 'MARKET'));
+  const variety = chosenType.startsWith('STOPLOSS') ? 'STOPLOSS' : 'NORMAL';
+
+  const body = {
+    variety,
+    tradingsymbol: sym,
+    symboltoken: tok,
+    transactiontype,
+    exchange: exch,
+    ordertype: chosenType,
+    producttype,
+    duration: 'DAY',
+    price: '0',
+    triggerprice: '0',
+    squareoff: '0',
+    stoploss: '0',
+    quantity: String(qty),
+  };
+
+  if (kind === 'SL' || chosenType === 'STOPLOSS_LIMIT') {
+    const tp = roundTick05(triggerPrice);
+    if (!(Number(triggerPrice) > 0)) {
+      throw Object.assign(new Error('Angel F&O SL order requires positive triggerPrice'), { status: 400 });
+    }
+    const lim = transactiontype === 'SELL' ? tp * 0.94 : tp * 1.06;
+    body.triggerprice = String(tp);
+    body.price = String(roundTick05(price != null && Number(price) > 0 ? price : lim));
+  } else if (chosenType === 'LIMIT') {
+    if (!(Number(price) > 0)) {
+      throw Object.assign(new Error('Angel LIMIT order requires positive price'), { status: 400 });
+    }
+    body.price = String(roundTick05(price));
+  }
+  return body;
+}
+
+export async function angelPlaceFnoOrder({
+  underlying,
+  expiry,
+  strike,
+  optType,
+  tradingSymbol = null,
+  token = null,
+  exchange = null,
+  lotSize = null,
+  side = 'BUY',
+  lots = 1,
+  quantity = null,
+  kind = 'ENTRY',
+  orderType = null,
+  price = null,
+  triggerPrice = null,
+  productType = 'INTRADAY',
+}) {
+  let meta = null;
+  if (!token || !exchange || !tradingSymbol) {
+    meta = await resolveAngelOptionContract({ underlying, expiry, strike, optType, tradingSymbol });
+    if (!meta) {
+      throw Object.assign(
+        new Error(`Angel One F&O contract not found in OpenAPIScripMaster for ${underlying || tradingSymbol} ${expiry || ''} ${strike || ''} ${optType || ''}`.trim()),
+        { status: 400 },
+      );
+    }
+  } else {
+    meta = {
+      tradingSymbol: String(tradingSymbol).trim().toUpperCase(),
+      token: String(token).trim(),
+      exchange: String(exchange).trim().toUpperCase(),
+      lotSize: Math.max(1, Math.round(Number(lotSize) || 1)),
+      tickSize: 0.05,
+      expiry: expiry || null,
+    };
+  }
+  const resolvedLot = Math.max(1, Math.round(Number(lotSize) || Number(meta.lotSize) || 1));
+  const qty = quantity != null ? Math.floor(Number(quantity)) : Math.floor(Number(lots) || 0) * resolvedLot;
+  if (!(qty >= resolvedLot) || (resolvedLot > 1 && qty % resolvedLot !== 0)) {
+    throw Object.assign(
+      new Error(`Angel F&O quantity ${qty} must be a positive multiple of lotSize ${resolvedLot}`),
+      { status: 400 },
+    );
+  }
+  const body = angelFnoOrderBody({
+    tradingSymbol: meta.tradingSymbol,
+    token: meta.token,
+    exchange: meta.exchange,
+    side,
+    quantity: qty,
+    kind,
+    orderType,
+    price,
+    triggerPrice,
+    productType,
+  });
+  const resp = await angelPrivate('/rest/secure/angelbroking/order/v1/placeOrder', { method: 'POST', body });
+  return {
+    ok: true,
+    orderId: resp?.orderid || null,
+    uniqueOrderId: resp?.uniqueorderid || null,
+    orderStatus: 'SUBMITTED',
+    token: meta.token,
+    tradingSymbol: meta.tradingSymbol,
+    exchange: meta.exchange,
+    lotSize: resolvedLot,
+    qty,
+    tickSize: meta.tickSize || 0.05,
+    expiry: meta.expiry || expiry || null,
+  };
+}
+
+export async function angelPlaceOrder({ symbol, side, quantity, kind = 'ENTRY', triggerPrice = null, price = null }) {
+  const meta = await resolveAngelEquitySymbol(symbol);
+  if (!meta) {
+    throw Object.assign(new Error(`Angel One NSE token not found for ${symbol}`), { status: 400 });
+  }
+  const qty = Math.floor(Number(quantity));
+  if (!(qty >= 1)) throw Object.assign(new Error('quantity must be >= 1'), { status: 400 });
+
+  const rawSide = String(side || '').toUpperCase();
+  const buy = rawSide === 'BUY' || rawSide === 'LONG';
+  const sell = rawSide === 'SELL' || rawSide === 'SHORT';
+  if (!buy && !sell) throw Object.assign(new Error(`angelPlaceOrder: invalid side "${side}"`), { status: 400 });
+
+  const transactiontype = kind === 'SL' ? (buy ? 'SELL' : 'BUY') : (buy ? 'BUY' : 'SELL');
+  const isSl = kind === 'SL';
+  const body = {
+    variety: isSl ? 'STOPLOSS' : 'NORMAL',
+    tradingsymbol: meta.tradingSymbol,
+    symboltoken: meta.token,
+    transactiontype,
+    exchange: 'NSE',
+    ordertype: isSl ? 'STOPLOSS_LIMIT' : (Number(price) > 0 ? 'LIMIT' : 'MARKET'),
+    producttype: 'INTRADAY',
+    duration: 'DAY',
+    price: isSl ? String(roundTick05(transactiontype === 'SELL' ? Number(triggerPrice) * 0.96 : Number(triggerPrice) * 1.04)) : (Number(price) > 0 ? String(roundTick05(price)) : '0'),
+    triggerprice: isSl ? String(roundTick05(triggerPrice)) : '0',
+    squareoff: '0',
+    stoploss: '0',
+    quantity: String(qty),
+  };
+  const resp = await angelPrivate('/rest/secure/angelbroking/order/v1/placeOrder', { method: 'POST', body });
+  return {
+    ok: true,
+    orderId: resp?.orderid || null,
+    uniqueOrderId: resp?.uniqueorderid || null,
+    orderStatus: 'SUBMITTED',
+    securityId: meta.token,
+    tradingSymbol: meta.tradingSymbol,
+    lotUnits: meta.lotSize,
+    tickSize: meta.tickSize,
+  };
+}
+
+export async function angelOrderStatus(orderId) {
+  if (!orderId) return null;
+  const book = await angelPrivate('/rest/secure/angelbroking/order/v1/getOrderBook', { method: 'GET' });
+  const arr = Array.isArray(book) ? book : [];
+  const row = arr.find(o => String(o?.orderid || '') === String(orderId) || String(o?.uniqueorderid || '') === String(orderId));
+  if (!row) return { orderStatus: 'PENDING', averageTradedPrice: null };
+  const rawSt = String(row.orderstatus || row.status || '').toLowerCase();
+  let normStatus = rawSt.toUpperCase();
+  if (rawSt === 'complete' || rawSt === 'completed' || rawSt === 'filled') normStatus = 'TRADED';
+  else if (rawSt === 'partially filled' || rawSt === 'part traded') normStatus = 'PART_TRADED';
+  else if (rawSt === 'rejected') normStatus = 'REJECTED';
+  else if (rawSt === 'cancelled' || rawSt === 'canceled') normStatus = 'CANCELLED';
+  const avg = Number(row.averageprice ?? row.price);
+  return {
+    orderStatus: normStatus,
+    averageTradedPrice: Number.isFinite(avg) && avg > 0 ? avg : null,
+    filledQty: Number(row.filledshares) || null,
+    omsErrorDescription: row.text || null,
+    variety: row.variety || 'NORMAL',
+    raw: row,
+  };
+}
+
+export async function angelCancelOrder(orderId, variety = 'STOPLOSS') {
+  if (!orderId) return false;
+  try {
+    await angelPrivate('/rest/secure/angelbroking/order/v1/cancelOrder', {
+      method: 'POST',
+      body: { variety, orderid: String(orderId) },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function angelPositions() {
+  const res = await angelPrivate('/rest/secure/angelbroking/order/v1/getPosition', { method: 'GET' });
+  return Array.isArray(res) ? res : [];
+}
+
+// ---------------- Real-Time WebSocket 2.0 Stream + Binary Parser ----------------
+/**
+ * Parses Angel One SmartAPI WS 2.0 binary packet (little-endian, paise -> INR).
+ * Matches `market-lab-main/lab/angel.py:_parse(b)`.
+ */
+export function parseAngelBinaryPacket(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 51) return null;
+  const mode = buf.readUInt8(0);
+  const exchangeType = buf.readUInt8(1);
+  const token = buf.subarray(2, 27).toString('utf8').replace(/\0.*$/, '').trim();
+  const tMs = Number(buf.readBigInt64LE(35));
+  const ltpPaise = Number(buf.readBigInt64LE(43));
+  const tick = {
+    mode,
+    exchangeType,
+    token,
+    ltp: ltpPaise / 100,
+    t: tMs > 0 ? Math.floor(tMs / 1000) : Math.floor(Date.now() / 1000),
+    tMs: tMs > 0 ? tMs : Date.now(),
+  };
+  if (mode >= 2 && buf.length >= 123) {
+    tick.vol = Number(buf.readBigInt64LE(67));
+    tick.open = Number(buf.readBigInt64LE(91)) / 100;
+    tick.high = Number(buf.readBigInt64LE(99)) / 100;
+    tick.low = Number(buf.readBigInt64LE(107)) / 100;
+    tick.prev = Number(buf.readBigInt64LE(115)) / 100;
+  }
+  return tick;
+}
+
+const _hub = new Map();        // key (e.g. 'NIFTY', 'SENSEX', 'NFO:NIFTY15DEC24800CE') -> latest tick obj
+const _tokenRegistry = new Map(); // `${exchangeType}:${token}` -> Set<metaKey>
+const _tokenMeta = new Map();     // `${exchangeType}:${token}` -> { exchangeType, token, key, liveFeedKey, underlying, tradingSymbol, strike, optType, expiry }
+const _minBars = new Map();       // 'NIFTY' | 'SENSEX' | ... -> Map<minEpochSec, { time, open, high, low, close, volume }>
+let _minDay = null;
+const _tickListeners = new Set(); // fn(key, tickObj)
+
+const _status = {
+  state: 'free', // 'free' | 'connecting' | 'live' | 'reconnecting' | 'error'
+  since: null,
+  ticks: 0,
+  seq: 0,
+  subscribed: 0,
+  error: null,
+  lastTickAt: null,
+  lastLoginAt: null,
+};
+
+let _ws = null;
+let _wsPingTimer = null;
+let _wsReconnectTimer = null;
+let _feedStop = false;
+let _reconnectDelayMs = 2000;
+
+export function clearAngelTickCache() {
+  _hub.clear();
+  _minBars.clear();
+  _minDay = null;
+  _status.ticks = 0;
+  _status.seq = 0;
+  _status.since = null;
+  _status.subscribed = 0;
+  _status.lastTickAt = null;
+}
+
+export function subscribeAngelTicks(fn) {
+  if (typeof fn !== 'function') return () => {};
+  _tickListeners.add(fn);
+  return () => _tickListeners.delete(fn);
+}
+
+function registerSubscriptionMeta(meta) {
+  const tk = `${meta.exchangeType}:${meta.token}`;
+  _tokenMeta.set(tk, meta);
+  let set = _tokenRegistry.get(tk);
+  if (!set) {
+    set = new Set();
+    _tokenRegistry.set(tk, set);
+  }
+  set.add(meta.key);
+}
+
+function seedDefaultTokens() {
+  for (const [sym, info] of Object.entries(ANGEL_INDEX_TOKENS)) {
+    registerSubscriptionMeta({
+      exchangeType: info.exchangeType,
+      token: info.token,
+      key: sym,
+      liveFeedKey: `IN_${sym}`,
+      kind: 'INDEX',
+      symbol: sym,
+    });
+  }
+}
+
+export function watchAngelOptionContracts(contracts = []) {
+  if (!Array.isArray(contracts) || contracts.length === 0) return 0;
+  const newlyAdded = [];
+  for (const c of contracts) {
+    if (!c?.token || !(c?.exchangeType || c?.exchange)) continue;
+    const exchangeType = Number(c.exchangeType) || (c.exchange === 'BFO' ? EXCH_TYPE.BFO : EXCH_TYPE.NFO);
+    const tok = String(c.token).trim();
+    const tk = `${exchangeType}:${tok}`;
+    const had = _tokenMeta.has(tk);
+    const symKey = c.tradingSymbol ? `OPT:${c.tradingSymbol}` : `OPT:${c.underlying}|${c.expiry}|${Math.round(c.strike)}|${c.optType}`;
+    registerSubscriptionMeta({
+      exchangeType,
+      token: tok,
+      key: symKey,
+      liveFeedKey: `FNO_${c.tradingSymbol || `${c.underlying}${Math.round(c.strike)}${c.optType}`}`,
+      kind: 'OPTIDX',
+      underlying: c.underlying,
+      strike: c.strike,
+      optType: c.optType,
+      expiry: c.expiry,
+      tradingSymbol: c.tradingSymbol || symKey,
+    });
+    if (c.underlying && c.expiry && c.strike && c.optType) {
+      // Secondary key alias so lookup by contract tuples is O(1)
+      const aliasSet = _tokenRegistry.get(tk);
+      aliasSet.add(makeFnoKey(c.underlying, c.expiry, c.strike, c.optType));
+    }
+    if (!had) newlyAdded.push({ exchangeType, token: tok });
+  }
+  if (newlyAdded.length > 0 && _ws && _ws.readyState === WebSocket.OPEN) {
+    sendWsSubscribe(newlyAdded);
+  }
+  return newlyAdded.length;
+}
+
+function sendWsSubscribe(items) {
+  if (!_ws || _ws.readyState !== WebSocket.OPEN || !items.length) return;
+  const groups = new Map();
+  for (const it of items) {
+    let arr = groups.get(it.exchangeType);
+    if (!arr) {
+      arr = [];
+      groups.set(it.exchangeType, arr);
+    }
+    if (!arr.includes(it.token)) arr.push(it.token);
+  }
+  const tokenList = [];
+  for (const [exchangeType, tokens] of groups.entries()) {
+    tokenList.push({ exchangeType, tokens });
+  }
+  try {
+    _ws.send(JSON.stringify({
+      correlationID: 'algo_fno_01',
+      action: 1,
+      params: { mode: 2, tokenList },
+    }));
+    _status.subscribed = _tokenMeta.size;
+  } catch { /* wait for reconnect */ }
+}
+
+function recordMinuteOhlc(symKey, ltp, tsSec, vol) {
+  const today = istDayKey();
+  if (_minDay !== today) {
+    _minBars.clear();
+    _minDay = today;
+  }
+  const mins = istMinutes(new Date(tsSec * 1000));
+  if (mins < 9 * 60 + 15 || mins > 15 * 60 + 30) return;
+
+  const bucketSec = Math.floor(tsSec / 60) * 60;
+  let symMap = _minBars.get(symKey);
+  if (!symMap) {
+    symMap = new Map();
+    _minBars.set(symKey, symMap);
+  }
+  const cur = symMap.get(bucketSec);
+  if (!cur) {
+    symMap.set(bucketSec, {
+      time: bucketSec * 1000,
+      open: ltp,
+      high: ltp,
+      low: ltp,
+      close: ltp,
+      volume: Number(vol) || 0,
+    });
+  } else {
+    cur.high = Math.max(cur.high, ltp);
+    cur.low = Math.min(cur.low, ltp);
+    cur.close = ltp;
+    if (Number(vol) > cur.volume) cur.volume = Number(vol);
+  }
+}
+
+export function ingestAngelParsedTick(parsed) {
+  if (!parsed || !(parsed.ltp > 0)) return false;
+  const tk = `${parsed.exchangeType}:${parsed.token}`;
+  const meta = _tokenMeta.get(tk);
+  const aliases = _tokenRegistry.get(tk);
+  if (!meta && !aliases) return false;
+
+  _status.ticks += 1;
+  _status.seq += 1;
+  _status.lastTickAt = Date.now();
+
+  const change = parsed.prev && parsed.prev > 0 ? r2(((parsed.ltp - parsed.prev) / parsed.prev) * 100) : null;
+  const entry = {
+    ltp: r2(parsed.ltp),
+    price: r2(parsed.ltp),
+    open: parsed.open > 0 ? r2(parsed.open) : undefined,
+    high: parsed.high > 0 ? r2(parsed.high) : undefined,
+    low: parsed.low > 0 ? r2(parsed.low) : undefined,
+    prevClose: parsed.prev > 0 ? r2(parsed.prev) : undefined,
+    change: change ?? 0,
+    volume: parsed.vol ?? 0,
+    exchangeTime: parsed.tMs || parsed.t * 1000,
+    receivedAt: Date.now(),
+    seq: _status.seq,
+    token: parsed.token,
+    exchangeType: parsed.exchangeType,
+    kind: meta?.kind || 'UNKNOWN',
+    tradingSymbol: meta?.tradingSymbol || meta?.key || parsed.token,
+    underlying: meta?.underlying || meta?.symbol || null,
+    strike: meta?.strike || null,
+    optType: meta?.optType || null,
+    expiry: meta?.expiry || null,
+    source: 'angel-ws',
+  };
+
+  for (const alias of aliases || [meta.key]) {
+    _hub.set(alias, entry);
+  }
+  if (meta?.liveFeedKey) {
+    setTick(meta.liveFeedKey, {
+      price: entry.ltp,
+      change: entry.change,
+      high: entry.high || entry.ltp,
+      low: entry.low || entry.ltp,
+      volume: entry.volume,
+      prevClose: entry.prevClose,
+      exchangeTime: entry.exchangeTime,
+    }, 'angel-ws');
+  }
+  if (meta?.kind === 'INDEX' || meta?.symbol) {
+    recordMinuteOhlc(meta.key, entry.ltp, parsed.t || Math.floor(Date.now() / 1000), entry.volume);
+  }
+
+  for (const fn of _tickListeners) {
+    try { fn(meta?.key || parsed.token, entry); } catch { /* ignore */ }
+  }
+  return true;
+}
+
+export function getAngelTick(key, maxAgeMs = 15_000) {
+  const hit = _hub.get(key);
+  if (!hit) return null;
+  if (maxAgeMs > 0 && Date.now() - hit.receivedAt > maxAgeMs) return null;
+  return hit;
+}
+
+export function getAngelContractTick({ underlying, expiry, strike, optType, tradingSymbol = null }, maxAgeMs = 15_000) {
+  if (tradingSymbol) {
+    const bySym = getAngelTick(`OPT:${String(tradingSymbol).toUpperCase()}`, maxAgeMs);
+    if (bySym) return bySym;
+  }
+  if (underlying && expiry && strike && optType) {
+    return getAngelTick(makeFnoKey(underlying, expiry, strike, optType), maxAgeMs);
+  }
+  return null;
+}
+
+export function getAngelHubSnapshot(sinceSeq = -1) {
+  const out = {};
+  for (const [k, v] of _hub.entries()) {
+    if (sinceSeq < 0 || v.seq > sinceSeq) {
+      out[k] = v;
+    }
+  }
+  return { seq: _status.seq, ticks: out };
+}
+
+/**
+ * Stitches live Angel One 1-minute OHLC bars resampled to `tfMin` (5 or 15)
+ * onto historical Yahoo/REST bars so Market-Lab SMC & ORB15 stay real-time!
+ */
+export function getAngelStitchedBars(symbol, tfMin = 5, historicalBars = []) {
+  const symMap = _minBars.get(String(symbol || '').toUpperCase());
+  const hist = Array.isArray(historicalBars) ? historicalBars.filter(b => Number.isFinite(b?.close)) : [];
+  if (!symMap || symMap.size === 0) return hist;
+
+  const bucketMs = Math.max(1, tfMin) * 60_000;
+  const grouped = new Map();
+  const sorted1m = [...symMap.values()].sort((a, b) => a.time - b.time);
+  for (const bar of sorted1m) {
+    const k = Math.floor(bar.time / bucketMs) * bucketMs;
+    const prev = grouped.get(k);
+    if (!prev) {
+      grouped.set(k, { ...bar, time: k });
+    } else {
+      prev.high = Math.max(prev.high, bar.high);
+      prev.low = Math.min(prev.low, bar.low);
+      prev.close = bar.close;
+      prev.volume = Math.max(prev.volume || 0, bar.volume || 0);
+    }
+  }
+
+  const byTime = new Map();
+  for (const h of hist) {
+    const k = Math.floor(h.time / bucketMs) * bucketMs;
+    byTime.set(k, { ...h, time: k });
+  }
+  for (const [k, liveBar] of grouped.entries()) {
+    const existing = byTime.get(k);
+    if (!existing) {
+      byTime.set(k, liveBar);
+    } else {
+      byTime.set(k, {
+        ...existing,
+        high: Math.max(existing.high, liveBar.high),
+        low: Math.min(existing.low, liveBar.low),
+        close: liveBar.close,
+        volume: Math.max(existing.volume || 0, liveBar.volume || 0),
+      });
+    }
+  }
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
+}
+
+// ---------------- WebSocket Runner ----------------
+async function connectWsOnce() {
+  if (_feedStop || !angelFeedEnabled()) {
+    _status.state = 'free';
+    return;
+  }
+  _status.state = 'connecting';
+  _status.error = null;
+  let sess;
+  try {
+    sess = await ensureAngelSession(false);
+  } catch (e) {
+    _status.state = 'error';
+    _status.error = String(e?.message || e).slice(0, 160);
+    scheduleReconnect();
+    return;
+  }
+
+  seedDefaultTokens();
+
+  try {
+    const ws = new WebSocket(WS_URL, {
+      headers: {
+        Authorization: `Bearer ${sess.jwtToken}`,
+        'x-api-key': sess.apiKey,
+        'x-client-code': sess.clientCode,
+        'x-feed-token': sess.feedToken,
+      },
+    });
+    _ws = ws;
+
+    ws.on('open', () => {
+      if (_ws !== ws) return;
+      _status.state = 'live';
+      _status.since = Date.now();
+      _status.error = null;
+      _reconnectDelayMs = 2000;
+      const items = [..._tokenMeta.values()].map(m => ({ exchangeType: m.exchangeType, token: m.token }));
+      sendWsSubscribe(items);
+      if (_wsPingTimer) clearInterval(_wsPingTimer);
+      _wsPingTimer = setInterval(() => {
+        if (_ws === ws && ws.readyState === WebSocket.OPEN) {
+          try { ws.send('ping'); } catch { /* ignore */ }
+        }
+      }, 25_000);
+      if (_wsPingTimer.unref) _wsPingTimer.unref();
+    });
+
+    ws.on('message', (data, isBinary) => {
+      if (_feedStop || !isBinary) return;
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const parsed = parseAngelBinaryPacket(buf);
+      if (parsed) ingestAngelParsedTick(parsed);
+    });
+
+    ws.on('error', (err) => {
+      _status.error = String(err?.message || err).slice(0, 160);
+    });
+
+    ws.on('close', () => {
+      if (_wsPingTimer) { clearInterval(_wsPingTimer); _wsPingTimer = null; }
+      if (_ws === ws) _ws = null;
+      if (!_feedStop && angelFeedEnabled()) {
+        _status.state = 'reconnecting';
+        scheduleReconnect();
+      } else {
+        _status.state = 'free';
+      }
+    });
+  } catch (e) {
+    _status.state = 'error';
+    _status.error = String(e?.message || e).slice(0, 160);
+    scheduleReconnect();
+  }
+}
+
+function scheduleReconnect() {
+  if (_wsReconnectTimer || _feedStop || !angelFeedEnabled()) return;
+  const delay = _reconnectDelayMs;
+  _reconnectDelayMs = Math.min(_reconnectDelayMs * 2, 60_000);
+  _wsReconnectTimer = setTimeout(() => {
+    _wsReconnectTimer = null;
+    connectWsOnce();
+  }, delay);
+  if (_wsReconnectTimer.unref) _wsReconnectTimer.unref();
+}
+
+export function startAngelFeed() {
+  _feedStop = false;
+  seedDefaultTokens();
+  if (!angelFeedEnabled()) {
+    _status.state = 'free';
+    return;
+  }
+  if (_ws && (_ws.readyState === WebSocket.OPEN || _ws.readyState === WebSocket.CONNECTING)) return;
+  connectWsOnce();
+}
+
+export function stopAngelFeed() {
+  _feedStop = true;
+  if (_wsReconnectTimer) { clearTimeout(_wsReconnectTimer); _wsReconnectTimer = null; }
+  if (_wsPingTimer) { clearInterval(_wsPingTimer); _wsPingTimer = null; }
+  if (_ws) {
+    try { _ws.close(); } catch { /* ignore */ }
+    _ws = null;
+  }
+  _status.state = 'free';
+}
+
+export function restartAngelFeed() {
+  stopAngelFeed();
+  clearAngelTickCache();
+  if (angelFeedEnabled()) {
+    startAngelFeed();
+  }
+}
+
+export function angelPublicStatus() {
+  const c = angelCreds();
+  return {
+    ok: true,
+    connected: !!c,
+    mode: angelFeedMode(),
+    state: _status.state,
+    error: _status.error,
+    subscribed: _status.subscribed || _tokenMeta.size,
+    ticks: _status.ticks,
+    seq: _status.seq,
+    since: _status.since,
+    lastTickAt: _status.lastTickAt,
+    clientCode: c?.clientCode || null,
+    scrips: angelScripMasterStatus(),
+  };
+}
+
+// ---------------- Test Hooks ----------------
+export function __setAngelForTests({ apiKey = 'test-key', clientCode = 'A12345', mpin = '1234', totpSecret = 'JBSWY3DPEHPK3PXP', mode = 'angel' } = {}) {
+  _envDisabledForTests = false;
+  saveJSON(CREDS_FILE, { apiKey, clientCode, mpin, totpSecret, mode, connectedAt: Date.now() });
+  _session = { jwtToken: 'test-jwt', feedToken: 'test-feed', apiKey, clientCode, dayIST: istDayKey(), loggedInAt: Date.now() };
+}
+
+export function __setAngelScripsForTests(contractsOrParsed, updatedAt = Date.now()) {
+  if (Array.isArray(contractsOrParsed)) {
+    const fnoByKey = Object.create(null);
+    const fnoBySymbol = Object.create(null);
+    const fnoByToken = Object.create(null);
+    for (const c of contractsOrParsed) {
+      if (!c?.tradingSymbol) continue;
+      const exchType = c.exchangeType || (c.exchange === 'BFO' ? EXCH_TYPE.BFO : EXCH_TYPE.NFO);
+      const row = { ...c, exchangeType: exchType };
+      fnoBySymbol[row.tradingSymbol.toUpperCase()] = row;
+      fnoByToken[`${exchType}:${row.token}`] = row;
+      if (row.expiry) fnoByKey[makeFnoKey(row.underlying, row.expiry, row.strike, row.optType)] = row;
+    }
+    _scrips = {
+      data: { fnoByKey, fnoBySymbol, fnoByToken, fnoContracts: contractsOrParsed, equityBySymbol: {}, equityByToken: {} },
+      updatedAt,
+      loading: null,
+    };
+  } else {
+    _scrips = { data: contractsOrParsed || parseAngelScripMaster([]), updatedAt, loading: null };
+  }
+}
+
+export function __injectAngelTickForTests({ key, exchangeType = 1, token = '99926000', ltp, open, high, low, prev, vol = 0, tSec = Math.floor(Date.now() / 1000), kind = 'INDEX', tradingSymbol = null, underlying = null, strike = null, optType = null, expiry = null }) {
+  registerSubscriptionMeta({
+    exchangeType,
+    token: String(token),
+    key,
+    liveFeedKey: kind === 'OPTIDX' ? `FNO_${tradingSymbol || key}` : `IN_${key}`,
+    kind,
+    symbol: key,
+    tradingSymbol: tradingSymbol || key,
+    underlying,
+    strike,
+    optType,
+    expiry,
+  });
+  if (underlying && expiry && strike && optType) {
+    const tk = `${exchangeType}:${token}`;
+    _tokenRegistry.get(tk).add(makeFnoKey(underlying, expiry, strike, optType));
+  }
+  return ingestAngelParsedTick({
+    mode: 2,
+    exchangeType,
+    token: String(token),
+    ltp,
+    open: open ?? ltp,
+    high: high ?? ltp,
+    low: low ?? ltp,
+    prev: prev ?? ltp,
+    vol,
+    t: tSec,
+    tMs: tSec * 1000,
+  });
+}
+
+export function __resetAngelForTests() {
+  stopAngelFeed();
+  _envDisabledForTests = true;
+  _session = null;
+  _scrips = { data: null, updatedAt: 0, loading: null };
+  _tokenMeta.clear();
+  _tokenRegistry.clear();
+  _tickListeners.clear();
+  clearAngelTickCache();
+  try { saveJSON(CREDS_FILE, null); } catch { /* ignore */ }
+}

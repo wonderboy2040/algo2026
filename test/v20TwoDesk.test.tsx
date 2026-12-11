@@ -18,10 +18,11 @@ import { readFileSync, existsSync } from 'node:fs';
 const read = (p: string) => readFileSync(p, 'utf8');
 
 describe('v20.0 two-desk terminal — shell contracts', () => {
-  it('App.tsx defines exactly the trading desks + v20.8 Bot Lab desk', () => {
+  it('App.tsx defines exactly the trading desks + NSE F&O + v20.8 Bot Lab desk', () => {
     const src = read('src/App.tsx');
-    expect(src).toMatch(/type Desk = 'india' \| 'crypto' \| 'bots'/);
-    expect(src).toMatch(/const DESK_ORDER: Desk\[\] = \['india', 'crypto', 'bots'\]/);
+    expect(src).toMatch(/type Desk = 'india' \| 'nsefno' \| 'crypto' \| 'bots'/);
+    expect(src).toMatch(/const DESK_ORDER: Desk\[\] = \['india', 'nsefno', 'crypto', 'bots'\]/);
+    expect(src).toMatch(/lazyWithRetry\(\(\) => import\('\.\/components\/tabs\/NseFnoTab'\), 'nsefno'\)/);
     expect(src).toMatch(/lazyWithRetry\(\(\) => import\('\.\/components\/tabs\/BotsTab'\), 'bots'\)/);
     // no dead legacy desk can sneak in
     expect(src).not.toMatch(/'dashboard'|'portfolio'|'planner'|'macro'/);

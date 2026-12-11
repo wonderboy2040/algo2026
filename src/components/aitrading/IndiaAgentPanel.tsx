@@ -181,7 +181,7 @@ export const IndiaAgentPanel = memo(function IndiaAgentPanel() {
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok || !d?.ok) throw new Error(describeApiError(d, res.status, `start failed (${res.status})`));
-      notify(true, mode === 'live' ? '🔴 India AGENT LIVE armed — ab qualifying NSE signals REAL Dhan orders denge' : '🧪 India AGENT PAPER me chalu — qualifying signals virtual trades journal honge (2 hafte track record dekho, phir LIVE)');
+      notify(true, mode === 'live' ? '🔴 India AGENT LIVE armed — ab qualifying NSE signals REAL Angel One orders denge' : '🧪 India AGENT PAPER me chalu — qualifying signals virtual trades journal honge (2 hafte track record dekho, phir LIVE)');
       setLivePhrase('');
       await poll();
     } catch (e) { notify(false, `⛔ ${(e as { message?: string })?.message || 'start failed'}`); }
@@ -504,7 +504,7 @@ export const IndiaAgentPanel = memo(function IndiaAgentPanel() {
                 ))}
               </div>
               <div className="text-[9px] text-slate-600 mt-2 font-mono leading-relaxed">
-                LIVE arming alag hai: Risk settings me India mode LIVE (typed) + Dhan connected + agent start me "LIVE" type karo. Quorum rule: &lt;5 voters signals ko +{view.accuracy?.quorumPenalty ?? 10} score chahiye.
+                LIVE arming alag hai: Risk settings me India mode LIVE (typed) + Angel One connected + agent start me &quot;LIVE&quot; type karo. Quorum rule: &lt;5 voters signals ko +{view.accuracy?.quorumPenalty ?? 10} score chahiye.
               </div>
             </div>
           )}

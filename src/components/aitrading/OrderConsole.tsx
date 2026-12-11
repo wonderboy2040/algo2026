@@ -8,7 +8,9 @@
 import { memo, useState, useEffect, useCallback, useRef } from 'react';
 import { clearClosedPositions } from './useAITrading';
 import { useWalletPoll } from './useWalletPoll';
-import type { DhanStatus, JournalEntry, JournalPosition, TradingConfig, TradingState } from './types';
+import { apiFetch, getProxyBase } from '../../utils/api';
+import { AngelOnePanel } from './AngelOnePanel';
+import type { AngelOneStatus, DhanStatus, JournalEntry, JournalPosition, TradingConfig, TradingState } from './types';
 
 const fmt = (n: number | null | undefined): string => {
   if (n == null || !Number.isFinite(n)) return '—';
@@ -344,117 +346,6 @@ function ConfigEditor({ config, busy, onSave, state, venue }: {
   );
 }
 
-// ---------------- v6.5: Dhan connect + India LIVE arming ----------------
-function DhanPanel({ busy, onSave, dhan, indiaMode, onConnect, onDisconnect, onRefresh }: {
-  busy?: boolean;
-  onSave: (patch: Record<string, unknown>) => Promise<{ ok: boolean; error?: string }>;
-  dhan: DhanStatus | null;
-  indiaMode?: 'paper' | 'live';
-  onConnect: (clientId: string, accessToken: string) => Promise<{ ok: boolean; error?: string }>;
-  onDisconnect: () => Promise<{ ok: boolean; error?: string }>;
-  onRefresh: () => void;
-}) {
-  const [clientId, setClientId] = useState('');
-  const [accessToken, setAccessToken] = useState('');
-  const [phrase, setPhrase] = useState('');
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const connected = !!dhan?.connected;
-  // v10.18 (deep-recheck #3): timer-ref toast (stale timers wiped newer
-  // connect/disconnect messages early).
-  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const flash = (ok: boolean, text: string) => {
-    setMsg({ ok, text });
-    if (flashTimer.current) clearTimeout(flashTimer.current);
-    flashTimer.current = setTimeout(() => setMsg(null), 5000);
-  };
-  useEffect(() => () => { if (flashTimer.current) clearTimeout(flashTimer.current); }, []);
-
-  const connect = useCallback(async () => {
-    const r = await onConnect(clientId.trim(), accessToken.trim());
-    flash(r.ok, r.ok ? '✅ Dhan connected — profile verified' : `⛔ ${r.error || 'connect failed'}`);
-    if (r.ok) { setClientId(''); setAccessToken(''); onRefresh(); }
-  }, [clientId, accessToken, onConnect, onRefresh]);
-
-  const indiaArmed = indiaMode === 'live';
-
-  return (
-    <div className="quantum-panel rounded-2xl p-4 space-y-3" aria-label="Dhan broker panel">
-      <div className="flex items-center gap-2 flex-wrap">
-        <span className="text-xs font-black text-slate-200">🇮🇳 INDIA BROKER — DHAN HQ (v6.5)</span>
-        <span className={`px-2 py-0.5 rounded-lg text-[9px] font-black border ${connected ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-slate-600/20 text-slate-500 border-slate-600/30'}`}>
-          {connected ? `CONNECTED${dhan?.profile?.name ? ` · ${dhan.profile.name}` : ''}` : 'NOT CONNECTED'}
-        </span>
-        {msg && <span className={`text-[10px] font-bold ${msg.ok ? 'text-emerald-400' : 'text-red-400'}`}>{msg.text}</span>}
-        {dhan?.scrips?.symbols ? <span className="text-[9px] text-slate-600 font-mono ml-auto">scrip master: {dhan.scrips.symbols.toLocaleString('en-IN')} symbols cached</span> : null}
-      </div>
-
-      {!connected ? (
-        <>
-          <div className="grid gap-2 sm:grid-cols-[130px_1fr_auto] items-end">
-            <div>
-              <label className="text-[9px] text-slate-500 font-black tracking-wider block mb-1">CLIENT ID</label>
-              <input value={clientId} onChange={e => setClientId(e.target.value)} placeholder="1100xxxxx" inputMode="numeric"
-                className="quantum-input px-3 py-1.5 rounded-lg text-[11px] font-mono w-full" autoComplete="off" aria-label="dhan client id" />
-            </div>
-            <div>
-              <label className="text-[9px] text-slate-500 font-black tracking-wider block mb-1">ACCESS TOKEN (Dhan HQ web → Access Token)</label>
-              <input value={accessToken} onChange={e => setAccessToken(e.target.value)} placeholder="paste long token" type="password"
-                className="quantum-input px-3 py-1.5 rounded-lg text-[11px] font-mono w-full" autoComplete="off" spellCheck={false} aria-label="dhan access token" />
-            </div>
-            <button onClick={connect} disabled={busy || !clientId.trim() || !accessToken.trim()}
-              className="px-3 py-1.5 rounded-lg text-[10px] font-black bg-gradient-to-r from-orange-600 to-amber-600 text-white disabled:opacity-40">
-              🔗 CONNECT
-            </button>
-          </div>
-          <p className="text-[10px] text-slate-500 leading-relaxed">
-            Dhan app/web par <b>dhan.co → HQ section → APIs → Access Token</b> generate karo (validity: 24 ghante tak ya jab tak revoke na karo),
-            wahi token yaha paste karo. Profile se <b>API segment enabled</b> hona chahiye. Token server-side encrypted backup me save hota hai —
-            Render restart par bhi connected rehte ho. Zerodha Kite nahi hai kyunki uska session <b>daily OAuth</b> maangta hai — automation ke liye Dhan hi sahi hai.
-          </p>
-        </>
-      ) : (
-        <div className="flex items-center gap-2 flex-wrap">
-          <button onClick={async () => { const r = await onDisconnect(); flash(r.ok, r.ok ? 'Disconnected' : `⛔ ${r.error}`); onRefresh(); }}
-            disabled={busy} className="px-3 py-1.5 rounded-lg text-[10px] font-black bg-slate-700 text-slate-200 hover:bg-slate-600">
-            ✋ Disconnect
-          </button>
-          <span className="text-[10px] text-slate-500">India execution: STRONG signals only · entry window 09:30–15:00 · square-off 15:15 IST · shared daily caps</span>
-        </div>
-      )}
-
-      {/* India LIVE arming (separate from crypto) */}
-      <div className="flex items-center gap-2 flex-wrap bg-black/20 rounded-xl px-3 py-2.5">
-        <span className={`px-2.5 py-1 rounded-lg text-[10px] font-black border ${indiaArmed ? 'bg-red-500/15 text-red-300 border-red-500/40 animate-pulse' : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'}`}>
-          {indiaArmed ? '🔴 INDIA LIVE ARMED' : '🧪 INDIA PAPER MODE'}
-        </span>
-        {!indiaArmed ? (
-          <div className="flex gap-1.5 items-center">
-            <input value={phrase} onChange={e => setPhrase(e.target.value)} placeholder="type LIVE"
-              className="quantum-input px-3 py-1.5 rounded-lg text-[11px] font-mono w-28" aria-label="India LIVE confirmation phrase" />
-            <button onClick={async () => {
-              const r = await onSave({ indiaMode: 'live', liveConfirmPhrase: phrase });
-              flash(r.ok, r.ok ? '🔴 India LIVE armed — Dhan par ab STRONG India signals REAL orders de sakte hain' : `⛔ ${r.error}`);
-              setPhrase('');
-            }} disabled={busy || !connected || phrase.trim().toUpperCase() !== 'LIVE'}
-              title={connected ? 'Typed LIVE required' : 'Dhan connect first'}
-              className="px-3 py-1.5 rounded-lg text-[11px] font-black bg-red-600/80 text-white hover:bg-red-600 disabled:opacity-40">
-              ⚡ ARM INDIA LIVE
-            </button>
-          </div>
-        ) : (
-          <button onClick={async () => { const r = await onSave({ indiaMode: 'paper' }); flash(r.ok, r.ok ? 'India disarmed to paper' : `⛔ ${r.error}`); }}
-            disabled={busy}
-            className="px-3 py-1.5 rounded-lg text-[11px] font-black bg-slate-700 text-slate-200 hover:bg-slate-600">
-            ✋ Disarm India
-          </button>
-        )}
-        <span className="text-[9px] text-slate-600">India arming ≠ crypto arming — dono alag, dono me typed LIVE chahiye</span>
-      </div>
-    </div>
-  );
-}
-
 interface Props {
   state: TradingState | null;
   positions: JournalPosition[];
@@ -462,11 +353,11 @@ interface Props {
   busy?: boolean;
   onClose: (id: string) => void;
   onSaveConfig: (patch: Record<string, unknown>) => Promise<{ ok: boolean; error?: string }>;
-  /** v6.5: Dhan broker */
-  dhan: DhanStatus | null;
-  onDhanConnect: (clientId: string, accessToken: string) => Promise<{ ok: boolean; error?: string }>;
-  onDhanDisconnect: () => Promise<{ ok: boolean; error?: string }>;
-  onDhanRefresh: () => void;
+  /** Legacy Dhan props kept optional; India execution now uses Angel One SmartAPI */
+  dhan?: DhanStatus | null;
+  onDhanConnect?: (clientId: string, accessToken: string) => Promise<{ ok: boolean; error?: string }>;
+  onDhanDisconnect?: () => Promise<{ ok: boolean; error?: string }>;
+  onDhanRefresh?: () => void;
   /** v6.9: desk scope — 'INDIA' = NSE positions + Dhan + India config;
    *  'COINDCX' = spot+futures positions + wallet + crypto config;
    *  undefined = the full console (legacy shared view). */
@@ -484,7 +375,16 @@ interface Props {
   onPositionsChanged?: () => void;
 }
 
-export const OrderConsole = memo(function OrderConsole({ state, positions, entries, busy, onClose, onSaveConfig, dhan, onDhanConnect, onDhanDisconnect, onDhanRefresh, venue, title, positionsLive, onPositionsChanged }: Props) {
+export const OrderConsole = memo(function OrderConsole({ state, positions, entries, busy, onClose, onSaveConfig, venue, title, positionsLive, onPositionsChanged }: Props) {
+  const [angelStatus, setAngelStatus] = useState<AngelOneStatus | null>(null);
+  const refreshAngel = useCallback(() => {
+    if (venue === 'COINDCX') return;
+    apiFetch(`${getProxyBase()}/api/ai/angel/status?t=${Date.now()}`, { signal: AbortSignal.timeout(12000) })
+      .then(r => (r.ok ? r.json() : null))
+      .then((j: AngelOneStatus | null) => { if (j?.ok) setAngelStatus(j); })
+      .catch(() => {});
+  }, [venue]);
+  useEffect(() => { refreshAngel(); }, [refreshAngel]);
   const [tab, setTab] = useState<'positions' | 'journal'>('positions');
   // v10.17: CLEAR CLOSED — purges CLOSED rows server-side (ledger keeps
   // the permanent audit trail). Spinner + result chip while it runs.
@@ -567,9 +467,16 @@ export const OrderConsole = memo(function OrderConsole({ state, positions, entri
           meters, positions and the MTF panel's own LIVE/PAPER arming stay. */}
       {cfg && venue !== 'COINDCX' && <ConfigEditor config={cfg} state={state} busy={busy} onSave={onSaveConfig} venue={venue} />}
 
-      {/* v6.5: Dhan broker + India LIVE arming (India desk) */}
+      {/* v21.53: Angel One SmartAPI + India LIVE arming (replaces Dhan) */}
       {venue !== 'COINDCX' && (
-        <DhanPanel busy={busy} onSave={onSaveConfig} dhan={dhan} indiaMode={cfg?.indiaMode} onConnect={onDhanConnect} onDisconnect={onDhanDisconnect} onRefresh={onDhanRefresh} />
+        <AngelOnePanel
+          status={angelStatus}
+          busy={busy}
+          showIndiaArming
+          indiaMode={cfg?.indiaMode}
+          onSaveConfig={onSaveConfig}
+          onRefresh={refreshAngel}
+        />
       )}
 
       {/* Positions / Journal tabs */}

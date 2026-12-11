@@ -225,7 +225,7 @@ export default memo(function IndiaIntradayTab() {
         notify(true, `🔔 Notify-only — ${r.note || 'gauntlet chala, alert + journal audit likha. Koi order/position NAHI bana.'}`);
       } else {
         notify(true, mode === 'live'
-          ? `✅ Dhan LIVE order placed — ${signal.symbol} ${signal.side} · ${r.filled?.qty ?? '—'} shares @ ₹${r.filled?.price ?? '—'} · broker SL-M armed · 15:15 square-off${r.fitted ? ` · ⚙️ ${r.fitted}` : ''}`
+          ? `✅ Angel One LIVE order placed — ${signal.symbol} ${signal.side} · ${r.filled?.qty ?? '—'} shares @ ₹${r.filled?.price ?? '—'} · broker SL-L armed · 15:15 square-off${r.fitted ? ` · ⚙️ ${r.fitted}` : ''}`
           : `🧪 India paper trade opened — ${signal.symbol} ${signal.side} · ${r.filled?.qty ?? '—'} shares @ ₹${r.filled?.price ?? '—'} (watcher SL/TP + trailing)${r.fitted ? ` · ⚙️ ${r.fitted}` : ''}`);
       }
     } else {
@@ -260,7 +260,7 @@ export default memo(function IndiaIntradayTab() {
     const r = await updateConfig(patch);
     if (!r.ok) notify(false, `⛔ ${r.error}`);
     else if (patch.killSwitch) notify(true, '☠️ Kill switch ON — auto disabled, mode → paper, open orders cancelled');
-    else if (patch.indiaMode === 'live') notify(true, '🔴 India LIVE armed — Dhan par ab STRONG India signals REAL orders de sakte hain');
+    else if (patch.indiaMode === 'live') notify(true, '🔴 India LIVE armed — Angel One SmartAPI par ab STRONG India signals REAL orders de sakte hain');
     else if (patch.indiaMode === 'paper') notify(true, '🧪 India paper mode — orders simulated');
     return r;
   }, [updateConfig, notify]);
@@ -339,8 +339,8 @@ export default memo(function IndiaIntradayTab() {
               <span className="quantum-badge">v6.13</span>
             </div>
             <p className="text-[10px] text-slate-500 mt-0.5">
-              NSE 86-name core universe (500+ full mode) + NIFTY/BANKNIFTY → {models.length || 16}-model consensus · TOP-5 composite rank · options desk · Dhan gauntlet
-              {canLiveIndia && <span className="text-red-400 font-black"> · INDIA LIVE ARMED (Dhan)</span>}
+              NSE 86-name core universe (500+ full mode) + NIFTY/BANKNIFTY → {models.length || 16}-model consensus · TOP-5 composite rank · options desk · Angel One gauntlet
+              {canLiveIndia && <span className="text-red-400 font-black"> · INDIA LIVE ARMED (Angel One)</span>}
               <span className="text-orange-400/80 font-bold"> · crypto alag tab me (₿ CoinDCX)</span>
             </p>
           </div>
@@ -417,7 +417,7 @@ export default memo(function IndiaIntradayTab() {
           clock (09:30–15:00 entries, 15:15 EOD square-off) · trend-flip
           + time-exit · paper-first (LIVE needs typed arming). */}
       <div id="in-agent">
-        <SectionLabel num="00" title="India Auto-Trade Agent" sub="NSE autonomous desk — auto entry/exit · daily 3 trades · capital-based sizing · T1 40%+BE / T2 40% / runner trail · 15:15 EOD square-off — sab gauntlet-gated (Dhan)" />
+        <SectionLabel num="00" title="India Auto-Trade Agent" sub="NSE autonomous desk — auto entry/exit · daily 3 trades · capital-based sizing · T1 40%+BE / T2 40% / runner trail · 15:15 EOD square-off — sab gauntlet-gated (Angel One)" />
         <div className="mt-2.5">
           <IndiaAgentPanel />
         </div>
@@ -533,7 +533,7 @@ export default memo(function IndiaIntradayTab() {
 
       {/* ============ 03 · EXECUTION CONSOLE (India venue) ============ */}
       <div id="in-execute">
-        <SectionLabel num="03" title="Execution Console" sub="India positions + Dhan gauntlet — STRONG signals only · trailing SL · 15:15 square-off · audited" />
+        <SectionLabel num="03" title="Execution Console" sub="India positions + Angel One gauntlet — STRONG signals only · trailing SL · 15:15 square-off · audited" />
         <div className="mt-2.5">
           <OrderConsole
             state={state} positions={positions} entries={entries} busy={busy} venue="INDIA" positionsLive={positionsLive}

@@ -63,7 +63,7 @@ function _atrSeries(candles, period = 14) {
   let seeded = false;
   for (let i = 0; i < n; i++) {
     const c = candles[i];
-    const hi = _num(c?.high), lo = _num(c?.low), cl = _num(c?.close);
+    const hi = _num(c?.high), lo = _num(c?.low);
     const pc = i > 0 ? _num(candles[i - 1]?.close) : null;
     const tr = (hi != null && lo != null)
       ? (pc != null ? Math.max(hi - lo, Math.abs(hi - pc), Math.abs(lo - pc)) : hi - lo)
@@ -71,8 +71,6 @@ function _atrSeries(candles, period = 14) {
     if (tr == null || !(tr >= 0)) { trSum = 0; seeded = false; out.push(null); continue; }
     if (!seeded) {
       trSum += tr;
-      if (i - (period - 1) === 0) { /* seed window just filled */ }
-      if (i >= period - 1) { trSum = trSum; } // accumulate
     } else {
       trSum = trSum - (trSum / period) + tr; // Wilder smoothing
     }
@@ -100,7 +98,7 @@ export function atrExpansionFactor({
   minBaseline = ATR_EXPANSION_DEFAULTS.minBaseline,
   triggerRatio = ATR_EXPANSION_DEFAULTS.triggerRatio,
   maxExpansion = ATR_EXPANSION_DEFAULTS.maxExpansion,
-  mode = ATR_EXPANSION_DEFAULTS.mode,
+  mode: _mode = ATR_EXPANSION_DEFAULTS.mode,
 } = {}) {
   const base = { available: false, factor: 1.0, atrNow: null, atrBaseline: null, expansion: null, fired: false, reason: '' };
   const bars = (Array.isArray(candles) ? candles : []).filter((c) => c && _num(c?.close) > 0);
@@ -119,7 +117,6 @@ export function atrExpansionFactor({
   const baselineSamples = baseWindow.length >= minBaseline ? baseWindow : series.slice(0, -1);
   const baseline = _median(baselineSamples.slice().sort((a, b) => a - b));
   const atrNow = cur;
-  const atrBaseline = baseline;
   base.atrNow = atrNow; base.atrBaseline = baseline;
   if (!(baseline > 0)) return { ...base, reason: 'baseline ATR 0/invalid — factor 1.0 (fail-open)' };
   const expansion = cur / baseline;

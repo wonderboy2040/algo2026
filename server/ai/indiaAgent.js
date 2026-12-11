@@ -39,6 +39,11 @@ import { loadJSON, saveJSON } from '../lib/store.js';
 import { durablePut } from '../mcp/durable.js';
 import { isNseOpen, fetchTVIndiaBatch } from './data.js';
 import { dhanConnected, dhanPlaceOrder, dhanCancelOrder } from './dhan.js';
+import { angelConnected, angelPlaceOrder, angelCancelOrder } from './angelOne.js';
+
+const _indiaBrokerConnected = () => angelConnected() || dhanConnected();
+const _indiaBrokerCancel = (id, p) => ((p?.broker ? p.broker === 'angelone' : angelConnected()) ? angelCancelOrder(id, 'STOPLOSS') : dhanCancelOrder(id));
+const _indiaBrokerPlace = (args, p) => ((p?.broker ? p.broker === 'angelone' : angelConnected()) ? angelPlaceOrder(args) : dhanPlaceOrder(args));
 import { loadConfig, loadJournal, saveJournal, withJournalLock, pushEntry, todayIST } from './coindcxOrders.js';
 import { executeIndiaSignal, closeIndiaPosition, istHM, IST_SQUAREOFF, IST_ENTRY_LAST, IST_ENTRY_FIRST } from './indiaOrders.js';
 import { acquireDirectionLock, checkDirectionLock } from './directionLock.js';
@@ -300,7 +305,7 @@ export async function indiaAgentStart({ mode, liveConfirmPhrase } = {}) {
       const e = new Error('Starting the India agent in LIVE requires liveConfirmPhrase="LIVE" (typed confirmation)');
       e.status = 400; throw e;
     }
-    if (!dhanConnected()) { const e = new Error('Dhan not connected — Client ID + Access Token first (Execution Console)'); e.status = 400; throw e; }
+    if (!_indiaBrokerConnected()) { const e = new Error('Angel One SmartAPI not connected — API Key + Client Code + MPIN + TOTP first (Execution Console)'); e.status = 400; throw e; }
     if (trading.indiaMode !== 'live') {
       const e = new Error('India LIVE arming missing — type LIVE in Risk settings (India arming is separate from crypto)');
       e.status = 400; throw e;
@@ -382,9 +387,9 @@ async function _tick(deps, sendTelegram) {
     await alertOnce(sendTelegram, 'kill_switch', '🇮🇳 <b>INDIA AGENT idle</b> — kill switch ON hai (Risk settings).');
     persistState(); return;
   }
-  if (cfg.mode === 'live' && (!dhanConnected() || trading.indiaMode !== 'live')) {
-    maybeLogSkip('live_preconditions', 'LIVE preconditions lost (Dhan connect / India arming) — agent idle');
-    await alertOnce(sendTelegram, 'live_preconditions', '🇮🇳 <b>INDIA AGENT idle</b> — LIVE preconditions toot gayi (Dhan connect + India Risk mode LIVE check karo).');
+  if (cfg.mode === 'live' && (!_indiaBrokerConnected() || trading.indiaMode !== 'live')) {
+    maybeLogSkip('live_preconditions', 'LIVE preconditions lost (Angel One connect / India arming) — agent idle');
+    await alertOnce(sendTelegram, 'live_preconditions', '🇮🇳 <b>INDIA AGENT idle</b> — LIVE preconditions toot gayi (Angel One connect + India Risk mode LIVE check karo).');
     persistState(); return;
   }
 
@@ -1037,10 +1042,10 @@ async function adjustAgentPositionSl(positionId, newSl, note, cachedPos) {
     }
     p.sl = r2(newSl);
     // LIVE: broker SL follows (cancel + replace at the remainder qty)
-    if (p.mode === 'live' && dhanConnected()) {
-      if (p.slOrderId) { await dhanCancelOrder(p.slOrderId).catch(() => { /* best-effort */ }); p.slOrderId = null; }
+    if (p.mode === 'live' && _indiaBrokerConnected()) {
+      if (p.slOrderId) { await _indiaBrokerCancel(p.slOrderId, p).catch(() => { /* best-effort */ }); p.slOrderId = null; }
       try {
-        const o = await dhanPlaceOrder({ symbol: p.symbol, side: p.side, quantity: p.qty, kind: 'SL', triggerPrice: newSl });
+        const o = await _indiaBrokerPlace({ symbol: p.symbol, side: p.side, quantity: p.qty, kind: 'SL', triggerPrice: newSl }, p);
         if (o?.orderId) p.slOrderId = o.orderId;
       } catch { /* watcher still guards */ }
     }
@@ -1162,8 +1167,8 @@ export async function indiaAgentStatus(deps) {
     blockers.push({ key: 'disabled', text: 'Agent STOPPED hai — START button dabao' });
   } else {
     if (trading.killSwitch) blockers.push({ key: 'kill_switch', text: '🛑 Kill switch ON (Risk settings) — agent idle' });
-    if (cfg.mode === 'live' && (!dhanConnected() || trading.indiaMode !== 'live')) {
-      blockers.push({ key: 'live_preconditions', text: '🔴 LIVE preconditions missing — Dhan connect + India Risk mode LIVE (typed)' });
+    if (cfg.mode === 'live' && (!_indiaBrokerConnected() || trading.indiaMode !== 'live')) {
+      blockers.push({ key: 'live_preconditions', text: '🔴 LIVE preconditions missing — Angel One connect + India Risk mode LIVE (typed)' });
     }
     if (paused) blockers.push({ key: 'loss_cap', text: `🩹 Stood down — ${paused.reason}` });
     if (!nseOpen) {
@@ -1203,7 +1208,7 @@ export async function indiaAgentStatus(deps) {
     ok: true,
     engine: 'NSE SUPERINTELLIGENCE AGENT v10.3',
     config: cfg,
-    trading: { mode: trading.indiaMode, killSwitch: trading.killSwitch, connected: dhanConnected() },
+    trading: { mode: trading.indiaMode, killSwitch: trading.killSwitch, connected: _indiaBrokerConnected() },
     market: { nseOpen, istMin: mins, entryWindowOpen: inEntryWindow, squareOffNow, entryFrom: '09:30', entryUntil: '15:00', squareOffAt: '15:15' },
     state: {
       running: cfg.enabled,

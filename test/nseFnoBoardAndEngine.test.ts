@@ -1,0 +1,459 @@
+// ============================================================
+// test/nseFnoBoardAndEngine.test.ts — v21.53 ANGEL ONE F&O
+// ------------------------------------------------------------
+// Covers:
+//   1. Angel One RFC-6238 TOTP, OpenAPIScripMaster NFO/BFO OPTIDX
+//      & NSE -EQ parsing (paise strike normalization), holiday shifts,
+//      and STOPLOSS_LIMIT order bodies.
+//   2. Angel One WS 2.0 binary Mode-2 packet parser, tick hub, and
+//      1m -> 5m bar stitching for live Market-Lab SMC/ORB15.
+//   3. Strong Trade Board scoring, costR checks, and model caps.
+//   4. Auto Live vs Paper execution via Angel One SmartAPI, live
+//      WS option premium routing, and broker SL double-sell guard.
+// ============================================================
+
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = path.resolve(__dirname, '..');
+const SCRATCH = path.join(APP_ROOT, '.test-data-nsefno-angel');
+process.env.NSE_FNO_SCRATCH = SCRATCH;
+
+// ---- Shared mocks ----
+const mockOpenPaper = vi.fn(() => ({ ok: true, trade: { id: 901 } }));
+const mockPaperSummary = vi.fn(() => ({ open: [], closedToday: [] }));
+vi.mock('../server/intraday/paperTrading.js', () => ({
+  openPaperTrade: (...a: unknown[]) => mockOpenPaper(...a),
+  getPaperSummary: () => mockPaperSummary(),
+}));
+
+const mockIsNseMarketOpen = vi.fn(() => true);
+const mockFreshAllowed = vi.fn(() => true);
+const mockIstMinutes = vi.fn(() => 10 * 60 + 15);
+vi.mock('../server/intraday/time.js', () => ({
+  isNseMarketOpen: () => mockIsNseMarketOpen(),
+  freshEntriesAllowedFor: (...a: unknown[]) => mockFreshAllowed(...a),
+  istMinutes: () => mockIstMinutes(),
+  istDayKey: () => '2026-12-15',
+}));
+
+const mockAngelPlaceFno = vi.fn();
+const mockAngelCancel = vi.fn();
+const mockAngelStatus = vi.fn();
+const mockAngelPositions = vi.fn();
+let _angelConnectedFlag = true;
+let _angelFeedFlag = true;
+const _angelTicks = new Map<string, { ltp: number; receivedAt: number }>();
+
+vi.mock('../server/ai/angelOne.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../server/ai/angelOne.js')>();
+  return {
+    ...orig,
+    angelConnected: () => _angelConnectedFlag,
+    angelFeedEnabled: () => _angelConnectedFlag && _angelFeedFlag,
+    angelPlaceFnoOrder: (...a: unknown[]) => mockAngelPlaceFno(...a),
+    angelCancelOrder: (...a: unknown[]) => mockAngelCancel(...a),
+    angelOrderStatus: (...a: unknown[]) => mockAngelStatus(...a),
+    angelPositions: (...a: unknown[]) => mockAngelPositions(...a),
+    getAngelContractTick: (q: { tradingSymbol?: string; underlying?: string; expiry?: string; strike?: number; optType?: string }) => {
+      if (q?.tradingSymbol && _angelTicks.has(q.tradingSymbol)) return _angelTicks.get(q.tradingSymbol);
+      const k = `${q?.underlying}|${q?.expiry}|${Math.round(Number(q?.strike || 0))}|${q?.optType}`;
+      return _angelTicks.get(k) || null;
+    },
+  };
+});
+
+let _nseChainQuote = 112;
+let _bseChainQuote = 315;
+vi.mock('../server/ai/data.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../server/ai/data.js')>();
+  return {
+    ...orig,
+    isNseOpen: () => mockIsNseMarketOpen(),
+    fetchNSEOptionChain: vi.fn(async () => ({
+      ok: true,
+      source: 'nse',
+      expiry: '2026-12-15',
+      spot: 24850,
+      rows: [{ strike: 24800, CE: { ltp: _nseChainQuote, iv: 13.5, oi: 250000 }, PE: { ltp: 82, iv: 14.1, oi: 180000 } }],
+    })),
+    fetchBSEOptionChain: vi.fn(async () => ({
+      ok: true,
+      source: 'bse',
+      expiry: '2026-12-17',
+      spot: 81600,
+      rows: [{ strike: 81600, CE: { ltp: _bseChainQuote, iv: 14.0, oi: 90000 }, PE: { ltp: 280, iv: 14.4, oi: 75000 } }],
+    })),
+  };
+});
+
+vi.mock('../server/ai/coindcxOrders.js', () => ({
+  loadConfig: vi.fn(() => ({ killSwitch: false, indiaMode: 'live' })),
+  todayIST: vi.fn(() => '2026-12-15'),
+}));
+
+let _mockBoardTrades: Record<string, unknown>[] = [];
+vi.mock('../server/ai/nseFnoBoard.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../server/ai/nseFnoBoard.js')>();
+  return {
+    ...orig,
+    buildNseFnoBoard: vi.fn(async () => ({
+      ok: true,
+      asOf: Date.now(),
+      today: '2026-12-15',
+      sessionOpen: true,
+      istMin: 615,
+      marketStatusLabel: 'NSE/BSE LIVE SESSION',
+      vix: 13.8,
+      indices: {},
+      trades: _mockBoardTrades,
+      strongTrades: _mockBoardTrades.filter((t) => t.strongBoardQualified),
+      strongCount: _mockBoardTrades.filter((t) => t.strongBoardQualified).length,
+    })),
+  };
+});
+
+import {
+  generateAngelTotp,
+  parseAngelScripMaster,
+  resolveAngelOptionContract,
+  angelFnoOrderBody,
+  parseAngelBinaryPacket,
+  ingestAngelParsedTick,
+  getAngelTick,
+  getAngelStitchedBars,
+  __setAngelScripsForTests,
+  __injectAngelTickForTests,
+  __resetAngelForTests,
+} from '../server/ai/angelOne.js';
+import {
+  computeMarketLabIndex,
+  computeOptionCostEstimate,
+  scoreFnoBoardCandidate,
+} from '../server/ai/nseFnoBoard.js';
+import {
+  updateNseFnoConfig,
+  toggleNseFnoAuto,
+  nseFnoAutoTick,
+  executeNseFnoOrder,
+  watchNseFnoLivePositions,
+  nseFnoStatus,
+  __resetNseFnoEngineForTests,
+} from '../server/ai/nseFnoEngine.js';
+
+function build5mSampleCandles({ bull = true } = {}) {
+  const bars: { time: number; open: number; high: number; low: number; close: number; volume: number }[] = [];
+  const prevBase = Date.parse('2026-12-14T03:45:00Z');
+  for (let i = 0; i < 60; i++) {
+    const px = 24700 + Math.sin(i / 5) * 40;
+    bars.push({
+      time: prevBase + i * 5 * 60_000,
+      open: px - 5,
+      high: px + 25,
+      low: px - 25,
+      close: px,
+      volume: 1000,
+    });
+  }
+  const curBase = Date.parse('2026-12-15T03:45:00Z');
+  for (let i = 0; i < 40; i++) {
+    const drift = bull ? i * 5 : -i * 5;
+    const base = 24750 + drift;
+    const o = base;
+    const c = bull ? base + 8 : base - 8;
+    bars.push({
+      time: curBase + i * 5 * 60_000,
+      open: o,
+      high: Math.max(o, c) + 6,
+      low: Math.min(o, c) - 6,
+      close: c,
+      volume: 1200 + i * 10,
+    });
+  }
+  return bars;
+}
+
+const SAMPLE_LIVE_CARD = {
+  kind: 'option-signal',
+  name: 'Nifty50 15Dec 24800 CE',
+  symbol: 'NIFTY',
+  type: 'CE',
+  strike: 24800,
+  direction: 'LONG',
+  expiry: '2026-12-15',
+  expiryLabel: '15Dec',
+  dte: 0,
+  entry: 112,
+  target: 146,
+  stopLoss: 92,
+  ltp: 112,
+  delta: 0.52,
+  theta: -14,
+  iv: 13.5,
+  lotSize: 75,
+  perLotCost: 8400,
+  perLotRisk: 1500,
+  perLotReward: 2550,
+  rr: 1.7,
+  aiScore: 84,
+  tier: 'STRONG',
+  strongSignal: true,
+  venue: 'NSE',
+  liveChain: true,
+  chainFresh: true,
+  chainAgeMs: 2500,
+  chainConfluence: { aligned: true, opposed: false, pts: 6, direction: 'BULLISH', score: 78 },
+  aiConfirm: { provider: 'freellmapi', verdict: 'CONFIRMED', confidence: 82, reason: 'Structure & OI aligned' },
+  aiConflict: false,
+  tradeable: true,
+  source: 'nse',
+  note: 'live',
+};
+
+describe('v21.53 Angel One SmartAPI — TOTP, OpenAPIScripMaster & WS 2.0 binary parser', () => {
+  beforeEach(() => {
+    __resetAngelForTests();
+  });
+
+  it('generateAngelTotp computes RFC 6238 6-digit TOTP and rejects invalid Base32', () => {
+    // Known RFC 6238 test secret JBSWY3DPEHPK3PXP at epoch 60 -> 6 digits
+    const code = generateAngelTotp('JBSWY3DPEHPK3PXP', 60);
+    expect(code).toMatch(/^\d{6}$/);
+    expect(generateAngelTotp('jbsw y3dp ehpk 3pxp', 60)).toBe(code);
+    expect(() => generateAngelTotp('NOT!VALID!BASE32', 60)).toThrow(/TOTP secret/);
+  });
+
+  it('parseAngelScripMaster parses NFO NIFTY, BFO SENSEX OPTIDX (paise strike / 100) and NSE -EQ', () => {
+    const records = [
+      { token: '2885', symbol: 'RELIANCE-EQ', name: 'RELIANCE', expiry: '', strike: '-1', lotsize: '1', instrumenttype: '', exch_seg: 'NSE', tick_size: '5.000000' },
+      { token: '51001', symbol: 'NIFTY15DEC2624800CE', name: 'NIFTY', expiry: '15DEC2026', strike: '2480000.000000', lotsize: '75', instrumenttype: 'OPTIDX', exch_seg: 'NFO', tick_size: '5.000000' },
+      { token: '88001', symbol: 'SENSEX26D1781600CE', name: 'SENSEX', expiry: '17DEC2026', strike: '8160000.000000', lotsize: '20', instrumenttype: 'OPTIDX', exch_seg: 'BFO', tick_size: '5.000000' },
+      { token: '99999', symbol: 'RELIANCE15DEC261300CE', name: 'RELIANCE', expiry: '15DEC2026', strike: '130000.000000', lotsize: '500', instrumenttype: 'OPTSTK', exch_seg: 'NFO', tick_size: '5.000000' },
+    ];
+    const parsed = parseAngelScripMaster(records);
+    expect(parsed.equityBySymbol.RELIANCE.token).toBe('2885');
+    expect(parsed.fnoContracts).toHaveLength(2);
+    expect(parsed.fnoByKey['NIFTY|2026-12-15|24800|CE'].exchange).toBe('NFO');
+    expect(parsed.fnoByKey['NIFTY|2026-12-15|24800|CE'].lotSize).toBe(75);
+    expect(parsed.fnoByKey['SENSEX|2026-12-17|81600|CE'].exchange).toBe('BFO');
+    expect(parsed.fnoByKey['SENSEX|2026-12-17|81600|CE'].strike).toBe(81600);
+  });
+
+  it('resolveAngelOptionContract handles +/-2 day holiday expiry shift & angelFnoOrderBody builds STOPLOSS_LIMIT', async () => {
+    __setAngelScripsForTests([
+      {
+        underlying: 'SENSEX',
+        tradingSymbol: 'SENSEX26D1681600CE',
+        token: '88005',
+        exchange: 'BFO',
+        expiry: '2026-12-16',
+        strike: 81600,
+        optType: 'CE',
+        lotSize: 20,
+        tickSize: 0.05,
+      },
+    ]);
+    const c = await resolveAngelOptionContract({ underlying: 'SENSEX', expiry: '2026-12-17', strike: 81600, optType: 'CE' });
+    expect(c?.token).toBe('88005');
+
+    const sl = angelFnoOrderBody({
+      tradingSymbol: 'SENSEX26D1681600CE',
+      token: '88005',
+      exchange: 'BFO',
+      side: 'BUY',
+      quantity: 20,
+      kind: 'SL',
+      triggerPrice: 250,
+    });
+    expect(sl.variety).toBe('STOPLOSS');
+    expect(sl.ordertype).toBe('STOPLOSS_LIMIT');
+    expect(sl.transactiontype).toBe('SELL');
+    expect(sl.exchange).toBe('BFO');
+    expect(sl.triggerprice).toBe('250');
+    expect(Number(sl.price)).toBeLessThan(250);
+  });
+
+  it('parseAngelBinaryPacket decodes Mode-2 WS 2.0 binary packet & stitches live 5m bars', () => {
+    const buf = Buffer.alloc(123);
+    buf.writeUInt8(2, 0); // Mode 2 (Quote)
+    buf.writeUInt8(1, 1); // NSE
+    buf.write('99926000', 2, 'utf8');
+    const tMs = BigInt(Date.parse('2026-12-15T04:46:00Z')); // 10:16 IST
+    buf.writeBigInt64LE(tMs, 35);
+    buf.writeBigInt64LE(2485055n, 43); // 24850.55 INR in paise
+    buf.writeBigInt64LE(123456n, 67); // vol
+    buf.writeBigInt64LE(2480000n, 91); // open
+    buf.writeBigInt64LE(2489000n, 99); // high
+    buf.writeBigInt64LE(2478000n, 107); // low
+    buf.writeBigInt64LE(2472000n, 115); // prev close
+
+    const parsed = parseAngelBinaryPacket(buf);
+    expect(parsed?.token).toBe('99926000');
+    expect(parsed?.ltp).toBeCloseTo(24850.55, 2);
+    expect(parsed?.prev).toBeCloseTo(24720, 2);
+
+    __injectAngelTickForTests({ key: 'NIFTY', exchangeType: 1, token: '99926000', ltp: 24840, prev: 24720, tSec: Number(tMs / 1000n) - 60 });
+    expect(ingestAngelParsedTick(parsed!)).toBe(true);
+    const live = getAngelTick('NIFTY');
+    expect(live?.ltp).toBeCloseTo(24850.55, 2);
+    expect(live?.source).toBe('angel-ws');
+
+    const stitched = getAngelStitchedBars('NIFTY', 5, build5mSampleCandles({ bull: true }));
+    expect(stitched.length).toBeGreaterThan(95);
+    expect(stitched.some(b => b.close === 24850.55)).toBe(true);
+  });
+});
+
+describe('v21.53 NSE F&O — Market-Lab SMC + Strong Trade Board scoring', () => {
+  it('computeMarketLabIndex identifies BULL ORB15 + Trend I + positive displacement', () => {
+    const ml = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+    expect(ml.available).toBe(true);
+    expect(ml.orb15?.state).toBe('BULL');
+    expect(ml.trendI).toBe('BULL');
+    expect(ml.dir).toBe(1);
+    expect((ml.displacement ?? 0)).toBeGreaterThan(0);
+    expect(ml.pdh).toBeGreaterThan(24700);
+  });
+
+  it('computeOptionCostEstimate flags micro-SL options with excessive costR', () => {
+    const cheap = computeOptionCostEstimate({ venue: 'NSE', entry: 120, target: 155, lotSize: 75, perLotRisk: 1500 });
+    expect(cheap.costOk).toBe(true);
+    expect(cheap.costR).toBeLessThan(0.2);
+
+    const toxic = computeOptionCostEstimate({ venue: 'NSE', entry: 120, target: 124, lotSize: 75, perLotRisk: 150 });
+    expect(toxic.costOk).toBe(false);
+    expect(toxic.costR).toBeGreaterThan(0.3);
+  });
+
+  it('scoreFnoBoardCandidate qualifies fresh aligned ELITE/STRONG while capping BS-model chains', () => {
+    const bullMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+    const strong = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, bullMl, { sessionOpen: true, istMin: 615 });
+    expect(strong.strongBoardQualified).toBe(true);
+    expect(strong.tier).toBe('ELITE');
+    expect(strong.fusedScore).toBeGreaterThanOrEqual(85);
+    expect(strong.gates.chainFresh).toBe(true);
+
+    const capped = scoreFnoBoardCandidate(
+      { ...SAMPLE_LIVE_CARD, liveChain: false, chainFresh: false, source: 'bs-model-sensex-always', scoreCap: 74 },
+      bullMl,
+      { sessionOpen: true, istMin: 615 },
+    );
+    expect(capped.strongBoardQualified).toBe(false);
+    expect(capped.fusedScore).toBeLessThanOrEqual(74);
+  });
+});
+
+describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell guard', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    fs.mkdirSync(SCRATCH, { recursive: true });
+    __resetNseFnoEngineForTests();
+    __resetAngelForTests();
+    _angelTicks.clear();
+    __setAngelScripsForTests([
+      {
+        underlying: 'NIFTY',
+        tradingSymbol: 'NIFTY15DEC2624800CE',
+        token: '51001',
+        exchange: 'NFO',
+        expiry: '2026-12-15',
+        strike: 24800,
+        optType: 'CE',
+        lotSize: 75,
+        tickSize: 0.05,
+      },
+    ]);
+    _angelConnectedFlag = true;
+    _angelFeedFlag = true;
+    _nseChainQuote = 112;
+    mockIsNseMarketOpen.mockReturnValue(true);
+    mockFreshAllowed.mockReturnValue(true);
+    mockIstMinutes.mockReturnValue(10 * 60 + 15);
+    mockPaperSummary.mockReturnValue({ open: [], closedToday: [] });
+    mockAngelPlaceFno.mockResolvedValue({ ok: true, orderId: 'ANG-101', token: '51001', qty: 75, lotSize: 75 });
+    mockAngelStatus.mockResolvedValue({ orderStatus: 'TRADED', averageTradedPrice: 112 });
+    mockAngelCancel.mockResolvedValue(true);
+    mockAngelPositions.mockResolvedValue([]);
+
+    const bullMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+    _mockBoardTrades = [
+      scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, bullMl, { sessionOpen: true, istMin: 615 }),
+    ];
+  });
+
+  afterEach(() => {
+    try { fs.rmSync(SCRATCH, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  it('requires typed LIVE confirmation + connected Angel One before arming live mode', () => {
+    expect(updateNseFnoConfig({ mode: 'live', liveConfirmPhrase: 'YES' }).ok).toBe(false);
+
+    _angelConnectedFlag = false;
+    expect(updateNseFnoConfig({ mode: 'live', liveConfirmPhrase: 'LIVE' }).ok).toBe(false);
+
+    _angelConnectedFlag = true;
+    const armed = updateNseFnoConfig({ mode: 'live', liveConfirmPhrase: 'LIVE' });
+    expect(armed.ok).toBe(true);
+    expect(armed.config?.mode).toBe('live');
+  });
+
+  it('auto paper mode prioritizes fresh Angel WS tick LTP for instant entry levels', async () => {
+    _angelTicks.set('NIFTY|2026-12-15|24800|CE', { ltp: 114.5, receivedAt: Date.now() });
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    const res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(res.mode).toBe('paper');
+    expect(mockOpenPaper).toHaveBeenCalledTimes(1);
+    const [arg] = mockOpenPaper.mock.calls[0] as [Record<string, unknown>];
+    expect(arg.entry).toBeCloseTo(114.5, 2);
+    expect(arg.assetKind).toBe('OPTION');
+  });
+
+  it('auto live mode places Angel One NFO entry + STOPLOSS_LIMIT and prevents duplicate SELL when SL fills', async () => {
+    updateNseFnoConfig({ mode: 'live', liveConfirmPhrase: 'LIVE', maxOrderNotionalINR: 25000 });
+    toggleNseFnoAuto({ enabled: true });
+
+    let slCounter = 0;
+    mockAngelPlaceFno.mockImplementation(async (args: { kind: string }) => {
+      if (args.kind === 'SL') return { ok: true, orderId: `ANG-SL-${++slCounter}` };
+      return { ok: true, orderId: 'ANG-ENT-777' };
+    });
+
+    const tick = await nseFnoAutoTick({});
+    expect(tick.ok).toBe(true);
+    expect(tick.mode).toBe('live');
+    expect(mockAngelPlaceFno).toHaveBeenCalledTimes(2);
+    expect(mockAngelPlaceFno.mock.calls[0][0].kind).toBe('ENTRY');
+    expect(mockAngelPlaceFno.mock.calls[1][0].kind).toBe('SL');
+
+    const st = await nseFnoStatus();
+    expect(st.liveOpen).toHaveLength(1);
+    expect(st.liveOpen[0].slOrderId).toBe('ANG-SL-1');
+
+    // Simulate broker SL-L ALREADY executed on Angel One: watcher MUST settle WITHOUT duplicate SELL!
+    mockAngelPlaceFno.mockClear();
+    mockAngelStatus.mockResolvedValue({ orderStatus: 'TRADED', averageTradedPrice: 91.5 });
+    const closures = await watchNseFnoLivePositions();
+    expect(closures).toHaveLength(1);
+    expect(closures[0].reason).toMatch(/Angel One SL-L executed/);
+    expect(mockAngelPlaceFno).not.toHaveBeenCalled();
+  });
+
+  it('manual LIVE order blocks non-qualified BS-model cards even when live mode is armed', async () => {
+    updateNseFnoConfig({ mode: 'live', liveConfirmPhrase: 'LIVE' });
+    const ml = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+    _mockBoardTrades = [
+      scoreFnoBoardCandidate(
+        { ...SAMPLE_LIVE_CARD, liveChain: false, chainFresh: false, source: 'bs-model-nifty-fallback' },
+        ml,
+        { sessionOpen: true, istMin: 615 },
+      ),
+    ];
+    const blocked = await executeNseFnoOrder({}, { mode: 'live', candidateName: SAMPLE_LIVE_CARD.name, lots: 1, confirmPhrase: 'LIVE' });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toMatch(/Strong Board qualification required/);
+  });
+});

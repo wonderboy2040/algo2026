@@ -96,12 +96,12 @@ function loadState() {
       const raw = JSON.parse(fs.readFileSync(STATE_FILE(), 'utf8'));
       return { ...freshState(), ...raw };
     }
-  } catch {}
+  } catch { /* fallback to fresh state if persisted file unreadable */ }
   return freshState();
 }
 
 function saveState() {
-  try { fs.writeFileSync(STATE_FILE(), JSON.stringify(_state, null, 2)); } catch {}
+  try { fs.writeFileSync(STATE_FILE(), JSON.stringify(_state, null, 2)); } catch { /* best-effort disk persist */ }
 }
 
 function dayKey() {

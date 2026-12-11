@@ -188,9 +188,9 @@ describe('indiaAgentStart / indiaAgentStop', () => {
     await expect(indiaAgentStart({ mode: 'live' })).rejects.toThrow(/liveConfirmPhrase="LIVE"/i);
   });
 
-  it('LIVE start requires Dhan connected', async () => {
+  it('LIVE start requires India broker connected (Angel One / Dhan)', async () => {
     _dhanConnected = false;
-    await expect(indiaAgentStart({ mode: 'live', liveConfirmPhrase: 'LIVE' })).rejects.toThrow(/Dhan not connected/i);
+    await expect(indiaAgentStart({ mode: 'live', liveConfirmPhrase: 'LIVE' })).rejects.toThrow(/(Angel One|Dhan).*not connected/i);
   });
 
   it('LIVE start requires India risk arming (indiaMode live)', async () => {

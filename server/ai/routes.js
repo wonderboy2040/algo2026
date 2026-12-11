@@ -127,6 +127,28 @@ import {
 import {
   optionsAutoTick, optionsAutoStatus, setOptionsAutoEnabled,
 } from './optionsAutoEntry.js';
+// v21.52: NSE F&O Weekly Expiry Strong Trade Board + Auto Live/Paper engine
+import { buildNseFnoBoard } from './nseFnoBoard.js';
+import {
+  nseFnoStatus,
+  toggleNseFnoAuto,
+  updateNseFnoConfig,
+  nseFnoAutoTick,
+  executeNseFnoOrder,
+  closeNseFnoLivePosition,
+  watchNseFnoLivePositions,
+  nseFnoStreamHandler,
+} from './nseFnoEngine.js';
+import {
+  angelConnect,
+  angelImportSettings,
+  angelSetFeedMode,
+  angelDisconnect,
+  angelConnected,
+  angelProfile,
+  angelPublicStatus,
+  startAngelFeed,
+} from './angelOne.js';
 import { runBacktest } from './backtest.js';
 // v10.8 PRO #2: NL Custom Strategy Lab — description → bounded rules → replay
 import { runCustomStrategyBacktest } from './strategyLab.js';
@@ -646,6 +668,7 @@ export function registerAITradingRoutes(app, deps) {
         // v6.7: self-correcting ensemble + tamper-evident ledger status
         adaptive: adaptiveStatus(),
         ledger: ledgerStatus(),
+        angel: { connected: angelConnected(), mode: angelPublicStatus().mode, state: angelPublicStatus().state },
         dhan: { connected: dhanConnected() },
         telegram: { configured: !!telegramConfig(TG || {}) },
         agent: { enabled: loadAgentConfig().enabled, mode: loadAgentConfig().mode },
@@ -2605,6 +2628,118 @@ export function registerAITradingRoutes(app, deps) {
     res.json(st);
   });
 
+  // ---------------- v21.52: NSE F&O WEEKLY STRONG TRADE BOARD ----------------
+  app.get('/api/ai/nse-fno/board', async (req, res) => {
+    try {
+      const force = req.query.fresh === '1' || req.query.fresh === 'true';
+      const out = await buildNseFnoBoard(depsForSignals(), { force });
+      res.json(out);
+    } catch (e) {
+      jsonError(res, 500, 'nse fno board failed', e);
+    }
+  });
+  app.get('/api/ai/nse-fno/auto/status', async (_req, res) => {
+    try {
+      res.json(await nseFnoStatus());
+    } catch (e) {
+      jsonError(res, 500, 'nse fno status failed', e);
+    }
+  });
+  app.post('/api/ai/nse-fno/auto/toggle', (req, res) => {
+    const out = toggleNseFnoAuto(req.body || {});
+    if (!out.ok) return res.status(400).json(out);
+    return res.json(out);
+  });
+  app.post('/api/ai/nse-fno/auto/config', (req, res) => {
+    const out = updateNseFnoConfig(req.body || {});
+    if (!out.ok) return res.status(400).json(out);
+    return res.json(out);
+  });
+  app.post('/api/ai/nse-fno/auto/run', async (_req, res) => {
+    try {
+      const out = await nseFnoAutoTick(depsForSignals(), sendTelegram, { force: true });
+      res.json(out);
+    } catch (e) {
+      jsonError(res, 500, 'nse fno auto tick failed', e);
+    }
+  });
+  app.post('/api/ai/nse-fno/execute', async (req, res) => {
+    try {
+      const out = await executeNseFnoOrder(depsForSignals(), req.body || {}, sendTelegram);
+      if (!out.ok) return res.status(400).json(out);
+      return res.json(out);
+    } catch (e) {
+      jsonError(res, 500, 'nse fno execute failed', e);
+    }
+  });
+  app.post('/api/ai/nse-fno/close', async (req, res) => {
+    try {
+      const id = String((req.body || {}).id || '');
+      const reason = String((req.body || {}).reason || 'Manual F&O square-off');
+      const out = await closeNseFnoLivePosition(id, reason);
+      if (!out.ok) return res.status(400).json(out);
+      return res.json(out);
+    } catch (e) {
+      jsonError(res, 500, 'nse fno close failed', e);
+    }
+  });
+  app.get('/api/ai/nse-fno/chain', async (req, res) => {
+    try {
+      const sym = String(req.query.symbol || 'NIFTY').toUpperCase() === 'SENSEX' ? 'SENSEX' : 'NIFTY';
+      const out = await getOptionsDesk(sym);
+      res.json(out);
+    } catch (e) {
+      jsonError(res, 500, 'nse fno chain failed', e);
+    }
+  });
+  app.get('/api/ai/nse-fno/stream', nseFnoStreamHandler);
+
+  // ---------------- Angel One SmartAPI + WS 2.0 (market-lab-main parity) ----------------
+  app.get('/api/ai/angel/status', async (req, res) => {
+    try {
+      const st = angelPublicStatus();
+      let profile = null;
+      if (st.connected && (req.query.profile === '1' || req.query.profile === 'true')) {
+        profile = await angelProfile().catch(() => null);
+      }
+      res.json({ ...st, profile });
+    } catch (e) {
+      jsonError(res, 500, 'angel status failed', e);
+    }
+  });
+  app.post('/api/ai/angel/connect', async (req, res) => {
+    try {
+      const { apiKey, clientCode, mpin, totpSecret, mode } = req.body || {};
+      const out = await angelConnect({ apiKey, clientCode, mpin, totpSecret, mode });
+      res.json({ ...out, ...angelPublicStatus() });
+    } catch (e) {
+      res.status(e?.status || 400).json({ ok: false, error: e?.message || String(e) });
+    }
+  });
+  app.post('/api/ai/angel/import-settings', async (req, res) => {
+    try {
+      const out = await angelImportSettings(req.body || {});
+      res.json({ ...out, ...angelPublicStatus() });
+    } catch (e) {
+      res.status(e?.status || 400).json({ ok: false, error: e?.message || String(e) });
+    }
+  });
+  app.post('/api/ai/angel/mode', (req, res) => {
+    try {
+      const out = angelSetFeedMode(req.body?.mode);
+      res.json(out);
+    } catch (e) {
+      res.status(e?.status || 400).json({ ok: false, error: e?.message || String(e) });
+    }
+  });
+  app.post('/api/ai/angel/disconnect', (_req, res) => {
+    try {
+      res.json(angelDisconnect());
+    } catch (e) {
+      jsonError(res, 500, 'angel disconnect failed', e);
+    }
+  });
+
   // ---------------- v10.17: OPTIONS SCANNER ----------------
   // Whole-F&O chain scan in one view: 3 indices + top stock-option
   // underlyings (from the full-universe discovery), each with a
@@ -4374,6 +4509,24 @@ export function registerAITradingRoutes(app, deps) {
     } catch { /* non-fatal — options auto logs its own errors */ }
   }, 30 * 1000);
   if (optionsAutoLoop.unref) optionsAutoLoop.unref();
+
+  // v21.53: start Angel One real-time WebSocket 2.0 feed automatically if configured
+  try { startAngelFeed(); } catch { /* non-fatal */ }
+
+  // v21.52: NSE F&O Weekly Strong Trade Board — Auto Live/Paper Loop (20s) + Live Watcher (10s)
+  const nseFnoAutoLoop = setInterval(async () => {
+    try {
+      await nseFnoAutoTick(depsForSignals(), sendTelegram);
+    } catch { /* non-fatal */ }
+  }, 20 * 1000);
+  if (nseFnoAutoLoop.unref) nseFnoAutoLoop.unref();
+
+  const nseFnoWatchLoop = setInterval(async () => {
+    try {
+      await watchNseFnoLivePositions(sendTelegram);
+    } catch { /* non-fatal */ }
+  }, 10 * 1000);
+  if (nseFnoWatchLoop.unref) nseFnoWatchLoop.unref();
 
   // v21.16.0 MTF AUTO-LINK loop — 60s. Dual-TF board banao (board + 45s row
   // caches ride karte hain), phir 75+ confirmed rows ko PAPER engine me

@@ -17,6 +17,7 @@
 // ============================================================
 import { setTick } from './liveFeed.js';
 import { growwApiLtp, growwApiArmed, growwApiQuote } from './ai/growwApi.js';
+import { angelFeedEnabled, getAngelTick } from './ai/angelOne.js';
 
 // v21.6: 1s cadence — the SSE wire's own per-symbol throttle
 // (1 update/sec in index.js) is the effective cap; this loop reads the
@@ -121,6 +122,24 @@ export function initInStream(deps) {
 const _apiLast = new Map(); // sym -> { price, at }
 
 async function _fetchInQuote(sym) {
+  // ---- tier 0: Angel One SmartAPI WS 2.0 real-time tick (indices + NSE) ----
+  if (angelFeedEnabled()) {
+    const at = getAngelTick(sym, 30_000);
+    if (at && at.ltp > 0) {
+      return {
+        q: {
+          price: at.ltp,
+          change: at.change || 0,
+          high: at.high || at.ltp,
+          low: at.low || at.ltp,
+          volume: at.volume || 0,
+          time: at.receivedAt || Date.now(),
+          prevClose: at.prevClose,
+        },
+        source: 'angel-ws',
+      };
+    }
+  }
   // v10.12.1: indices skip Groww ENTIRELY (garbage stale ltp — see the
   // INDEX_SYMBOLS note above) and go straight to the Yahoo fallback, which
   // serves them honestly labeled 'yahoo-delayed'.

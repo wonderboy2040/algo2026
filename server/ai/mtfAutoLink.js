@@ -4102,7 +4102,7 @@ export async function mtfAutoTick(p = {}) {
 
   // v21.48.0 [MACRO REGIME]: detect regime for strategy weight adjustment
   let regime = null;
-  try { if (typeof detectRegime === 'function') regime = detectRegime(p.candles, p.prevRegime); } catch {}
+  try { if (typeof detectRegime === 'function') regime = detectRegime(p.candles, p.prevRegime); } catch { /* regime detection optional */ }
 
   const paper = p.paper || {};
   const summary = typeof paper.getPaperSummary === 'function' ? paper.getPaperSummary() : { open: [] };

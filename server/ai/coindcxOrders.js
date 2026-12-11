@@ -18,6 +18,7 @@
 import crypto from 'node:crypto';
 import { coindcxPrivate, coindcxConnected } from '../mcp/coindcx.js';
 import { dhanConnected } from './dhan.js';
+import { angelConnected } from './angelOne.js';
 import { loadJSON, saveJSON } from '../lib/store.js';
 import { durablePut } from '../mcp/durable.js';
 import { fetchCoinDcxTickers, lastTickerSource } from '../cryptoStream.js';
@@ -120,8 +121,8 @@ export function updateConfig(patch = {}) {
       err.status = 400;
       throw err;
     }
-    if (!dhanConnected()) {
-      const err = new Error('Dhan not connected — connect Client ID + Access Token first (Execution Console)');
+    if (!angelConnected() && !dhanConnected()) {
+      const err = new Error('Angel One SmartAPI not connected — save API Key, Client Code, MPIN & TOTP Secret first (Execution Console)');
       err.status = 400;
       throw err;
     }

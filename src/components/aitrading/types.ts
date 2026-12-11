@@ -2295,3 +2295,284 @@ export interface MtfBoard {
   methodology?: string;
   disclaimer?: string;
 }
+
+
+// ============================================================
+// v21.52 NSE F&O WEEKLY EXPIRY STRONG TRADE BOARD TYPES
+// ============================================================
+export interface MarketLabIndexSnapshot {
+  symbol: 'NIFTY' | 'SENSEX' | string;
+  available: boolean;
+  sessionDay?: string;
+  spot?: number | null;
+  sessionOpen?: number | null;
+  dayHigh?: number | null;
+  dayLow?: number | null;
+  changeFromOpenPct?: number | null;
+  avgRange20?: number | null;
+  displacement?: number | null;
+  pdh?: number | null;
+  pdl?: number | null;
+  pdc?: number | null;
+  pdhSwept?: boolean;
+  pdlSwept?: boolean;
+  pdhBreakout?: boolean;
+  pdlBreakdown?: boolean;
+  vwap?: number | null;
+  vwapMode?: 'VWAP' | 'TWAP' | string | null;
+  ema21?: number | null;
+  ema50?: number | null;
+  trendI?: 'BULL' | 'BEAR' | 'NEUTRAL' | string | null;
+  orb15?: {
+    hi: number | null;
+    lo: number | null;
+    state: 'BULL' | 'BEAR' | 'INSIDE' | 'FORMING' | string;
+    complete?: boolean;
+  } | null;
+  structure5m?: {
+    trend?: number;
+    bias?: number;
+    lastEvent?: { type: 'BOS' | 'CHoCH' | string; dir: number; level: number; barAge: number } | null;
+  } | null;
+  structure15m?: {
+    trend?: number;
+    bias?: number;
+    lastEvent?: { type: 'BOS' | 'CHoCH' | string; dir: number; level: number; barAge: number } | null;
+  } | null;
+  ob5m?: { dir: number; top?: number; bottom?: number; nearPct?: number; inRetest?: boolean } | null;
+  fvg5m?: { type: string; dir: number; top?: number; bottom?: number; barAge?: number } | null;
+  sweep5m?: { type: string; dir: number; level?: number; wick?: number } | null;
+  dir: number;
+  scorePoints?: number | null;
+  triggerName?: string;
+  checks?: string[];
+}
+
+export interface AngelOneStatus {
+  ok: boolean;
+  connected: boolean;
+  mode: 'angel' | 'free';
+  state: 'free' | 'connecting' | 'live' | 'reconnecting' | 'error' | string;
+  error?: string | null;
+  subscribed?: number;
+  ticks?: number;
+  seq?: number;
+  since?: number | null;
+  lastTickAt?: number | null;
+  clientCode?: string | null;
+  scrips?: { cached: boolean; fnoContracts: number; equities: number; updatedAt: number | null };
+}
+
+export interface AngelLiveTick {
+  ltp: number;
+  price?: number;
+  open?: number;
+  high?: number;
+  low?: number;
+  prevClose?: number;
+  change?: number;
+  volume?: number;
+  exchangeTime?: number;
+  receivedAt: number;
+  seq?: number;
+  token?: string;
+  exchangeType?: number;
+  kind?: string;
+  tradingSymbol?: string;
+  underlying?: string | null;
+  strike?: number | null;
+  optType?: string | null;
+  expiry?: string | null;
+  source?: string;
+}
+
+export interface NseFnoIndexSummary {
+  symbol: 'NIFTY' | 'SENSEX' | string;
+  venue: 'NSE' | 'BSE' | string;
+  exchange?: 'NFO' | 'BFO' | string;
+  exchangeSegment: 'NSE_FNO' | 'BSE_FNO' | string;
+  expiryWeekdayLabel: string;
+  expiry: string | null;
+  expiryLabel: string | null;
+  dte: number | null;
+  isExpiryDay: boolean;
+  lotSize: number;
+  spot: number | null;
+  spotChangePct: number | null;
+  spotSource?: 'angel-ws' | 'chain-rest' | string;
+  spotTickAgeMs?: number | null;
+  vix: number | null;
+  source: string | null;
+  sourceVia: string | null;
+  liveChain: boolean;
+  chainFresh: boolean;
+  chainAgeMs: number | null;
+  chainExpiries?: string[];
+  pcr: number | null;
+  maxPain: number | null;
+  atmIV: number | null;
+  ivPercentile: number | null;
+  oiLean: number | null;
+  oiLeanRead: string | null;
+  gammaFlip: number | null;
+  callWall: number | null;
+  putWall: number | null;
+  totalNetGex: number | null;
+  marketLab: MarketLabIndexSnapshot;
+}
+
+export interface NseFnoBoardCandidate extends OptionSignalCard {
+  exchangeSegment?: 'NSE_FNO' | 'BSE_FNO' | string;
+  angelExchange?: 'NFO' | 'BFO' | string;
+  tradingSymbol?: string | null;
+  angelToken?: string | null;
+  tickSource?: 'angel-ws' | 'chain-rest' | 'model' | string;
+  tickAgeMs?: number | null;
+  baseAiScore?: number | null;
+  fusedScore: number;
+  strongBoardQualified: boolean;
+  marketLabAligned?: boolean;
+  marketLabOpposed?: boolean;
+  orbAligned?: boolean;
+  trendAligned?: boolean;
+  smcAligned?: boolean;
+  marketLabTrigger?: string | null;
+  marketLabReasons?: string[];
+  costEstimate?: {
+    estCostPerLotINR: number;
+    costR: number;
+    costOk: boolean;
+    strictCostOk: boolean;
+  };
+  gates: {
+    chainFresh: boolean;
+    smcNotOpposed: boolean;
+    smcAligned: boolean;
+    chainFlowOk: boolean;
+    aiConfirmOk: boolean;
+    costOk: boolean;
+    rrOk: boolean;
+    entryWindowOpen: boolean;
+  };
+  liveEligibleNow: boolean;
+  paperEligibleNow: boolean;
+}
+
+export interface NseFnoBoardPayload {
+  ok: boolean;
+  asOf: number;
+  today: string;
+  sessionOpen: boolean;
+  istMin: number;
+  marketStatusLabel: string;
+  vix: number | null;
+  angelFeed?: AngelOneStatus | null;
+  indices: Record<string, NseFnoIndexSummary>;
+  strongTrades: NseFnoBoardCandidate[];
+  trades: NseFnoBoardCandidate[];
+  strongCount: number;
+  llm?: {
+    configured?: boolean;
+    model?: string;
+  } | null;
+}
+
+export interface NseFnoAutoConfig {
+  enabled: boolean;
+  mode: 'paper' | 'live';
+  liveArmedAt: number | null;
+  underlyings: { NIFTY: boolean; SENSEX: boolean };
+  lotsPerTrade: number;
+  maxOpenPositions: number;
+  maxPerUnderlying: number;
+  dailyMaxTrades: number;
+  dailyMaxLossINR: number;
+  maxOrderNotionalINR: number;
+  minAiScore: number;
+  requireStrongBoard: boolean;
+  allowPaperOnModelChain: boolean;
+  cooldownMin: number;
+  productType: 'INTRADAY' | 'MARGIN';
+  trailEnabled: boolean;
+}
+
+export interface NseFnoLivePosition {
+  id: string;
+  day: string;
+  status: 'OPEN' | 'CLOSED' | 'UNKNOWN' | string;
+  mode: 'live' | string;
+  broker?: string;
+  underlying: string;
+  name: string;
+  tradingSymbol: string;
+  token?: string;
+  securityId?: string;
+  exchange?: string;
+  exchangeSegment: string;
+  expiry: string;
+  dte?: number | null;
+  strike: number;
+  optType: 'CE' | 'PE' | string;
+  lots: number;
+  lotSize: number;
+  qty: number;
+  entryPrice: number;
+  sl: number;
+  target1: number;
+  target2: number;
+  t1Booked?: boolean;
+  trailing?: string | null;
+  peakPrice?: number;
+  lastLtp?: number | null;
+  bookedPnlINR?: number;
+  closePrice?: number | null;
+  pnlINR?: number | null;
+  netPnlINR?: number | null;
+  closeReason?: string | null;
+  entryOrderId?: string | null;
+  slOrderId?: string | null;
+  slNote?: string | null;
+  score?: number | null;
+  trigger?: string | null;
+  openedAt: number;
+  closedAt?: number;
+  note?: string;
+}
+
+export interface NseFnoEvent {
+  at: number;
+  day: string;
+  kind: string;
+  symbol?: string;
+  contract?: string;
+  lots?: number;
+  entry?: number;
+  sl?: number;
+  target1?: number;
+  target2?: number;
+  pnlINR?: number;
+  reason?: string;
+}
+
+export interface NseFnoAutoStatus {
+  ok: boolean;
+  config: NseFnoAutoConfig;
+  globalKillSwitch: boolean;
+  angelConnected: boolean;
+  angelFeed?: AngelOneStatus | null;
+  fnoScrips?: { cached: boolean; fnoContracts: number; equities: number; updatedAt: number | null };
+  sessionOpen: boolean;
+  istMin: number;
+  day: string;
+  autoTradesToday: number;
+  liveEntriesToday: number;
+  paperEntriesToday: number;
+  liveDayRealizedPnlINR: number;
+  lastRunAt: number;
+  lastDecision?: { at: number; action: string; contract?: string; score?: number; entry?: number; reason?: string } | null;
+  liveOpen: NseFnoLivePosition[];
+  liveClosed: NseFnoLivePosition[];
+  paperOpen: Record<string, unknown>[];
+  paperClosedToday: Record<string, unknown>[];
+  events: NseFnoEvent[];
+}

@@ -282,3 +282,374 @@ export function __setDhanForTests(clientId, accessToken) {
 export function __setScripsForTests(map, updatedAt = Date.now()) {
   saveJSON(SCRIPS_FILE, { updatedAt, map: map || {} });
 }
+
+
+// ============================================================
+// v21.52: NSE_FNO + BSE_FNO WEEKLY INDEX OPTIONS (NIFTY / SENSEX)
+// ------------------------------------------------------------
+// Parses OPTIDX rows from Dhan's scrip master CSV so LIVE orders can
+// trade real NIFTY (NSE_FNO) & SENSEX (BSE_FNO) weekly option contracts
+// without altering NSE equity cash parsing in parseScripCsv().
+// ============================================================
+
+const FNO_UNDERLYINGS = ['BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50', 'NIFTY', 'SENSEX'];
+const MONTHS_3 = { JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06', JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12' };
+
+function roundTick05(px) {
+  const n = Number(px);
+  if (!Number.isFinite(n) || n <= 0) return 0.05;
+  return Math.max(0.05, Math.round(n * 20) / 20);
+}
+
+function normFnoExpiry(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = s.match(/^(\d{2})[-/](\d{2})[-/](\d{4})/);
+  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+  m = s.toUpperCase().match(/^(\d{1,2})[-\s]?([A-Z]{3})[-\s]?(\d{4})/);
+  if (m && MONTHS_3[m[2]]) return `${m[3]}-${MONTHS_3[m[2]]}-${m[1].padStart(2, '0')}`;
+  return null;
+}
+
+function extractFnoUnderlying(tradingSymbol, customSymbol) {
+  const candidates = [tradingSymbol, customSymbol]
+    .map(v => String(v || '').trim().toUpperCase())
+    .filter(Boolean);
+  for (const txt of candidates) {
+    for (const u of FNO_UNDERLYINGS) {
+      if (txt === u || txt.startsWith(`${u}-`) || txt.startsWith(`${u} `) || new RegExp(`^${u}\\d`).test(txt)) {
+        return u;
+      }
+    }
+  }
+  return null;
+}
+
+function makeFnoKey(underlying, expiry, strike, optType) {
+  return `${String(underlying || '').toUpperCase()}|${String(expiry || '').trim()}|${Math.round(Number(strike))}|${String(optType || '').toUpperCase()}`;
+}
+
+export function parseFnoScripCsv(text) {
+  const byKey = Object.create(null);
+  const bySymbol = Object.create(null);
+  const contracts = [];
+  if (!text) return { byKey, bySymbol, contracts };
+  const lines = text.split(/\r?\n/);
+  if (lines.length < 2) return { byKey, bySymbol, contracts };
+  const hdr = lines[0].split(',').map(h => h.trim().toUpperCase());
+  const col = (...names) => {
+    for (const n of names) {
+      const i = hdr.indexOf(n);
+      if (i >= 0) return i;
+    }
+    return -1;
+  };
+  const iSym = col('SEM_TRADING_SYMBOL', 'TRADING_SYMBOL');
+  const iCustom = col('SEM_CUSTOM_SYMBOL', 'CUSTOM_SYMBOL');
+  const iId = col('SEM_SMST_SECURITY_ID', 'SEM_SCRIP_ID', 'SECURITY_ID');
+  const iExch = col('SEM_EXM_EXCH_ID', 'EXCH_ID');
+  const iSeg = col('SEM_SEGMENT', 'SEGMENT');
+  const iInstr = col('SEM_INSTRUMENT_NAME', 'INSTRUMENT');
+  const iExp = col('SEM_EXPIRY_DATE', 'EXPIRY_DATE');
+  const iStrike = col('SEM_STRIKE_PRICE', 'STRIKE_PRICE');
+  const iOpt = col('SEM_OPTION_TYPE', 'OPTION_TYPE');
+  const iLot = col('SEM_LOT_UNITS', 'LOT_SIZE');
+  const iTick = col('SEM_TICK_SIZE', 'TICK_SIZE');
+  if (iSym < 0 || iId < 0) return { byKey, bySymbol, contracts };
+
+  for (let i = 1; i < lines.length; i++) {
+    const ln = lines[i];
+    if (!ln) continue;
+    const f = ln.split(',');
+    const exch = (f[iExch] || '').trim().toUpperCase();
+    const seg = (f[iSeg] || '').trim().toUpperCase();
+    const instr = (f[iInstr] || '').trim().toUpperCase();
+    if (exch !== 'NSE' && exch !== 'BSE') continue;
+    if (seg && seg !== 'D') continue;
+    if (instr !== 'OPTIDX') continue;
+
+    const tradingSymbol = (f[iSym] || '').trim().toUpperCase();
+    const customSymbol = iCustom >= 0 ? (f[iCustom] || '').trim().toUpperCase() : '';
+    const securityId = (f[iId] || '').trim();
+    if (!tradingSymbol || !securityId) continue;
+
+    const underlying = extractFnoUnderlying(tradingSymbol, customSymbol);
+    if (!underlying) continue;
+
+    const rawOpt = iOpt >= 0 ? (f[iOpt] || '').trim().toUpperCase() : '';
+    let optType = rawOpt === 'CE' || rawOpt === 'CALL' ? 'CE' : rawOpt === 'PE' || rawOpt === 'PUT' ? 'PE' : null;
+    if (!optType) {
+      const mOpt = tradingSymbol.match(/(CE|PE)$/);
+      if (mOpt) optType = mOpt[1];
+    }
+    if (!optType) continue;
+
+    let strike = iStrike >= 0 ? Number(f[iStrike]) : NaN;
+    if (!Number.isFinite(strike) || strike <= 0) {
+      const mStr = tradingSymbol.match(/(\d+(?:\.\d+)?)(?:CE|PE)$/);
+      if (mStr) strike = Number(mStr[1]);
+    }
+    if (!Number.isFinite(strike) || strike <= 0) continue;
+
+    const expiry = iExp >= 0 ? normFnoExpiry(f[iExp]) : null;
+    const exchangeSegment = exch === 'BSE' ? 'BSE_FNO' : 'NSE_FNO';
+    const lotSize = Math.max(1, Math.round(Number(f[iLot]) || 1));
+    const tickSize = Math.max(0.05, Number(f[iTick]) || 0.05);
+
+    const row = {
+      underlying,
+      tradingSymbol,
+      customSymbol: customSymbol || tradingSymbol,
+      securityId,
+      exchangeSegment,
+      exch,
+      expiry,
+      strike: Math.round(strike * 100) / 100,
+      optType,
+      lotSize,
+      tickSize,
+    };
+    bySymbol[tradingSymbol] = row;
+    if (expiry) {
+      const key = makeFnoKey(underlying, expiry, row.strike, optType);
+      if (!byKey[key]) byKey[key] = row;
+    }
+    contracts.push(row);
+  }
+  return { byKey, bySymbol, contracts };
+}
+
+let _fnoScrips = { data: null, updatedAt: 0, loading: null };
+
+export async function loadFnoScripMap(force = false) {
+  const now = Date.now();
+  if (!force && _fnoScrips.data && now - _fnoScrips.updatedAt < 12 * 3600_000) return _fnoScrips.data;
+  if (_fnoScrips.loading) return _fnoScrips.loading;
+  _fnoScrips.loading = (async () => {
+    try {
+      const r = await fetch(SCRIP_URL, { signal: AbortSignal.timeout(40_000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const text = await r.text();
+      const parsed = parseFnoScripCsv(text);
+      if (parsed.contracts.length > 0) {
+        _fnoScrips = { data: parsed, updatedAt: Date.now(), loading: null };
+      }
+    } catch { /* fall back to cached if present */ }
+    _fnoScrips.loading = null;
+    return _fnoScrips.data || { byKey: {}, bySymbol: {}, contracts: [] };
+  })();
+  return _fnoScrips.loading;
+}
+
+export async function resolveDhanOptionContract({ underlying, expiry, strike, optType, tradingSymbol = null }) {
+  const fno = await loadFnoScripMap();
+  if (tradingSymbol) {
+    const bySym = fno.bySymbol?.[String(tradingSymbol).trim().toUpperCase()];
+    if (bySym) return bySym;
+  }
+  const u = String(underlying || '').trim().toUpperCase();
+  const exp = normFnoExpiry(expiry) || String(expiry || '').trim();
+  const str = Math.round(Number(strike));
+  const ot = String(optType || '').trim().toUpperCase();
+  if (!u || !Number.isFinite(str) || str <= 0 || (ot !== 'CE' && ot !== 'PE')) return null;
+
+  if (exp) {
+    const exact = fno.byKey?.[makeFnoKey(u, exp, str, ot)];
+    if (exact) return exact;
+  }
+
+  // Holiday fallback: weekly expiry can shift +/-1..3 calendar days around exchange holidays
+  const targetMs = exp ? Date.parse(`${exp}T00:00:00Z`) : NaN;
+  const sameStrike = (fno.contracts || []).filter(c =>
+    c.underlying === u && Math.round(c.strike) === str && c.optType === ot);
+  if (sameStrike.length === 0) return null;
+  if (Number.isFinite(targetMs)) {
+    let best = null;
+    let bestDiff = Infinity;
+    for (const c of sameStrike) {
+      if (!c.expiry) continue;
+      const diffDays = Math.abs(Date.parse(`${c.expiry}T00:00:00Z`) - targetMs) / 86_400_000;
+      if (diffDays <= 3 && diffDays < bestDiff) {
+        best = c;
+        bestDiff = diffDays;
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+export function dhanFnoOrderBody({
+  tradingSymbol,
+  securityId,
+  exchangeSegment = 'NSE_FNO',
+  side,
+  quantity,
+  kind = 'ENTRY',
+  orderType = null,
+  price = null,
+  triggerPrice = null,
+  productType = 'INTRADAY',
+}) {
+  const rawSide = String(side || '').toUpperCase();
+  const buy = rawSide === 'BUY' || rawSide === 'LONG';
+  const sell = rawSide === 'SELL' || rawSide === 'SHORT';
+  if (!buy && !sell) {
+    throw Object.assign(new Error(`dhanFnoOrderBody: unknown side "${side}" — BUY/SELL/LONG/SHORT required`), { status: 400 });
+  }
+  const seg = String(exchangeSegment || '').toUpperCase();
+  if (seg !== 'NSE_FNO' && seg !== 'BSE_FNO') {
+    throw Object.assign(new Error(`dhanFnoOrderBody: invalid F&O segment "${exchangeSegment}"`), { status: 400 });
+  }
+  const prod = String(productType || 'INTRADAY').toUpperCase();
+  if (prod !== 'INTRADAY' && prod !== 'MARGIN') {
+    throw Object.assign(new Error(`dhanFnoOrderBody: invalid productType "${productType}"`), { status: 400 });
+  }
+  const qty = Math.floor(Number(quantity));
+  if (!(qty >= 1)) {
+    throw Object.assign(new Error('dhanFnoOrderBody: quantity must be >= 1'), { status: 400 });
+  }
+  const sym = String(tradingSymbol || '').trim().toUpperCase();
+  const sid = String(securityId || '').trim();
+  if (!sym || !sid) {
+    throw Object.assign(new Error('dhanFnoOrderBody: tradingSymbol and securityId are required'), { status: 400 });
+  }
+
+  const transactionType = kind === 'SL' ? (buy ? 'SELL' : 'BUY') : buy ? 'BUY' : 'SELL';
+  // Index options across NSE_FNO and BSE_FNO accept STOP_LOSS (SL-L with slippage buffer) reliably;
+  // BSE_FNO rejects bare STOP_LOSS_MARKET on option contracts.
+  const chosenOrderType = orderType
+    ? String(orderType).toUpperCase()
+    : (kind === 'SL' ? 'STOP_LOSS' : (Number(price) > 0 ? 'LIMIT' : 'MARKET'));
+
+  const body = {
+    transactionType,
+    exchangeSegment: seg,
+    productType: prod,
+    orderType: chosenOrderType,
+    tradingSymbol: sym,
+    securityId: sid,
+    quantity: qty,
+    validity: 'DAY',
+  };
+
+  if (kind === 'SL') {
+    const tp = roundTick05(triggerPrice);
+    if (!(Number(triggerPrice) > 0)) {
+      throw Object.assign(new Error('F&O SL order requires a positive triggerPrice'), { status: 400 });
+    }
+    body.triggerPrice = tp;
+    if (chosenOrderType === 'STOP_LOSS') {
+      const lim = transactionType === 'SELL' ? tp * 0.94 : tp * 1.06;
+      body.price = roundTick05(price != null && Number(price) > 0 ? price : lim);
+    }
+  } else if (chosenOrderType === 'LIMIT') {
+    if (!(Number(price) > 0)) {
+      throw Object.assign(new Error('F&O LIMIT order requires a positive price'), { status: 400 });
+    }
+    body.price = roundTick05(price);
+  }
+  return body;
+}
+
+export async function dhanPlaceFnoOrder({
+  underlying,
+  expiry,
+  strike,
+  optType,
+  tradingSymbol = null,
+  securityId = null,
+  exchangeSegment = null,
+  lotSize = null,
+  side = 'BUY',
+  lots = 1,
+  quantity = null,
+  kind = 'ENTRY',
+  orderType = null,
+  price = null,
+  triggerPrice = null,
+  productType = 'INTRADAY',
+}) {
+  let meta = null;
+  if (!securityId || !exchangeSegment || !tradingSymbol) {
+    meta = await resolveDhanOptionContract({ underlying, expiry, strike, optType, tradingSymbol });
+    if (!meta) {
+      throw Object.assign(
+        new Error(`Dhan F&O contract not found for ${underlying || tradingSymbol} ${expiry || ''} ${strike || ''} ${optType || ''}`.trim()),
+        { status: 400 },
+      );
+    }
+  } else {
+    meta = {
+      tradingSymbol: String(tradingSymbol).trim().toUpperCase(),
+      securityId: String(securityId).trim(),
+      exchangeSegment: String(exchangeSegment).trim().toUpperCase(),
+      lotSize: Math.max(1, Math.round(Number(lotSize) || 1)),
+      tickSize: 0.05,
+      expiry: expiry || null,
+    };
+  }
+  const resolvedLot = Math.max(1, Math.round(Number(lotSize) || Number(meta.lotSize) || 1));
+  const qty = quantity != null ? Math.floor(Number(quantity)) : Math.floor(Number(lots) || 0) * resolvedLot;
+  if (!(qty >= resolvedLot) || (resolvedLot > 1 && qty % resolvedLot !== 0)) {
+    throw Object.assign(
+      new Error(`F&O quantity ${qty} must be a positive multiple of lotSize ${resolvedLot}`),
+      { status: 400 },
+    );
+  }
+  const body = dhanFnoOrderBody({
+    tradingSymbol: meta.tradingSymbol,
+    securityId: meta.securityId,
+    exchangeSegment: meta.exchangeSegment,
+    side,
+    quantity: qty,
+    kind,
+    orderType,
+    price,
+    triggerPrice,
+    productType,
+  });
+  const resp = await dhanPrivate('/orders', { method: 'POST', body });
+  return {
+    ok: true,
+    orderId: resp?.orderId || null,
+    orderStatus: resp?.orderStatus || null,
+    securityId: meta.securityId,
+    tradingSymbol: meta.tradingSymbol,
+    exchangeSegment: meta.exchangeSegment,
+    lotSize: resolvedLot,
+    qty,
+    tickSize: meta.tickSize || 0.05,
+    expiry: meta.expiry || expiry || null,
+  };
+}
+
+export async function fnoScripMasterStatus() {
+  const s = _fnoScrips.data;
+  return {
+    cached: !!s,
+    contracts: s?.contracts?.length || 0,
+    updatedAt: _fnoScrips.updatedAt || null,
+  };
+}
+
+export function __setFnoScripsForTests(parsedOrList, updatedAt = Date.now()) {
+  if (Array.isArray(parsedOrList)) {
+    const byKey = Object.create(null);
+    const bySymbol = Object.create(null);
+    for (const c of parsedOrList) {
+      if (!c?.tradingSymbol) continue;
+      bySymbol[c.tradingSymbol.toUpperCase()] = c;
+      if (c.expiry) byKey[makeFnoKey(c.underlying, c.expiry, c.strike, c.optType)] = c;
+    }
+    _fnoScrips = { data: { byKey, bySymbol, contracts: parsedOrList }, updatedAt, loading: null };
+  } else {
+    _fnoScrips = { data: parsedOrList || { byKey: {}, bySymbol: {}, contracts: [] }, updatedAt, loading: null };
+  }
+}
+
+export function __resetFnoDhanForTests() {
+  _fnoScrips = { data: null, updatedAt: 0, loading: null };
+}

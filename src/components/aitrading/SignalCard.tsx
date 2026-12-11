@@ -1098,7 +1098,7 @@ function SimpleTradeTicket({ signal, busy, gatePaper, onExecute, onExecuteIndia,
         </button>
         {signal.grade === 'STRONG' && (leveraged ? signal.executable : true) && (
           <button onClick={() => exec('live')} disabled={busy || !canLiveHere || invalid || !!signal.dataDegraded}
-            title={canLiveHere ? 'REAL order — saare gates server-side re-verify honge' : 'STRONG hai — console me LIVE arm karo (Dhan connect for India)'}
+            title={canLiveHere ? 'REAL order — saare gates server-side re-verify honge' : 'STRONG hai — console me LIVE arm karo (Angel One connect for India)'}
             className="px-4 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-emerald-600 to-teal-600 text-white hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
             LIVE EXECUTE{leveraged && lev > 1 ? ` · ${lev}x` : ''}
           </button>
@@ -1118,7 +1118,7 @@ function SimpleTradeTicket({ signal, busy, gatePaper, onExecute, onExecuteIndia,
           User ka seedha sawaal: "kab lena · limit kaise lagana · kab exit" —
           yeh block wahi jawab deta hai, venue ke hisaab se. */}
       <div className="mt-2 rounded-lg bg-black/25 border border-white/5 px-2.5 py-2.5 space-y-1.5" aria-label="order guide 4 steps">
-        <div className="text-[9px] font-semibold text-cyan-300 tracking-wider">📋 ORDER GUIDE — {futures ? 'COINDCX FUTURES' : global ? 'GLOBAL EQUITY · SIM DESK' : crypto ? 'COINDCX SPOT' : 'DHAN / BROKER'} · 4 STEP</div>
+        <div className="text-[9px] font-semibold text-cyan-300 tracking-wider">📋 ORDER GUIDE — {futures ? 'COINDCX FUTURES' : global ? 'GLOBAL EQUITY · SIM DESK' : crypto ? 'COINDCX SPOT' : 'ANGEL ONE / BROKER'} · 4 STEP</div>
         <div className="text-[10px] text-slate-300 leading-relaxed">
           <b className="text-white">① KAB:</b>{' '}
           {india
@@ -1905,7 +1905,7 @@ export const SignalCard = memo(function SignalCard({ signal, busy, onExecute, on
             <button
               onClick={() => onExecuteIndia(signal, 'live')}
               disabled={busy || !canLiveIndia}
-              title={canLiveIndia ? 'REAL Dhan order: market entry + broker SL-M, square-off 15:15 IST (all gates re-verified server-side)' : 'STRONG hai — Dhan connect + India LIVE arm console me karo'}
+              title={canLiveIndia ? 'REAL Angel One order: market entry + broker SL-L, square-off 15:15 IST (all gates re-verified server-side)' : 'STRONG hai — Angel One connect + India LIVE arm console me karo'}
               className="px-4 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-emerald-600 to-teal-600 text-white hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
               EXECUTE LIVE ₹
             </button>

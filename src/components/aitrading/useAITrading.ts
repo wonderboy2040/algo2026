@@ -595,9 +595,21 @@ export function useAITrading(active: boolean, scope?: { markets?: Array<'INDIA' 
     } finally { setBusy(false); }
   }, [loadPositions, loadState]);
 
-  // v6.5: Dhan broker connect/status.
+  // v21.53: Angel One primary India broker status (Dhan fallback compatibility)
   const fetchDhanStatus = useCallback(async (): Promise<DhanStatus | null> => {
     try {
+      const aRes = await apiFetch(`${getProxyBase()}/api/ai/angel/status?t=${Date.now()}`, { signal: AbortSignal.timeout(12000) });
+      if (aRes.ok) {
+        const a = await aRes.json();
+        if (a?.connected) {
+          return {
+            ok: true,
+            connected: true,
+            profile: { name: a.clientCode || 'Angel One', clientId: a.clientCode || null },
+            scrips: a.scrips ? { cached: a.scrips.cached, symbols: (a.scrips.fnoContracts || 0) + (a.scrips.equities || 0), updatedAt: a.scrips.updatedAt } : undefined,
+          };
+        }
+      }
       const r = await apiFetch(`${getProxyBase()}/api/ai/dhan/status?t=${Date.now()}`, { signal: AbortSignal.timeout(15000) });
       if (!r.ok) return null;
       return await r.json();

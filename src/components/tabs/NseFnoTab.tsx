@@ -1,0 +1,1186 @@
+// ============================================================
+// src/components/tabs/NseFnoTab.tsx — v21.53 ANGEL ONE NSE F&O TAB
+// ------------------------------------------------------------
+// Real-time tick-by-tick NIFTY (Tue / NFO) & SENSEX (Thu / BFO)
+// Weekly Expiry Strong Trade Board powered by Angel One SmartAPI
+// WebSocket 2.0 (250ms SSE stream, 1m/5m/15m live bar stitching)
+// + SmartAPI F&O Auto Live & Paper Trades modes.
+// ============================================================
+
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  RefreshCw, Zap, FlaskConical, ShieldCheck, AlertTriangle,
+  TrendingUp, TrendingDown, Activity, ChevronDown, ChevronUp, Wifi,
+} from 'lucide-react';
+import { apiFetch, getProxyBase, getSessionToken } from '../../utils/api';
+import { AngelOnePanel } from '../aitrading/AngelOnePanel';
+import { PaperTradePanel } from '../intraday/PaperTradePanel';
+import type {
+  AngelLiveTick,
+  AngelOneStatus,
+  NseFnoAutoConfig,
+  NseFnoAutoStatus,
+  NseFnoBoardCandidate,
+  NseFnoBoardPayload,
+  NseFnoIndexSummary,
+  OptionsDesk,
+} from '../aitrading/types';
+
+function fmtInr(v: number | null | undefined, digits = 2): string {
+  if (v == null || !Number.isFinite(Number(v))) return '—';
+  const n = Number(v);
+  const abs = Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return `${n < 0 ? '-' : ''}₹${abs}`;
+}
+
+function fmtNum(v: number | null | undefined, digits = 2): string {
+  if (v == null || !Number.isFinite(Number(v))) return '—';
+  return Number(v).toLocaleString('en-IN', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+function fmtAge(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return '—';
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${Math.round(ms / 1000)}s ago`;
+  return `${Math.round(ms / 60_000)}m ago`;
+}
+
+function timeAgo(ts: number | null | undefined): string {
+  if (!ts) return 'never';
+  return fmtAge(Math.max(0, Date.now() - ts));
+}
+
+function lookupContractTick(
+  ticks: Record<string, AngelLiveTick>,
+  c: { symbol?: string; underlying?: string; expiry?: string; strike?: number; type?: string; optType?: string; tradingSymbol?: string | null },
+): AngelLiveTick | null {
+  if (c.tradingSymbol) {
+    const bySym = ticks[`OPT:${c.tradingSymbol.toUpperCase()}`];
+    if (bySym) return bySym;
+  }
+  const u = (c.underlying || c.symbol || '').toUpperCase();
+  const ot = (c.optType || c.type || '').toUpperCase();
+  if (u && c.expiry && c.strike && ot) {
+    const tup = `${u}|${c.expiry}|${Math.round(c.strike)}|${ot}`;
+    if (ticks[tup]) return ticks[tup];
+  }
+  return null;
+}
+
+function GatePill({ ok, label, detail }: { ok: boolean; label: string; detail?: string }) {
+  return (
+    <span
+      title={detail}
+      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border ${
+        ok
+          ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+          : 'bg-red-500/10 text-red-300 border-red-500/25'
+      }`}
+    >
+      <span>{ok ? '✓' : '✕'}</span>
+      <span>{label}</span>
+    </span>
+  );
+}
+
+const IndexStructureCard = memo(function IndexStructureCard({
+  idx,
+  liveSpotTick,
+}: {
+  idx: NseFnoIndexSummary;
+  liveSpotTick: AngelLiveTick | null;
+}) {
+  const ml = idx.marketLab;
+  const spot = liveSpotTick?.ltp && liveSpotTick.ltp > 0 ? liveSpotTick.ltp : idx.spot;
+  const pct = liveSpotTick && Number.isFinite(liveSpotTick.change) && liveSpotTick.change !== 0
+    ? liveSpotTick.change
+    : idx.spotChangePct;
+  const isUp = (pct ?? 0) >= 0;
+  const isWsTick = !!(liveSpotTick && liveSpotTick.ltp > 0) || idx.spotSource === 'angel-ws';
+
+  const chainBadgeCls = idx.liveChain && idx.chainFresh
+    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+    : idx.liveChain
+      ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+      : 'bg-slate-700/40 text-amber-300 border-amber-500/25';
+
+  return (
+    <div className="quantum-panel rounded-2xl p-4 space-y-3 border border-white/10">
+      <div className="flex items-start justify-between gap-2 flex-wrap">
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-sm font-black tracking-wide text-white">{idx.symbol}</span>
+            <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+              {idx.exchange || (idx.symbol === 'SENSEX' ? 'BFO' : 'NFO')} · Lot {idx.lotSize}
+            </span>
+            <span className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border ${
+              idx.isExpiryDay
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 animate-pulse'
+                : 'bg-white/5 text-slate-300 border-white/10'
+            }`}>
+              {idx.expiryWeekdayLabel} · {idx.expiryLabel || idx.expiry || '—'} ({idx.dte === 0 ? 'EXPIRY DAY ⚠️' : `${idx.dte ?? '—'} DTE`})
+            </span>
+          </div>
+          <div className="mt-1 flex items-baseline gap-3 flex-wrap">
+            <span className="text-xl font-black font-mono text-white">{fmtNum(spot, 2)}</span>
+            {pct != null && (
+              <span className={`text-xs font-mono font-bold ${isUp ? 'text-emerald-400' : 'text-red-400'}`}>
+                {isUp ? '+' : ''}{pct.toFixed(2)}%
+              </span>
+            )}
+            {isWsTick && (
+              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-black bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                ⚡ ANGEL WS
+              </span>
+            )}
+            {ml?.displacement != null && (
+              <span className="text-[11px] font-mono text-slate-400" title="Session move from open ÷ 20-day avg range">
+                Disp <b className={ml.displacement >= 0 ? 'text-emerald-300' : 'text-red-300'}>{ml.displacement >= 0 ? '+' : ''}{ml.displacement}R</b>
+              </span>
+            )}
+          </div>
+        </div>
+        <span className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold border ${chainBadgeCls}`}>
+          {idx.liveChain ? `${idx.venue} LIVE CHAIN · ${fmtAge(idx.chainAgeMs)}` : `BS MODEL (${idx.source || 'offline'})`}
+        </span>
+      </div>
+
+      {/* Market-Lab Intraday Structure Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+        <div className="bg-black/30 rounded-xl px-2.5 py-1.5">
+          <div className="text-[9px] text-slate-500 font-bold">ORB 15m</div>
+          <div className={`font-black ${ml?.orb15?.state === 'BULL' ? 'text-emerald-300' : ml?.orb15?.state === 'BEAR' ? 'text-red-300' : 'text-slate-300'}`}>
+            {ml?.orb15?.state || '—'}
+          </div>
+          {ml?.orb15?.lo != null && ml?.orb15?.hi != null && (
+            <div className="text-[9px] text-slate-500">{fmtNum(ml.orb15.lo, 0)}–{fmtNum(ml.orb15.hi, 0)}</div>
+          )}
+        </div>
+        <div className="bg-black/30 rounded-xl px-2.5 py-1.5">
+          <div className="text-[9px] text-slate-500 font-bold">TREND I ({ml?.vwapMode || 'VWAP'})</div>
+          <div className={`font-black ${ml?.trendI === 'BULL' ? 'text-emerald-300' : ml?.trendI === 'BEAR' ? 'text-red-300' : 'text-slate-300'}`}>
+            {ml?.trendI || '—'}
+          </div>
+          <div className="text-[9px] text-slate-500">{ml?.vwap != null ? fmtNum(ml.vwap, 0) : '—'}</div>
+        </div>
+        <div className="bg-black/30 rounded-xl px-2.5 py-1.5">
+          <div className="text-[9px] text-slate-500 font-bold">5m / 15m SMC</div>
+          <div className={`font-black ${ml?.dir > 0 ? 'text-emerald-300' : ml?.dir < 0 ? 'text-red-300' : 'text-slate-300'}`}>
+            {ml?.structure5m?.lastEvent
+              ? `5m ${ml.structure5m.lastEvent.type} ${ml.structure5m.lastEvent.dir > 0 ? '▲' : '▼'}`
+              : 'Range'}
+          </div>
+          <div className="text-[9px] text-slate-500 truncate">
+            {ml?.structure15m?.lastEvent
+              ? `15m ${ml.structure15m.lastEvent.type} ${ml.structure15m.lastEvent.dir > 0 ? '▲' : '▼'}`
+              : '15m neutral'}
+          </div>
+        </div>
+        <div className="bg-black/30 rounded-xl px-2.5 py-1.5">
+          <div className="text-[9px] text-slate-500 font-bold">PDH / PDL</div>
+          <div className="text-slate-200 font-bold text-[10px]">
+            {ml?.pdh != null ? fmtNum(ml.pdh, 0) : '—'} / {ml?.pdl != null ? fmtNum(ml.pdl, 0) : '—'}
+          </div>
+          <div className="text-[9px] text-cyan-300 truncate">
+            {ml?.pdlSwept ? 'PDL SWEPT ▲' : ml?.pdhSwept ? 'PDH SWEPT ▼' : ml?.pdhBreakout ? 'Above PDH' : ml?.pdlBreakdown ? 'Below PDL' : 'Inside'}
+          </div>
+        </div>
+      </div>
+
+      {/* Option Chain & GEX Metrics */}
+      <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 text-[11px] font-mono pt-1 border-t border-white/5">
+        <div>
+          <span className="text-[9px] text-slate-500 block">PCR</span>
+          <span className={`font-bold ${(idx.pcr ?? 1) >= 1.1 ? 'text-emerald-300' : (idx.pcr ?? 1) <= 0.8 ? 'text-red-300' : 'text-slate-200'}`}>
+            {idx.pcr != null ? idx.pcr.toFixed(2) : '—'}
+          </span>
+        </div>
+        <div>
+          <span className="text-[9px] text-slate-500 block">MAX PAIN</span>
+          <span className="font-bold text-slate-200">{idx.maxPain != null ? fmtNum(idx.maxPain, 0) : '—'}</span>
+        </div>
+        <div>
+          <span className="text-[9px] text-slate-500 block">PUT WALL</span>
+          <span className="font-bold text-emerald-300">{idx.putWall != null ? fmtNum(idx.putWall, 0) : '—'}</span>
+        </div>
+        <div>
+          <span className="text-[9px] text-slate-500 block">CALL WALL</span>
+          <span className="font-bold text-red-300">{idx.callWall != null ? fmtNum(idx.callWall, 0) : '—'}</span>
+        </div>
+        <div>
+          <span className="text-[9px] text-slate-500 block">GAMMA FLIP</span>
+          <span className="font-bold text-cyan-300">{idx.gammaFlip != null ? fmtNum(idx.gammaFlip, 0) : '—'}</span>
+        </div>
+      </div>
+
+      {ml?.triggerName && (
+        <div className="text-[11px] font-mono bg-white/[0.03] rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+          <span className="text-slate-400">Market-Lab Trigger: <b className="text-slate-100">{ml.triggerName}</b></span>
+          <span className={`text-[10px] font-black px-1.5 py-0.5 rounded ${
+            ml.dir > 0 ? 'bg-emerald-500/15 text-emerald-300' : ml.dir < 0 ? 'bg-red-500/15 text-red-300' : 'bg-slate-700/50 text-slate-400'
+          }`}>
+            {ml.dir > 0 ? 'BULL BIAS' : ml.dir < 0 ? 'BEAR BIAS' : 'NEUTRAL'}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+});
+
+const StrongTradeCard = memo(function StrongTradeCard({
+  card,
+  liveTick,
+  lots,
+  angelConnected,
+  armedLive,
+  busyKey,
+  onExecute,
+}: {
+  card: NseFnoBoardCandidate;
+  liveTick: AngelLiveTick | null;
+  lots: number;
+  angelConnected: boolean;
+  armedLive: boolean;
+  busyKey: string | null;
+  onExecute: (card: NseFnoBoardCandidate, mode: 'paper' | 'live') => void;
+}) {
+  const isCe = card.type === 'CE';
+  const tierColor = card.tier === 'ELITE'
+    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+    : card.tier === 'STRONG'
+      ? 'bg-cyan-500/20 text-cyan-300 border-cyan-400/40'
+      : card.tier === 'ACTION'
+        ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+        : 'bg-slate-700/40 text-slate-300 border-white/10';
+
+  const liveLtp = liveTick?.ltp && liveTick.ltp > 0 ? liveTick.ltp : (card.ltp ?? card.entry);
+  const isWsLive = !!(liveTick && liveTick.ltp > 0) || card.tickSource === 'angel-ws';
+  const qty = lots * (card.lotSize || 1);
+  const totalCost = Math.round(card.entry * qty);
+  const t1 = card.exitPlan?.t1 ?? Math.round((card.entry + (card.target - card.entry) * 0.5) * 100) / 100;
+  const totalReward = Math.round((card.target - card.entry) * qty);
+  const totalRisk = Math.round((card.entry - card.stopLoss) * qty);
+  const paperBusy = busyKey === `paper:${card.name}`;
+  const liveBusy = busyKey === `live:${card.name}`;
+
+  return (
+    <div className={`quantum-panel rounded-2xl p-4 space-y-3 border transition-colors ${
+      card.strongBoardQualified
+        ? 'border-emerald-500/45 shadow-[0_0_24px_rgba(16,185,129,0.08)]'
+        : 'border-white/10'
+    }`}>
+      <div className="flex items-start justify-between gap-2 flex-wrap">
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className={`px-2 py-0.5 rounded-md text-[10px] font-black border ${
+              isCe ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-red-500/15 text-red-300 border-red-500/30'
+            }`}>
+              {isCe ? <TrendingUp className="w-3 h-3 inline mr-1" /> : <TrendingDown className="w-3 h-3 inline mr-1" />}
+              {card.symbol} {card.type}
+            </span>
+            <span className="text-sm font-black text-white font-mono">{card.name}</span>
+            <span className={`px-2 py-0.5 rounded-md text-[10px] font-black font-mono border ${tierColor}`}>
+              {card.tier} · {card.fusedScore}
+            </span>
+            {card.strongBoardQualified && (
+              <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                STRONG TRADE
+              </span>
+            )}
+          </div>
+          <div className="text-[11px] font-mono text-slate-400 mt-1 flex items-center gap-3 flex-wrap">
+            <span>{card.angelExchange || (card.symbol === 'SENSEX' ? 'BFO' : 'NFO')}{card.tradingSymbol ? ` (${card.tradingSymbol})` : ''}</span>
+            <span>StrikeBias: <b className="text-slate-200">{card.strikeBias || 'ATM'}</b></span>
+            <span>Expiry: <b className={card.dte === 0 ? 'text-amber-300' : 'text-slate-200'}>{card.expiryLabel || card.expiry} ({card.dte === 0 ? 'EXPIRY DAY' : `${card.dte} DTE`})</b></span>
+            {card.pop != null && <span>POP <b className="text-cyan-300">{card.pop}%</b></span>}
+            {card.delta != null && <span>Δ {card.delta}</span>}
+          </div>
+        </div>
+        <div className="text-right font-mono">
+          <div className="text-[10px] text-slate-500 flex items-center justify-end gap-1">
+            {isWsLive && <span className="text-emerald-400 font-black">⚡ ANGEL TICK</span>}
+            <span>LIVE LTP</span>
+          </div>
+          <div className={`text-base font-black ${isWsLive ? 'text-emerald-300' : 'text-white'}`}>{fmtInr(liveLtp)}</div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs font-mono">
+        <div className="bg-black/30 rounded-xl px-2.5 py-2">
+          <div className="text-[9px] text-slate-500">ENTRY (BUY)</div>
+          <div className="font-black text-cyan-300">{fmtInr(card.entry)}</div>
+        </div>
+        <div className="bg-black/30 rounded-xl px-2.5 py-2">
+          <div className="text-[9px] text-slate-500">STOP LOSS</div>
+          <div className="font-black text-red-400">{fmtInr(card.stopLoss)}</div>
+        </div>
+        <div className="bg-black/30 rounded-xl px-2.5 py-2">
+          <div className="text-[9px] text-slate-500">T1 (50% + BE)</div>
+          <div className="font-black text-emerald-300">{fmtInr(t1)}</div>
+        </div>
+        <div className="bg-black/30 rounded-xl px-2.5 py-2">
+          <div className="text-[9px] text-slate-500">TARGET 2</div>
+          <div className="font-black text-emerald-400">{fmtInr(card.target)}</div>
+        </div>
+        <div className="bg-black/30 rounded-xl px-2.5 py-2">
+          <div className="text-[9px] text-slate-500">CAPITAL ({lots}×{card.lotSize})</div>
+          <div className="font-black text-white">{fmtInr(totalCost, 0)}</div>
+        </div>
+        <div className="bg-black/30 rounded-xl px-2.5 py-2">
+          <div className="text-[9px] text-slate-500">R:R / RISK</div>
+          <div className="font-black text-amber-300">1:{card.rr ?? '—'} · -{fmtInr(totalRisk, 0)} / +{fmtInr(totalReward, 0)}</div>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-1.5">
+        <GatePill ok={card.gates.chainFresh} label={card.gates.chainFresh ? 'Live Chain Fresh' : `Model/Stale (${card.source})`} />
+        <GatePill ok={card.gates.smcNotOpposed && card.gates.smcAligned} label={card.marketLabTrigger || 'Market-Lab SMC'} detail={(card.marketLabReasons || []).join(' · ')} />
+        <GatePill ok={card.gates.chainFlowOk} label={`Chain Flow (${card.chainConfluence?.direction || 'FLAT'})`} />
+        <GatePill
+          ok={card.gates.aiConfirmOk}
+          label={`AI: ${card.aiConfirm?.verdict || 'PENDING'}`}
+          detail={card.aiConfirm?.reason || card.aiConfirm?.note || undefined}
+        />
+        <GatePill
+          ok={card.gates.costOk}
+          label={`Cost ${card.costEstimate?.costR ?? '—'}R (${fmtInr(card.costEstimate?.estCostPerLotINR, 0)}/lot)`}
+        />
+        <GatePill ok={card.gates.entryWindowOpen} label={card.gates.entryWindowOpen ? 'Session Active' : 'Session Closed'} />
+      </div>
+
+      {card.aiConfirm?.reason && (
+        <div className="text-[11px] text-slate-300 bg-white/[0.03] rounded-lg px-3 py-1.5 font-mono">
+          <span className="text-cyan-400 font-bold">FreeLLMAPI:</span> {card.aiConfirm.reason}
+        </div>
+      )}
+
+      <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-white/5">
+        <div className="text-[10px] font-mono text-slate-400">
+          {card.marketLabReasons?.slice(0, 2).join(' · ') || card.note}
+        </div>
+        <div className="flex items-center gap-2 ml-auto">
+          <button
+            onClick={() => onExecute(card, 'paper')}
+            disabled={paperBusy || liveBusy}
+            className="px-3 py-1.5 rounded-xl text-xs font-black bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border border-purple-400/35 disabled:opacity-40 cursor-pointer flex items-center gap-1.5"
+          >
+            <FlaskConical className="w-3.5 h-3.5" />
+            {paperBusy ? 'Opening Paper...' : `Paper Buy (${lots} lot)`}
+          </button>
+          <button
+            onClick={() => onExecute(card, 'live')}
+            disabled={paperBusy || liveBusy || !card.strongBoardQualified || !angelConnected || !armedLive}
+            title={
+              !angelConnected ? 'Connect Angel One SmartAPI first' :
+              !armedLive ? 'Switch & arm LIVE mode in Auto Control Bar first' :
+              !card.strongBoardQualified ? 'Only STRONG TRADE qualified contracts can execute LIVE' :
+              'Place REAL Angel One NFO/BFO order with automatic SL-L'
+            }
+            className="px-3 py-1.5 rounded-xl text-xs font-black bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/45 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1.5"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            {liveBusy ? 'Placing Angel Order...' : `Live Angel Order (${lots} lot)`}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export function NseFnoTab() {
+  const [board, setBoard] = useState<NseFnoBoardPayload | null>(null);
+  const [status, setStatus] = useState<NseFnoAutoStatus | null>(null);
+  const [angelStatus, setAngelStatus] = useState<AngelOneStatus | null>(null);
+  const [liveTicks, setLiveTicks] = useState<Record<string, AngelLiveTick>>({});
+  const [sseConnected, setSseConnected] = useState(false);
+
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
+  const [filterMode, setFilterMode] = useState<'ALL' | 'STRONG' | 'NIFTY' | 'SENSEX'>('ALL');
+  const [livePhrase, setLivePhrase] = useState('');
+  const [showLiveModal, setShowLiveModal] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
+  const [chainOpen, setChainOpen] = useState(false);
+  const [chainSym, setChainSym] = useState<'NIFTY' | 'SENSEX'>('NIFTY');
+  const [chainData, setChainData] = useState<OptionsDesk | null>(null);
+  const [paperRefreshKey, setPaperRefreshKey] = useState(0);
+  const [draft, setDraft] = useState<Partial<NseFnoAutoConfig>>({});
+
+  const flash = useCallback((ok: boolean, text: string) => {
+    setToast({ ok, text });
+    setTimeout(() => setToast(prev => (prev?.text === text ? null : prev)), 6000);
+  }, []);
+
+  const loadAll = useCallback(async (forceBoard = false) => {
+    if (forceBoard) setRefreshing(true);
+    try {
+      const [bRes, sRes, aRes] = await Promise.all([
+        apiFetch(`${getProxyBase()}/api/ai/nse-fno/board${forceBoard ? '?fresh=1' : ''}`, { signal: AbortSignal.timeout(45000) }),
+        apiFetch(`${getProxyBase()}/api/ai/nse-fno/auto/status`, { signal: AbortSignal.timeout(15000) }),
+        apiFetch(`${getProxyBase()}/api/ai/angel/status`, { signal: AbortSignal.timeout(10000) }),
+      ]);
+      if (bRes.ok) {
+        const bJson = await bRes.json() as NseFnoBoardPayload;
+        if (bJson?.ok) setBoard(bJson);
+      }
+      if (sRes.ok) {
+        const sJson = await sRes.json() as NseFnoAutoStatus;
+        if (sJson?.ok) {
+          setStatus(sJson);
+          setDraft(prev => (Object.keys(prev).length === 0 ? sJson.config : prev));
+        }
+      }
+      if (aRes.ok) {
+        const aJson = await aRes.json() as AngelOneStatus;
+        if (aJson?.ok) setAngelStatus(aJson);
+      }
+    } catch {
+      /* retain previous state on network blip */
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  const loadChain = useCallback(async (sym: 'NIFTY' | 'SENSEX') => {
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/chain?symbol=${sym}`, { signal: AbortSignal.timeout(20000) });
+      if (r.ok) setChainData(await r.json() as OptionsDesk);
+    } catch { /* non-fatal */ }
+  }, []);
+
+  useEffect(() => {
+    loadAll(false);
+    const id = setInterval(() => loadAll(false), 20_000);
+    return () => clearInterval(id);
+  }, [loadAll]);
+
+  // 250ms Tick-by-Tick Real-Time Angel One SSE Stream (`/api/ai/nse-fno/stream`)
+  useEffect(() => {
+    const sess = getSessionToken();
+    const url = sess
+      ? `${getProxyBase()}/api/ai/nse-fno/stream?session=${encodeURIComponent(sess)}`
+      : `${getProxyBase()}/api/ai/nse-fno/stream`;
+    const es = new EventSource(url);
+
+    es.onopen = () => setSseConnected(true);
+    es.onerror = () => setSseConnected(false);
+
+    const onSnapshot = (ev: MessageEvent) => {
+      try {
+        const d = JSON.parse(ev.data) as { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus };
+        setSseConnected(true);
+        if (d.angel) setAngelStatus(d.angel);
+        if (d.ticks) setLiveTicks(prev => ({ ...prev, ...d.ticks }));
+      } catch { /* ignore parse blip */ }
+    };
+
+    const onTick = (ev: MessageEvent) => {
+      try {
+        const d = JSON.parse(ev.data) as { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus };
+        if (d.angel) setAngelStatus(d.angel);
+        if (d.ticks && Object.keys(d.ticks).length > 0) {
+          setLiveTicks(prev => {
+            const next = { ...prev };
+            for (const [k, v] of Object.entries(d.ticks || {})) {
+              next[k] = v;
+              if (v.underlying && v.expiry && v.strike && v.optType) {
+                next[`${v.underlying}|${v.expiry}|${Math.round(v.strike)}|${v.optType}`] = v;
+              }
+            }
+            return next;
+          });
+        }
+      } catch { /* ignore */ }
+    };
+
+    es.addEventListener('snapshot', onSnapshot);
+    es.addEventListener('tick', onTick);
+    return () => {
+      es.close();
+      setSseConnected(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (chainOpen) loadChain(chainSym);
+  }, [chainOpen, chainSym, loadChain]);
+
+  const cfg = status?.config;
+  const activeMode = cfg?.mode || 'paper';
+  const armedLive = activeMode === 'live' && !!cfg?.liveArmedAt;
+  const lots = Number(draft.lotsPerTrade ?? cfg?.lotsPerTrade ?? 1);
+  const angelLiveFeed = angelStatus?.connected && angelStatus?.mode === 'angel' && angelStatus?.state === 'live';
+
+  const handleToggleAuto = async () => {
+    if (!cfg) return;
+    setBusyKey('toggle');
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/auto/toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !cfg.enabled }),
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) flash(false, j.error || 'Toggle failed');
+      else {
+        flash(true, j.config.enabled ? `NSE F&O Auto (${j.config.mode.toUpperCase()}) ON` : 'NSE F&O Auto paused');
+        await loadAll(false);
+      }
+    } catch (e) {
+      flash(false, e instanceof Error ? e.message : 'Toggle failed');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleModeSwitch = async (target: 'paper' | 'live') => {
+    if (target === 'paper') {
+      setBusyKey('mode');
+      try {
+        const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/auto/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'paper' }),
+        });
+        const j = await r.json();
+        if (r.ok && j.ok) {
+          flash(true, 'Switched to PAPER TRADES mode (safe simulation)');
+          setShowLiveModal(false);
+          await loadAll(false);
+        } else flash(false, j.error || 'Failed to switch to paper');
+      } finally { setBusyKey(null); }
+      return;
+    }
+    setShowLiveModal(true);
+  };
+
+  const handleConfirmLiveArm = async () => {
+    setBusyKey('arm');
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/auto/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'live', liveConfirmPhrase: livePhrase.trim().toUpperCase() }),
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) flash(false, j.error || 'Could not arm LIVE mode');
+      else {
+        flash(true, '🔴 LIVE MODE ARMED — Auto Live & Manual Angel One F&O orders active');
+        setLivePhrase('');
+        setShowLiveModal(false);
+        await loadAll(false);
+      }
+    } catch (e) {
+      flash(false, e instanceof Error ? e.message : 'Arm failed');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSaveConfig = async () => {
+    setBusyKey('savecfg');
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/auto/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draft),
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) flash(false, j.error || 'Save failed');
+      else {
+        flash(true, 'NSE F&O settings saved');
+        setDraft(j.config);
+        await loadAll(false);
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRunAutoTickNow = async () => {
+    setBusyKey('runtick');
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/auto/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const j = await r.json();
+      if (j.entered) {
+        flash(true, `Auto ${j.mode?.toUpperCase()} opened: ${j.entered}`);
+        setPaperRefreshKey(k => k + 1);
+      } else {
+        flash(j.ok !== false, j.error || `Scan result: ${j.idle || 'checked'}`);
+      }
+      await loadAll(false);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleExecuteCard = useCallback(async (card: NseFnoBoardCandidate, mode: 'paper' | 'live') => {
+    setBusyKey(`${mode}:${card.name}`);
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          candidateName: card.name,
+          symbol: card.symbol,
+          optType: card.type,
+          strike: card.strike,
+          lots,
+          confirmPhrase: mode === 'live' ? 'LIVE' : undefined,
+        }),
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) {
+        flash(false, j.error || `${mode.toUpperCase()} execution failed`);
+      } else {
+        flash(true, `${mode === 'live' ? '⚡ ANGEL ONE LIVE ORDER FILLED' : '🧪 PAPER TRADE OPENED'}: ${card.name} (${lots} lot)`);
+        setPaperRefreshKey(k => k + 1);
+        await loadAll(false);
+      }
+    } catch (e) {
+      flash(false, e instanceof Error ? e.message : 'Execution error');
+    } finally {
+      setBusyKey(null);
+    }
+  }, [flash, loadAll, lots]);
+
+  const handleCloseLive = async (id: string) => {
+    setBusyKey(`close-live:${id}`);
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/close`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) flash(false, j.error || 'Close failed');
+      else {
+        flash(true, `Angel One Live F&O closed — net P&L ${fmtInr(j.position?.netPnlINR)}`);
+        await loadAll(false);
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleClosePaper = async (id: number) => {
+    setBusyKey(`close-paper:${id}`);
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/intraday-paper/close`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) flash(false, j.error || 'Paper close failed');
+      else {
+        flash(true, 'Paper F&O closed');
+        setPaperRefreshKey(k => k + 1);
+        await loadAll(false);
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const visibleTrades = useMemo(() => {
+    const list = board?.trades || [];
+    if (filterMode === 'STRONG') return list.filter(t => t.strongBoardQualified);
+    if (filterMode === 'NIFTY') return list.filter(t => t.symbol === 'NIFTY');
+    if (filterMode === 'SENSEX') return list.filter(t => t.symbol === 'SENSEX');
+    return list;
+  }, [board, filterMode]);
+
+  const liveOpen = status?.liveOpen || [];
+  const paperOpen = status?.paperOpen || [];
+
+  return (
+    <div className="space-y-4 pb-8" aria-label="NSE F&O Weekly Expiry Strong Trade Board">
+      {/* Top Status & Mode Banner */}
+      <div className="quantum-panel rounded-2xl p-4 border border-white/10 space-y-3">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-base font-black text-white tracking-tight">🇮🇳 NSE &amp; BSE F&amp;O — WEEKLY EXPIRY STRONG TRADE BOARD</span>
+              <span className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-black border ${
+                board?.sessionOpen ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35' : 'bg-slate-700/40 text-slate-300 border-white/10'
+              }`}>
+                {board?.marketStatusLabel || (loading ? 'LOADING...' : 'OFFLINE')}
+              </span>
+              {board?.vix != null && (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-black/30 text-slate-300">
+                  VIX <b className={board.vix > 18 ? 'text-amber-300' : 'text-emerald-300'}>{board.vix.toFixed(1)}</b>
+                </span>
+              )}
+              <span className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border flex items-center gap-1 ${
+                angelLiveFeed
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                  : status?.angelConnected
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                    : 'bg-slate-700/40 text-slate-300 border-white/10'
+              }`}>
+                <Wifi className={`w-3 h-3 ${angelLiveFeed && sseConnected ? 'animate-pulse text-emerald-400' : ''}`} />
+                {angelLiveFeed
+                  ? `ANGEL WS LIVE · ${(angelStatus?.ticks || 0).toLocaleString('en-IN')} ticks`
+                  : status?.angelConnected
+                    ? `Angel One Connected (${angelStatus?.state?.toUpperCase() || 'IDLE'})`
+                    : 'Angel One: Not Connected'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 mt-1 font-mono">
+              NIFTY Weekly Tuesday (NFO) · SENSEX Weekly Thursday (BFO) · Angel One SmartAPI WS 2.0 Tick-by-Tick + Market-Lab SMC/ORB15 + FreeLLMAPI
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              onClick={() => loadAll(true)}
+              disabled={refreshing}
+              className="quantum-btn-ghost px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              Rescan Board
+            </button>
+            <button
+              onClick={handleRunAutoTickNow}
+              disabled={busyKey === 'runtick'}
+              className="px-3 py-1.5 rounded-xl text-xs font-black bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/30 cursor-pointer flex items-center gap-1.5"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              {busyKey === 'runtick' ? 'Running Scan...' : 'Run Auto-Scan Now'}
+            </button>
+          </div>
+        </div>
+
+        {/* Mode Switcher: Auto Live vs Paper Trades */}
+        <div className="flex items-center justify-between gap-3 flex-wrap pt-3 border-t border-white/10">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[10px] font-black text-slate-400 tracking-wider uppercase">Execution Mode:</span>
+            <div className="inline-flex rounded-xl bg-black/40 p-1 border border-white/10">
+              <button
+                onClick={() => handleModeSwitch('paper')}
+                disabled={busyKey === 'mode'}
+                className={`px-3 py-1 rounded-lg text-xs font-black flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  activeMode === 'paper'
+                    ? 'bg-purple-500/30 text-purple-200 border border-purple-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                PAPER TRADES
+              </button>
+              <button
+                onClick={() => handleModeSwitch('live')}
+                disabled={busyKey === 'mode'}
+                className={`px-3 py-1 rounded-lg text-xs font-black flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  armedLive
+                    ? 'bg-emerald-500/30 text-emerald-200 border border-emerald-400/50'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Zap className="w-3.5 h-3.5" />
+                AUTO LIVE (ANGEL ONE)
+              </button>
+            </div>
+
+            <button
+              onClick={handleToggleAuto}
+              disabled={busyKey === 'toggle'}
+              className={`px-3 py-1.5 rounded-xl text-xs font-black border cursor-pointer transition-colors ${
+                cfg?.enabled
+                  ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/50'
+                  : 'bg-white/5 text-slate-300 border-white/15 hover:bg-white/10'
+              }`}
+            >
+              {cfg?.enabled ? `● AUTO-TRADE ON (${activeMode.toUpperCase()})` : '○ AUTO-TRADE OFF'}
+            </button>
+
+            <button
+              onClick={() => setConfigOpen(v => !v)}
+              className="quantum-btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            >
+              Risk &amp; Lots ({lots}L · {cfg?.minAiScore ?? 80}+)
+              {configOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-3 text-[11px] font-mono text-slate-400">
+            <span>Today: <b className="text-slate-200">{status?.autoTradesToday ?? 0}/{cfg?.dailyMaxTrades ?? 6}</b></span>
+            <span>Live P&amp;L: <b className={(status?.liveDayRealizedPnlINR ?? 0) >= 0 ? 'text-emerald-300' : 'text-red-300'}>{fmtInr(status?.liveDayRealizedPnlINR ?? 0)}</b></span>
+            <span>Last Scan: <b className="text-slate-300">{timeAgo(status?.lastRunAt)}</b></span>
+          </div>
+        </div>
+
+        {status?.lastDecision?.reason && (
+          <div className="text-[11px] font-mono bg-black/30 rounded-xl px-3 py-1.5 text-slate-300 flex items-center justify-between gap-2">
+            <span>
+              <b className="text-cyan-400">Engine Decision ({status.lastDecision.action}):</b> {status.lastDecision.reason}
+              {status.lastDecision.contract ? ` · ${status.lastDecision.contract}` : ''}
+            </span>
+            <span className="text-[10px] text-slate-500">{timeAgo(status.lastDecision.at)}</span>
+          </div>
+        )}
+
+        {showLiveModal && (
+          <div className="bg-red-950/30 border border-red-500/40 rounded-xl p-3 space-y-2">
+            <div className="flex items-center gap-2 text-xs font-black text-red-200">
+              <AlertTriangle className="w-4 h-4 text-red-400" />
+              ARM AUTO LIVE NSE/BSE F&amp;O EXECUTION (REAL CAPITAL VIA ANGEL ONE SMARTAPI)
+            </div>
+            <p className="text-[11px] text-slate-300 font-mono">
+              Live mode sirf STRONG TRADE qualified (score ≥ 80 + fresh live NSE/BSE chain + Cost OK + non-conflicting SMC &amp; AI) setups par NFO/BFO real orders dalta hai. Type <b className="text-white">LIVE</b> below:
+            </p>
+            <div className="flex items-center gap-2 flex-wrap">
+              <input
+                value={livePhrase}
+                onChange={e => setLivePhrase(e.target.value)}
+                placeholder="Type LIVE"
+                className="quantum-input px-3 py-1.5 rounded-lg text-xs font-mono uppercase w-36"
+              />
+              <button
+                onClick={handleConfirmLiveArm}
+                disabled={busyKey === 'arm'}
+                className="px-3 py-1.5 rounded-lg text-xs font-black bg-red-500/30 hover:bg-red-500/40 text-red-100 border border-red-400/50 cursor-pointer"
+              >
+                {busyKey === 'arm' ? 'Arming...' : 'Confirm & Arm LIVE'}
+              </button>
+              <button
+                onClick={() => { setShowLiveModal(false); setLivePhrase(''); }}
+                className="quantum-btn-ghost px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {configOpen && (
+          <div className="bg-black/30 border border-white/10 rounded-xl p-3 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+              <label className="space-y-1">
+                <span className="text-[10px] text-slate-400 block">Lots / Trade</span>
+                <input type="number" min={1} max={25} value={draft.lotsPerTrade ?? 1}
+                  onChange={e => setDraft(d => ({ ...d, lotsPerTrade: Number(e.target.value) }))}
+                  className="quantum-input w-full px-2 py-1 rounded-lg" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-slate-400 block">Min AI Score</span>
+                <input type="number" min={60} max={95} value={draft.minAiScore ?? 80}
+                  onChange={e => setDraft(d => ({ ...d, minAiScore: Number(e.target.value) }))}
+                  className="quantum-input w-full px-2 py-1 rounded-lg" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-slate-400 block">Max Notional ₹</span>
+                <input type="number" min={1000} max={1000000} step={1000} value={draft.maxOrderNotionalINR ?? 25000}
+                  onChange={e => setDraft(d => ({ ...d, maxOrderNotionalINR: Number(e.target.value) }))}
+                  className="quantum-input w-full px-2 py-1 rounded-lg" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-slate-400 block">Daily Max Loss ₹</span>
+                <input type="number" min={500} max={500000} step={500} value={draft.dailyMaxLossINR ?? 5000}
+                  onChange={e => setDraft(d => ({ ...d, dailyMaxLossINR: Number(e.target.value) }))}
+                  className="quantum-input w-full px-2 py-1 rounded-lg" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-slate-400 block">Daily Max Trades</span>
+                <input type="number" min={1} max={30} value={draft.dailyMaxTrades ?? 6}
+                  onChange={e => setDraft(d => ({ ...d, dailyMaxTrades: Number(e.target.value) }))}
+                  className="quantum-input w-full px-2 py-1 rounded-lg" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-slate-400 block">Cooldown (min)</span>
+                <input type="number" min={1} max={120} value={draft.cooldownMin ?? 15}
+                  onChange={e => setDraft(d => ({ ...d, cooldownMin: Number(e.target.value) }))}
+                  className="quantum-input w-full px-2 py-1 rounded-lg" />
+              </label>
+            </div>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-4 flex-wrap text-[11px]">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={draft.underlyings?.NIFTY ?? true}
+                    onChange={e => setDraft(d => ({ ...d, underlyings: { NIFTY: e.target.checked, SENSEX: d.underlyings?.SENSEX ?? true } }))} />
+                  NIFTY Weekly (Tue)
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={draft.underlyings?.SENSEX ?? true}
+                    onChange={e => setDraft(d => ({ ...d, underlyings: { NIFTY: d.underlyings?.NIFTY ?? true, SENSEX: e.target.checked } }))} />
+                  SENSEX Weekly (Thu)
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={draft.requireStrongBoard ?? true}
+                    onChange={e => setDraft(d => ({ ...d, requireStrongBoard: e.target.checked }))} />
+                  Require Strong Board (auto)
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer" title="Paper testing only — LIVE always requires fresh live chain">
+                  <input type="checkbox" checked={draft.allowPaperOnModelChain ?? false}
+                    onChange={e => setDraft(d => ({ ...d, allowPaperOnModelChain: e.target.checked }))} />
+                  Allow Paper on Model Chain
+                </label>
+              </div>
+              <button
+                onClick={handleSaveConfig}
+                disabled={busyKey === 'savecfg'}
+                className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-400/35 font-black cursor-pointer"
+              >
+                {busyKey === 'savecfg' ? 'Saving...' : 'Save Settings'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {toast && (
+          <div className={`px-3 py-2 rounded-xl text-xs font-mono font-bold border ${
+            toast.ok ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/35' : 'bg-red-500/15 text-red-200 border-red-500/35'
+          }`}>
+            {toast.text}
+          </div>
+        )}
+      </div>
+
+      {/* Angel One SmartAPI + Live WebSocket 2.0 Panel */}
+      <AngelOnePanel
+        status={angelStatus}
+        compact
+        onRefresh={() => loadAll(true)}
+      />
+
+      {/* NIFTY & SENSEX Live Structure + Option Chain Cards */}
+      <div className="grid lg:grid-cols-2 gap-4">
+        {board?.indices?.NIFTY && <IndexStructureCard idx={board.indices.NIFTY} liveSpotTick={liveTicks.NIFTY || null} />}
+        {board?.indices?.SENSEX && <IndexStructureCard idx={board.indices.SENSEX} liveSpotTick={liveTicks.SENSEX || null} />}
+      </div>
+
+      {/* STRONG TRADE BOARD */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <h2 className="text-sm font-black text-white uppercase tracking-wide">
+              STRONG TRADE BOARD ({board?.strongCount ?? 0} Strong / {board?.trades?.length ?? 0} Total)
+            </h2>
+          </div>
+          <div className="flex items-center gap-1.5 text-[11px] font-mono">
+            {(['ALL', 'STRONG', 'NIFTY', 'SENSEX'] as const).map(f => (
+              <button
+                key={f}
+                onClick={() => setFilterMode(f)}
+                className={`px-2.5 py-1 rounded-lg font-bold border cursor-pointer ${
+                  filterMode === f
+                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
+                    : 'bg-black/25 text-slate-400 border-white/10 hover:text-slate-200'
+                }`}
+              >
+                {f}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {loading && !board && (
+          <div className="quantum-panel rounded-2xl p-8 text-center text-xs font-mono text-slate-400">
+            Scanning NIFTY &amp; SENSEX 5m/15m SMC + Option Chains + FreeLLMAPI...
+          </div>
+        )}
+
+        {!loading && visibleTrades.length === 0 && (
+          <div className="quantum-panel rounded-2xl p-6 text-center text-xs font-mono text-slate-400">
+            No {filterMode === 'STRONG' ? 'STRONG-qualified ' : ''}weekly NIFTY / SENSEX setups right now. Click Rescan or switch filter to ALL.
+          </div>
+        )}
+
+        <div className="grid gap-3">
+          {visibleTrades.map(card => (
+            <StrongTradeCard
+              key={card.name}
+              card={card}
+              liveTick={lookupContractTick(liveTicks, card)}
+              lots={lots}
+              angelConnected={!!status?.angelConnected}
+              armedLive={armedLive}
+              busyKey={busyKey}
+              onExecute={handleExecuteCard}
+            />
+          ))}
+        </div>
+      </div>
+
+      {/* Live & Paper F&O Active Trades Book */}
+      <div className="grid lg:grid-cols-2 gap-4">
+        <div className="quantum-panel rounded-2xl p-4 space-y-2 border border-emerald-500/20">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-black text-emerald-300 uppercase tracking-wider">⚡ Live Angel One F&amp;O Open ({liveOpen.length})</span>
+            <span className="text-[10px] font-mono text-slate-400">Day Realized: {fmtInr(status?.liveDayRealizedPnlINR ?? 0)}</span>
+          </div>
+          {liveOpen.length === 0 ? (
+            <div className="py-4 text-center text-[11px] font-mono text-slate-500">No open LIVE F&amp;O positions</div>
+          ) : (
+            <div className="space-y-2">
+              {liveOpen.map(p => {
+                const ws = lookupContractTick(liveTicks, p);
+                const ltp = ws?.ltp ?? p.lastLtp ?? p.entryPrice;
+                const unreal = (ltp - p.entryPrice) * p.qty;
+                return (
+                  <div key={p.id} className="bg-black/30 rounded-xl p-2.5 text-[11px] font-mono flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                      <div className="font-black text-white">{p.tradingSymbol} <span className="text-slate-400">({p.lots}L · {p.qty})</span></div>
+                      <div className="text-slate-400">
+                        Entry {fmtInr(p.entryPrice)} · LTP <b className="text-cyan-300">{fmtInr(ltp)}</b> · SL <b className="text-red-300">{fmtInr(p.sl)}</b> · T2 <b className="text-emerald-300">{fmtInr(p.target2)}</b>
+                      </div>
+                      <div className="text-[10px] text-slate-500">{p.slNote || (p.slOrderId ? `SL Order #${p.slOrderId}` : 'Watcher active')}</div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className={`font-black ${unreal >= 0 ? 'text-emerald-300' : 'text-red-300'}`}>{fmtInr(unreal)}</span>
+                      <button
+                        onClick={() => handleCloseLive(p.id)}
+                        disabled={busyKey === `close-live:${p.id}`}
+                        className="px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/35 text-red-200 border border-red-400/35 font-bold cursor-pointer"
+                      >
+                        Square Off
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="quantum-panel rounded-2xl p-4 space-y-2 border border-purple-500/20">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-black text-purple-300 uppercase tracking-wider">🧪 Paper Weekly F&amp;O Open ({paperOpen.length})</span>
+            <span className="text-[10px] font-mono text-slate-400">Closed today: {status?.paperClosedToday?.length ?? 0}</span>
+          </div>
+          {paperOpen.length === 0 ? (
+            <div className="py-4 text-center text-[11px] font-mono text-slate-500">No open PAPER F&amp;O trades</div>
+          ) : (
+            <div className="space-y-2">
+              {paperOpen.map((t) => {
+                const id = Number(t.id);
+                const label = String(t.label || t.symbol || '');
+                const entry = Number(t.entry || 0);
+                const ws = lookupContractTick(liveTicks, {
+                  underlying: String(t.underlying || ''),
+                  expiry: String(t.expiry || ''),
+                  strike: Number(t.strike || 0),
+                  optType: String(t.optType || ''),
+                });
+                const ltp = ws?.ltp ?? Number(t.lastPrice ?? entry);
+                const qty = Number(t.qty || 1);
+                const lotSize = Number(t.lotSize || 1);
+                const unreal = (ltp - entry) * qty * lotSize;
+                return (
+                  <div key={id} className="bg-black/30 rounded-xl p-2.5 text-[11px] font-mono flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                      <div className="font-black text-white">{label} <span className="text-slate-400">({qty}×{lotSize})</span></div>
+                      <div className="text-slate-400">
+                        Entry {fmtInr(entry)} · LTP <b className="text-cyan-300">{fmtInr(ltp)}</b> · SL <b className="text-red-300">{fmtInr(Number(t.stopLoss))}</b> · T2 <b className="text-emerald-300">{fmtInr(Number(t.target2))}</b>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className={`font-black ${unreal >= 0 ? 'text-emerald-300' : 'text-red-300'}`}>{fmtInr(unreal)}</span>
+                      <button
+                        onClick={() => handleClosePaper(id)}
+                        disabled={busyKey === `close-paper:${id}`}
+                        className="px-2.5 py-1 rounded-lg bg-purple-500/20 hover:bg-purple-500/35 text-purple-200 border border-purple-400/35 font-bold cursor-pointer"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Collapsible Live Option Chain Quick Inspector */}
+      <div className="quantum-panel rounded-2xl border border-white/10 overflow-hidden">
+        <button
+          onClick={() => setChainOpen(o => !o)}
+          className="w-full px-4 py-3 flex items-center justify-between text-xs font-black text-slate-200 hover:bg-white/[0.02] cursor-pointer"
+        >
+          <span>📊 NIFTY &amp; SENSEX Weekly Option Chain Snapshot (ATM ± 6 Strikes)</span>
+          <span className="text-slate-400">{chainOpen ? '▾' : '▸'}</span>
+        </button>
+        {chainOpen && (
+          <div className="px-4 pb-4 space-y-3 border-t border-white/5 pt-3">
+            <div className="flex items-center gap-2">
+              {(['NIFTY', 'SENSEX'] as const).map(sym => (
+                <button
+                  key={sym}
+                  onClick={() => setChainSym(sym)}
+                  className={`px-3 py-1 rounded-lg text-xs font-black border cursor-pointer ${
+                    chainSym === sym ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40' : 'bg-black/30 text-slate-400 border-white/10'
+                  }`}
+                >
+                  {sym}
+                </button>
+              ))}
+              {chainData?.expiry && <span className="text-[11px] font-mono text-slate-400 ml-2">Expiry: {chainData.expiry} · Spot {fmtNum(chainData.spot)}</span>}
+            </div>
+            {chainData?.rows && chainData.rows.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-[11px] font-mono">
+                  <thead>
+                    <tr className="border-b border-white/10 text-[10px] text-slate-500">
+                      <th className="py-1 px-2 text-right">Call OI</th>
+                      <th className="py-1 px-2 text-right">Call IV</th>
+                      <th className="py-1 px-2 text-right text-emerald-300">CE LTP</th>
+                      <th className="py-1 px-2 text-center">STRIKE</th>
+                      <th className="py-1 px-2 text-left text-red-300">PE LTP</th>
+                      <th className="py-1 px-2 text-left">Put IV</th>
+                      <th className="py-1 px-2 text-left">Put OI</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {chainData.rows.map(r => (
+                      <tr key={r.strike} className={`border-b border-white/5 ${Math.abs(r.strike - (chainData.spot || 0)) < (chainSym === 'SENSEX' ? 100 : 50) ? 'bg-cyan-500/10' : ''}`}>
+                        <td className="py-1 px-2 text-right text-slate-400">{r.callOI ? `${(r.callOI / 1000).toFixed(0)}k` : '—'}</td>
+                        <td className="py-1 px-2 text-right text-slate-500">{r.callIV != null ? `${r.callIV.toFixed(1)}%` : '—'}</td>
+                        <td className="py-1 px-2 text-right font-bold text-emerald-300">{r.callLTP != null ? fmtInr(r.callLTP) : '—'}</td>
+                        <td className="py-1 px-2 text-center font-black text-white">{r.strike}</td>
+                        <td className="py-1 px-2 text-left font-bold text-red-300">{r.putLTP != null ? fmtInr(r.putLTP) : '—'}</td>
+                        <td className="py-1 px-2 text-left text-slate-500">{r.putIV != null ? `${r.putIV.toFixed(1)}%` : '—'}</td>
+                        <td className="py-1 px-2 text-left text-slate-400">{r.putOI ? `${(r.putOI / 1000).toFixed(0)}k` : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {(status?.events?.length || 0) > 0 && (
+        <div className="quantum-panel rounded-2xl p-4 space-y-2 border border-white/10">
+          <div className="text-xs font-black text-slate-300 uppercase tracking-wider">📝 NSE F&amp;O Execution &amp; Watcher Event Log</div>
+          <div className="max-h-48 overflow-y-auto space-y-1 text-[11px] font-mono">
+            {(status?.events || []).slice(0, 15).map((ev, i) => (
+              <div key={`${ev.at}-${i}`} className="flex items-center justify-between gap-2 bg-black/25 rounded-lg px-2.5 py-1">
+                <span className="text-slate-300">
+                  <span className="text-cyan-400 font-bold">[{ev.kind}]</span> {ev.contract || ev.symbol} — {ev.reason}
+                  {ev.pnlINR != null ? ` (${fmtInr(ev.pnlINR)})` : ''}
+                </span>
+                <span className="text-[10px] text-slate-500 shrink-0">{timeAgo(ev.at)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <PaperTradePanel desk="INDIA" livePrices={{}} refreshKey={paperRefreshKey} />
+    </div>
+  );
+}
+
+export default NseFnoTab;
