@@ -1,15 +1,21 @@
 // ============================================================
-// server/ai/nseFnoBoard.js — v21.52 NSE F&O STRONG TRADE BOARD
+// server/ai/nseFnoBoard.js — v21.54 NSE F&O INSTITUTIONAL BOARD
 // ------------------------------------------------------------
-// Dedicated NIFTY (weekly Tue) & SENSEX (weekly Thu) Weekly Expiry
-// trade board fusing:
-//   1. `algo` live NSE/BSE Option Chains, GEX/PCR/MaxPain/OI flow,
-//      deep MTF consensus, & FreeLLMAPI confirmation (optionsDesk).
-//   2. `market-lab-main` intraday index mechanics: 5m/15m SMC
-//      (BOS/CHoCH, Order Blocks, FVGs), Opening Range 15m (ORB15),
-//      intraday Trend I (close vs VWAP + EMA21 vs EMA50), PDH/PDL
-//      liquidity sweeps, session displacement vs 20d avg range, and
-//      Indian options round-trip transaction cost reality (cost_r).
+// Real-time NIFTY (Weekly Tue / NFO) & SENSEX (Weekly Thu / BFO)
+// Trend-Following & Weekly Options Strong Trade Board fusing:
+//   1. Angel One WS 2.0 live ticks + live 1m/5m/15m candle stitching
+//      (with live spot patching when WS is off so indicators never lag).
+//   2. Real-Time Bullish / Bearish Trend-Follow Suite:
+//        • SuperTrend (10×3) on BOTH 5m & 15m + fresh flip detect
+//        • ADX (14) + +DI / -DI trend power & chop separation
+//        • EMA Ribbon (9 / 21 / 50) + VWAP / TWAP institutional bias
+//        • RSI (14) + MACD (12/26/9) + Stochastic + Bollinger Squeeze
+//        • Kaufman Efficiency Ratio (20) anti-chop filter
+//        • Market-Lab SMC (5m/15m BOS/CHoCH, OB, FVG, ORB15, PDH/PDL sweep)
+//        • 25-Strategy Classic Institutional Engine on 5m & 15m
+//   3. NSE/BSE Option Chain Confluence (PCR, OI Change Lean, GEX Walls,
+//      Max Pain, Gamma Flip) + Direct Weekly CE/PE Signal Synthesis
+//      + FreeLLMAPI second opinion + Indian statutory costR guard.
 // ============================================================
 
 import {
@@ -19,10 +25,23 @@ import {
   expiryLabel,
   nextWeeklyExpiryFor,
 } from './optionsDesk.js';
+import { chainConfluence, directionRead } from './optionsFlow.js';
+import { bsPrice, bsGreeks, yearsToExpiry, normCdf } from './lib/blackScholes.js';
 import {
-  fetchYahoo5mCandles,
-  fetchYahooIntradayCandles,
-} from './signals.js';
+  adx,
+  atr,
+  bollinger,
+  detectPatterns,
+  efficiencyRatio,
+  emaSeries,
+  fibonacciRetracement,
+  macd,
+  rsi,
+  stochastic,
+  supertrend,
+} from './lib/indicators.js';
+import { evaluateStrategies } from './lib/strategies/index.js';
+import { fetchYahoo5mCandles, fetchYahooIntradayCandles } from './signals.js';
 import {
   detectSweep,
   detectOrderBlock,
@@ -46,7 +65,17 @@ import {
 
 export const NSE_FNO_INDICES = ['NIFTY', 'SENSEX'];
 
+const RISK_FREE = 0.069;
+const STRIKE_STEPS = { NIFTY: 50, SENSEX: 100 };
+const LOT_SIZES = { NIFTY: 75, SENSEX: 20 };
+const INDEX_NAMES = { NIFTY: 'Nifty50', SENSEX: 'Sensex' };
+const IV_FLOOR = 0.10;
+const IV_CAP = 0.60;
+const MODEL_CHAIN_SCORE_CAP = 74;
+
+const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
+const roundTick05 = (v) => Math.max(0.05, Math.round((Number(v) || 0.05) * 20) / 20);
 
 function istTimeParts(tsMs) {
   const d = new Date(tsMs);
@@ -69,17 +98,71 @@ function istTimeParts(tsMs) {
   };
 }
 
-function emaSeries(values, period) {
-  if (!Array.isArray(values) || values.length === 0) return [];
-  const k = 2 / (period + 1);
-  const out = new Array(values.length);
-  let prev = values[0];
-  out[0] = prev;
-  for (let i = 1; i < values.length; i++) {
-    prev = values[i] * k + prev * (1 - k);
-    out[i] = prev;
+function resampleBars(bars, bucketMin = 15) {
+  if (!Array.isArray(bars) || bars.length === 0) return [];
+  const stepMs = bucketMin * 60_000;
+  const map = new Map();
+  for (const b of bars) {
+    if (!Number.isFinite(b?.close) || !Number.isFinite(b?.time)) continue;
+    const k = Math.floor(b.time / stepMs) * stepMs;
+    const prev = map.get(k);
+    if (!prev) {
+      map.set(k, {
+        time: k,
+        open: b.open ?? b.close,
+        high: b.high ?? b.close,
+        low: b.low ?? b.close,
+        close: b.close,
+        volume: Number(b.volume) || 0,
+      });
+    } else {
+      prev.high = Math.max(prev.high, b.high ?? b.close);
+      prev.low = Math.min(prev.low, b.low ?? b.close);
+      prev.close = b.close;
+      prev.volume += Number(b.volume) || 0;
+    }
   }
-  return out;
+  return [...map.values()].sort((a, b) => a.time - b.time);
+}
+
+/**
+ * Updates the active bar's close/high/low (or appends current live candle) with `liveSpot`
+ * so SuperTrend / EMA / ORB15 react immediately even if Yahoo 5m bars lag by a few minutes.
+ */
+function patchLiveSpotIntoBars(bars, liveSpot, tfMin = 5) {
+  const arr = Array.isArray(bars)
+    ? bars.filter(b => Number.isFinite(b?.close) && Number.isFinite(b?.open)).map(b => ({ ...b }))
+    : [];
+  if (arr.length === 0) return arr;
+  arr.sort((a, b) => a.time - b.time);
+  const sp = Number(liveSpot);
+  if (!(sp > 0)) return arr;
+  const last = arr[arr.length - 1];
+  // Guard against corrupt mismatched quote (>10% jump)
+  if (last.close > 0 && Math.abs(sp - last.close) / last.close > 0.10) return arr;
+
+  const stepMs = tfMin * 60_000;
+  const nowBucket = Math.floor(Date.now() / stepMs) * stepMs;
+  const lastDay = istTimeParts(last.time).day;
+  const nowParts = istTimeParts(Date.now());
+  // Patch only when we're actively within today's live market day/session and reasonably close in time
+  if (lastDay === nowParts.day && nowParts.mins >= 9 * 60 + 15 && nowParts.mins <= 15 * 60 + 35) {
+    if (nowBucket <= last.time + stepMs) {
+      last.close = sp;
+      last.high = Math.max(last.high, sp);
+      last.low = Math.min(last.low, sp);
+    } else if (nowBucket - last.time <= 6 * stepMs) {
+      arr.push({
+        time: nowBucket,
+        open: last.close,
+        high: Math.max(last.close, sp),
+        low: Math.min(last.close, sp),
+        close: sp,
+        volume: 0,
+      });
+    }
+  }
+  return arr;
 }
 
 function computeSessionVwapOrTwap(sessionBars) {
@@ -96,23 +179,25 @@ function computeSessionVwapOrTwap(sessionBars) {
     volSum += v;
     tpSum += tp;
   }
-  if (volSum > 0) {
-    return { vwap: r2(pvSum / volSum), mode: 'VWAP' };
-  }
+  if (volSum > 0) return { vwap: r2(pvSum / volSum), mode: 'VWAP' };
   return { vwap: r2(tpSum / sessionBars.length), mode: 'TWAP' };
 }
 
 /**
- * Pure Market-Lab style intraday analysis on 5m + 15m index bars.
- * Mirrors `market-lab-main/sm/feed.py`, `sm/smc.py`, `lab/features.py`, and `lab/engine.py`.
+ * Pure Market-Lab + Real-Time Multi-Indicator Trend-Follow Engine on 5m & 15m index bars.
+ * Preserves legacy `computeMarketLabIndex` properties while adding full institutional trend reads.
  */
-export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spotHint = null) {
-  const b5 = Array.isArray(bars5mIn)
+export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spotHint = null, desk = null) {
+  const b5Raw = Array.isArray(bars5mIn)
     ? bars5mIn.filter(b => Number.isFinite(b?.close) && Number.isFinite(b?.open)).slice().sort((a, b) => a.time - b.time)
     : [];
-  const b15 = Array.isArray(bars15mIn)
+  const b15Raw = Array.isArray(bars15mIn)
     ? bars15mIn.filter(b => Number.isFinite(b?.close) && Number.isFinite(b?.open)).slice().sort((a, b) => a.time - b.time)
     : [];
+
+  const b5 = b5Raw.length >= 20 ? patchLiveSpotIntoBars(b5Raw, spotHint, 5) : b5Raw;
+  const b15Base = b15Raw.length >= 20 ? b15Raw : (b5.length >= 30 ? resampleBars(b5, 15) : b15Raw);
+  const b15 = b15Base.length >= 15 ? patchLiveSpotIntoBars(b15Base, spotHint, 15) : b15Base;
 
   if (b5.length < 15 && b15.length < 15) {
     return {
@@ -139,10 +224,24 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
       ema21: null,
       ema50: null,
       checks: ['5m/15m candle feed unavailable'],
+      trendFollow: {
+        available: false,
+        dir: 0,
+        verdict: 'INSUFFICIENT DATA',
+        tradeBias: 'WAIT / NO DATA',
+        netScore: 0,
+        bullishPct: 50,
+        bearishPct: 50,
+        regimeLabel: 'NO DATA',
+        isChop: false,
+        indicatorChecklist: [],
+        strategies5m: null,
+        strategies15m: null,
+        chainFlow: null,
+      },
     };
   }
 
-  // Use 5m if sufficient, else degrade cleanly to 15m
   const primary = b5.length >= 20 ? b5 : b15;
   const enriched = primary.map(c => ({ ...c, _t: istTimeParts(c.time) }));
   const dayBuckets = new Map();
@@ -162,7 +261,7 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
   const prevDayKey = priorDays.at(-1) || null;
   const prevBars = prevDayKey ? (dayBuckets.get(prevDayKey) || []) : [];
 
-  // Daily PDH / PDL / PDC & 20d avg range from prior buckets
+  // Daily PDH / PDL / PDC & 20d avg range
   let pdh = null;
   let pdl = null;
   let pdc = null;
@@ -194,7 +293,7 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
   const changeFromOpenPct = sessionOpen > 0 ? r2((changeFromOpen / sessionOpen) * 100) : null;
   const displacement = avgRange20 && avgRange20 > 0 ? r2(changeFromOpen / avgRange20) : null;
 
-  // Opening Range 15m (first 15 minutes 09:15 .. 09:29 IST)
+  // Opening Range 15m (first 15m 09:15..09:29 IST)
   const orBars = sessionBars.filter(c => c._t.mins >= 9 * 60 + 15 && c._t.mins < 9 * 60 + 30);
   const orBasis = orBars.length > 0 ? orBars : sessionBars.slice(0, b5.length >= 20 ? 3 : 1);
   const orHi = orBasis.length > 0 ? r2(Math.max(...orBasis.map(c => c.high))) : null;
@@ -207,18 +306,45 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
     else orbState = 'INSIDE';
   }
 
-  // VWAP / TWAP & EMA21 / EMA50 -> Market-Lab Trend I
+  // VWAP / TWAP & EMA 9 / 21 / 50
   const { vwap, mode: vwapMode } = computeSessionVwapOrTwap(sessionBars);
   const closes = primary.map(c => c.close);
-  const e21 = emaSeries(closes, 21).at(-1);
-  const e50 = emaSeries(closes, 50).at(-1);
+  const e9Ser = emaSeries(closes, 9);
+  const e21Ser = emaSeries(closes, 21);
+  const e50Ser = emaSeries(closes, 50);
+  const e9 = e9Ser ? e9Ser.at(-1) : null;
+  const e21 = e21Ser ? e21Ser.at(-1) : null;
+  const e50 = e50Ser ? e50Ser.at(-1) : null;
+  const ema9 = r2(e9);
   const ema21 = r2(e21);
   const ema50 = r2(e50);
+
   const trendBull = vwap != null && e21 != null && e50 != null && spot > vwap && e21 > e50;
   const trendBear = vwap != null && e21 != null && e50 != null && spot < vwap && e21 < e50;
   const trendI = trendBull ? 'BULL' : trendBear ? 'BEAR' : 'NEUTRAL';
 
-  // SMC layers (`server/ai/lib/smc.js`) mirroring n=2 intraday fractal sensitivity
+  // Institutional Indicator Suite on 5m & 15m
+  const st5 = supertrend(primary, 10, 3);
+  const st5Prev = primary.length > 20 ? supertrend(primary.slice(0, -1), 10, 3) : null;
+  const st5FreshFlip = Boolean(st5 && st5Prev && st5.direction !== st5Prev.direction);
+
+  const st15 = b15.length >= 15 ? supertrend(b15, 10, 3) : null;
+  const st15Prev = b15.length > 20 ? supertrend(b15.slice(0, -1), 10, 3) : null;
+  const st15FreshFlip = Boolean(st15 && st15Prev && st15.direction !== st15Prev.direction);
+
+  const adx5 = adx(primary, 14);
+  const adx15 = b15.length >= 30 ? adx(b15, 14) : null;
+  const rsi5 = rsi(closes, 14);
+  const macd5 = macd(closes, 12, 26, 9);
+  const stoch5 = stochastic(primary, 14, 3, 3);
+  const bb5 = bollinger(closes, 20, 2);
+  const er5 = efficiencyRatio(closes, 20);
+  const atr5 = atr(primary, 14);
+  const atr15 = b15.length >= 16 ? atr(b15, 14) : null;
+  const patterns5 = detectPatterns(primary);
+  const fibo5 = fibonacciRetracement(primary, { lookback: 80 });
+
+  // SMC layers
   const bars5ForSmc = b5.length >= 20 ? b5.slice(-150) : null;
   const bars15ForSmc = b15.length >= 20 ? b15.slice(-150) : null;
   const smc5m = bars5ForSmc ? smcVote(bars5ForSmc) : null;
@@ -230,13 +356,247 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
   const sweep5m = bars5ForSmc ? detectSweep(bars5ForSmc, 4) : null;
   const zone5m = bars5ForSmc ? premiumDiscount(bars5ForSmc, { lookback: 90 }) : null;
 
-  // PDH / PDL Sweeps & Breakouts (from market-lab-main/sm/smc.py)
+  // PDH / PDL Sweeps & Breakouts
   const pdhSwept = pdh != null && dayHigh > pdh && spot < pdh;
   const pdlSwept = pdl != null && dayLow < pdl && spot > pdl;
   const pdhBreakout = pdh != null && spot > pdh;
   const pdlBreakdown = pdl != null && spot < pdl;
 
-  // Composite directional score (-6..+6)
+  // 25-Strategy Classic Institutional Playbook on 5m & 15m
+  const strat5 = primary.length >= 30 ? evaluateStrategies(primary.slice(-160), { market: 'INDIA', symbol }) : null;
+  const strat15 = b15.length >= 30 ? evaluateStrategies(b15.slice(-160), { market: 'INDIA', symbol }) : null;
+  const chainFlow = desk && (desk.source === 'nse' || desk.source === 'bse') ? directionRead(desk) : null;
+
+  // -------- Build 10-Check Real-Time Trend-Follow Checklist --------
+  const checklist = [];
+  const addCheck = (id, name, tf, state, value, weight, detail) => {
+    checklist.push({ id, name, tf, state, value, weight, detail });
+  };
+
+  if (st5) {
+    const dir = st5.direction === 1 ? 'BULL' : 'BEAR';
+    const distPct = spot > 0 ? r2(((spot - st5.line) / spot) * 100) : null;
+    addCheck(
+      'supertrend_5m',
+      'SuperTrend (10×3)',
+      '5m',
+      dir,
+      `${dir} @ ${r2(st5.line)}${st5FreshFlip ? ' · FLIP' : ''}`,
+      16,
+      `${dir} trailing stop ₹${r2(st5.line)} (${distPct != null ? `${distPct >= 0 ? '+' : ''}${distPct}%` : '—'})${st5FreshFlip ? ' — FRESH FLIP!' : ''}`,
+    );
+  }
+
+  if (st15) {
+    const dir = st15.direction === 1 ? 'BULL' : 'BEAR';
+    const distPct = spot > 0 ? r2(((spot - st15.line) / spot) * 100) : null;
+    addCheck(
+      'supertrend_15m',
+      'SuperTrend Anchor',
+      '15m',
+      dir,
+      `${dir} @ ${r2(st15.line)}${st15FreshFlip ? ' · FLIP' : ''}`,
+      16,
+      `Higher-TF anchor ${dir} @ ${r2(st15.line)} (${distPct != null ? `${distPct >= 0 ? '+' : ''}${distPct}%` : '—'})`,
+    );
+  }
+
+  if (e9 != null && e21 != null) {
+    const stackBull = e9 > e21 && (e50 == null || e21 > e50) && spot > e21;
+    const stackBear = e9 < e21 && (e50 == null || e21 < e50) && spot < e21;
+    const mildBull = e9 > e21 && spot > e9;
+    const mildBear = e9 < e21 && spot < e9;
+    const state = stackBull || mildBull ? 'BULL' : (stackBear || mildBear ? 'BEAR' : 'NEUTRAL');
+    const lbl = stackBull ? '9>21>50' : stackBear ? '9<21<50' : (e9 > e21 ? '9>21 Mix' : '9<21 Mix');
+    addCheck(
+      'ema_ribbon',
+      'EMA Stack (9/21/50)',
+      '5m',
+      state,
+      lbl,
+      12,
+      `EMA9 ${ema9} · EMA21 ${ema21}${ema50 != null ? ` · EMA50 ${ema50}` : ''}`,
+    );
+  }
+
+  if (vwap != null) {
+    const offPct = vwap > 0 ? r2(((spot - vwap) / vwap) * 100) : 0;
+    const state = spot > vwap * 1.0003 ? 'BULL' : spot < vwap * 0.9997 ? 'BEAR' : 'NEUTRAL';
+    addCheck(
+      'vwap',
+      vwapMode || 'VWAP',
+      'Session',
+      state,
+      `${state === 'BULL' ? 'ABOVE' : state === 'BEAR' ? 'BELOW' : 'AT'} ${vwap}`,
+      10,
+      `Spot ${offPct >= 0 ? '+' : ''}${offPct}% vs ${vwapMode || 'VWAP'} (${vwap})`,
+    );
+  }
+
+  if (adx5) {
+    const strong = adx5.adx >= 22;
+    const chop = adx5.adx < 17;
+    const diDiff = adx5.plusDI - adx5.minusDI;
+    const state = !chop && Math.abs(diDiff) >= 2.5 ? (diDiff > 0 ? 'BULL' : 'BEAR') : 'NEUTRAL';
+    addCheck(
+      'adx_dmi',
+      'ADX (14) + DI',
+      '5m',
+      state,
+      `ADX ${r1(adx5.adx)} · +${r1(adx5.plusDI)}/-${r1(adx5.minusDI)}`,
+      strong ? 11 : chop ? 5 : 8,
+      chop
+        ? `ADX ${r1(adx5.adx)} < 17 — low trend power (sideways chop warning)`
+        : `+DI ${r1(adx5.plusDI)} vs -DI ${r1(adx5.minusDI)} (${strong ? 'strong trend' : 'developing'})`,
+    );
+  }
+
+  if (rsi5 != null || macd5 != null) {
+    const rBull = rsi5 != null && rsi5 >= 54;
+    const rBear = rsi5 != null && rsi5 <= 46;
+    const mBull = macd5 != null && macd5.hist > 0 && macd5.histSlope >= 0;
+    const mBear = macd5 != null && macd5.hist < 0 && macd5.histSlope <= 0;
+    let state = 'NEUTRAL';
+    if ((rBull && (!macd5 || macd5.hist >= 0)) || (mBull && (rsi5 == null || rsi5 >= 50))) state = 'BULL';
+    else if ((rBear && (!macd5 || macd5.hist <= 0)) || (mBear && (rsi5 == null || rsi5 <= 50))) state = 'BEAR';
+    addCheck(
+      'rsi_macd',
+      'RSI & MACD Slope',
+      '5m',
+      state,
+      `RSI ${r1(rsi5) ?? '—'} · Hist ${macd5 ? r2(macd5.hist) : '—'}`,
+      10,
+      `RSI(14)=${r1(rsi5) ?? '—'}${rsi5 > 76 ? ' (Overbought!)' : rsi5 < 24 ? ' (Oversold!)' : ''} · MACD hist=${macd5 ? r2(macd5.hist) : '—'}`,
+    );
+  }
+
+  if (orHi != null && orLo != null) {
+    const state = orbState === 'BULL' ? 'BULL' : orbState === 'BEAR' ? 'BEAR' : 'NEUTRAL';
+    addCheck(
+      'orb15',
+      'Opening Range (ORB15)',
+      '15m',
+      state,
+      `${orbState} (${r2(orLo)}–${r2(orHi)})`,
+      9,
+      orbState === 'BULL'
+        ? `Breakout ABOVE OR15 high ${orHi}`
+        : orbState === 'BEAR'
+          ? `Breakdown BELOW OR15 low ${orLo}`
+          : `Inside opening range ${orLo}–${orHi}`,
+    );
+  }
+
+  {
+    let smcPts = 0;
+    if (structure5m?.lastEvent) smcPts += structure5m.lastEvent.dir * 2;
+    else if (structure5m?.bias) smcPts += structure5m.bias;
+    if (structure15m?.lastEvent) smcPts += structure15m.lastEvent.dir * 1.5;
+    if (pdlSwept || pdhBreakout) smcPts += 1.5;
+    if (pdhSwept || pdlBreakdown) smcPts -= 1.5;
+    if (ob5m?.inRetest) smcPts += ob5m.dir;
+    const state = smcPts >= 1.5 ? 'BULL' : smcPts <= -1.5 ? 'BEAR' : 'NEUTRAL';
+    const evLbl = structure5m?.lastEvent
+      ? `5m ${structure5m.lastEvent.type} ${structure5m.lastEvent.dir > 0 ? '▲' : '▼'}`
+      : structure15m?.lastEvent
+        ? `15m ${structure15m.lastEvent.type} ${structure15m.lastEvent.dir > 0 ? '▲' : '▼'}`
+        : 'Neutral';
+    addCheck(
+      'smc_structure',
+      'SMC (BOS / CHoCH / Sweep)',
+      '5m/15m',
+      state,
+      pdlSwept ? 'PDL Sweep ▲' : pdhSwept ? 'PDH Sweep ▼' : evLbl,
+      9,
+      [
+        structure5m?.lastEvent ? `5m ${structure5m.lastEvent.type} ${structure5m.lastEvent.dir > 0 ? 'BULL' : 'BEAR'}` : null,
+        structure15m?.lastEvent ? `15m ${structure15m.lastEvent.type} ${structure15m.lastEvent.dir > 0 ? 'BULL' : 'BEAR'}` : null,
+        pdlSwept ? 'PDL swept ▲' : pdhSwept ? 'PDH swept ▼' : null,
+        ob5m?.inRetest ? `${ob5m.dir > 0 ? 'Bull' : 'Bear'} OB retest` : null,
+      ].filter(Boolean).join(' · ') || 'No active BOS/CHoCH/Sweep trigger',
+    );
+  }
+
+  if (strat5?.ok || strat15?.ok) {
+    const d5 = strat5?.ok ? strat5.dir : 0;
+    const d15 = strat15?.ok ? strat15.dir : 0;
+    const cSum = (d5 * ((strat5?.agreement || 0.5) * 1.1)) + (d15 * (strat15?.agreement || 0.5));
+    const state = cSum >= 0.45 ? 'BULL' : cSum <= -0.45 ? 'BEAR' : 'NEUTRAL';
+    const topDrv = (strat5?.topDrivers || strat15?.topDrivers || []).slice(0, 3).map(d => d.name).join(', ');
+    addCheck(
+      'classic_strategies',
+      '25-Strategy Playbook',
+      '5m+15m',
+      state,
+      `${state === 'BULL' ? 'BULL' : state === 'BEAR' ? 'BEAR' : 'MIXED'} (${Math.round((strat5?.agreement || strat15?.agreement || 0) * 100)}%)`,
+      8,
+      topDrv ? `Drivers: ${topDrv}` : `5m regime ${strat5?.regime || '—'} · ready ${strat5?.readyCount || 0}`,
+    );
+  }
+
+  if (chainFlow) {
+    const state = chainFlow.pts >= 1 ? 'BULL' : chainFlow.pts <= -1 ? 'BEAR' : 'NEUTRAL';
+    addCheck(
+      'option_chain_flow',
+      'Chain OI / PCR / GEX',
+      'Live OI',
+      state,
+      `${chainFlow.direction} (${chainFlow.pts >= 0 ? '+' : ''}${chainFlow.pts})`,
+      6,
+      chainFlow.why?.slice(0, 2).join(' · ') || 'Option writers balanced',
+    );
+  }
+
+  // Compute weighted Bull vs Bear score (-100 .. +100)
+  let bullWeight = 0;
+  let bearWeight = 0;
+  let activeWeight = 0;
+  for (const item of checklist) {
+    activeWeight += item.weight;
+    if (item.state === 'BULL') bullWeight += item.weight;
+    else if (item.state === 'BEAR') bearWeight += item.weight;
+  }
+  const denom = Math.max(1, activeWeight);
+  const bullishPct = Math.round((bullWeight / denom) * 100);
+  const bearishPct = Math.round((bearWeight / denom) * 100);
+  const netScore = Math.max(-100, Math.min(100, Math.round(((bullWeight - bearWeight) / denom) * 100)));
+
+  const erVal = er5 ?? 0.3;
+  const adxVal = adx5?.adx ?? 20;
+  const isChop = (erVal < 0.17 && adxVal < 18 && Math.abs(netScore) < 35) || (bb5?.widthPct != null && bb5.widthPct < 0.22 && Math.abs(netScore) < 28);
+  const isSqueezeBreakout = Boolean(bb5 && bb5.widthPct < 0.45 && (bb5.percentB > 0.9 || bb5.percentB < 0.1) && Math.abs(netScore) >= 25);
+
+  let regimeLabel = 'MIXED / BALANCED';
+  if (isChop) regimeLabel = 'SIDEWAYS CHOP (WAIT)';
+  else if (isSqueezeBreakout) regimeLabel = 'BOLLINGER SQUEEZE BREAKOUT';
+  else if (adxVal >= 25 && erVal >= 0.28) regimeLabel = 'STRONG TRENDING';
+  else if (Math.abs(netScore) >= 35) regimeLabel = 'DIRECTIONAL MOMENTUM';
+
+  let verdict = 'SIDEWAYS / NEUTRAL';
+  let tradeBias = 'NO DIRECTIONAL EDGE';
+  let tfDir = 0;
+  const stBothBull = st5?.direction === 1 && (!st15 || st15.direction === 1);
+  const stBothBear = st5?.direction === -1 && (!st15 || st15.direction === -1);
+
+  if (!isChop && netScore >= 42 && stBothBull) {
+    verdict = 'STRONG BULLISH';
+    tradeBias = 'BUY CE (CALL TREND)';
+    tfDir = 1;
+  } else if (!isChop && netScore >= 18 && (st5?.direction === 1 || e9 > e21)) {
+    verdict = 'BULLISH TREND';
+    tradeBias = 'BUY CE';
+    tfDir = 1;
+  } else if (!isChop && netScore <= -42 && stBothBear) {
+    verdict = 'STRONG BEARISH';
+    tradeBias = 'BUY PE (PUT TREND)';
+    tfDir = -1;
+  } else if (!isChop && netScore <= -18 && (st5?.direction === -1 || e9 < e21)) {
+    verdict = 'BEARISH TREND';
+    tradeBias = 'BUY PE';
+    tfDir = -1;
+  }
+
+  // Legacy scorePoints (-6..+6 compatibility for ORB15/SMC checks)
   let points = 0;
   const checks = [];
   if (orbState === 'BULL') { points += 2; checks.push(`ORB15 ↑ above ${orHi}`); }
@@ -245,6 +605,9 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
 
   if (trendI === 'BULL') { points += 2; checks.push(`Trend I BULL (> ${vwapMode} ${vwap}, EMA21>50)`); }
   else if (trendI === 'BEAR') { points -= 2; checks.push(`Trend I BEAR (< ${vwapMode} ${vwap}, EMA21<50)`); }
+  if (st5) checks.push(`SuperTrend 5m ${st5.direction === 1 ? 'BULL' : 'BEAR'} @ ${r2(st5.line)}`);
+  if (st15) checks.push(`SuperTrend 15m ${st15.direction === 1 ? 'BULL' : 'BEAR'} @ ${r2(st15.line)}`);
+  if (adx5) checks.push(`ADX14=${r1(adx5.adx)} (+DI ${r1(adx5.plusDI)} / -DI ${r1(adx5.minusDI)})`);
 
   if (structure5m?.lastEvent) {
     points += structure5m.lastEvent.dir;
@@ -252,19 +615,16 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
   } else if (structure5m?.bias) {
     points += structure5m.bias;
   }
-
   if (structure15m?.lastEvent) {
     points += structure15m.lastEvent.dir;
     checks.push(`15m ${structure15m.lastEvent.type} ${structure15m.lastEvent.dir > 0 ? 'BULL' : 'BEAR'}`);
   } else if (structure15m?.bias) {
     points += structure15m.bias;
   }
-
   if (pdlSwept) { points += 1.5; checks.push(`PDL ${pdl} Liquidity Sweep (bullish reversal)`); }
   if (pdhSwept) { points -= 1.5; checks.push(`PDH ${pdh} Liquidity Sweep (bearish rejection)`); }
   if (pdhBreakout) { points += 1; checks.push(`PDH ${pdh} Breakout`); }
   if (pdlBreakdown) { points -= 1; checks.push(`PDL ${pdl} Breakdown`); }
-
   if (ob5m?.inRetest) {
     points += ob5m.dir * 0.75;
     checks.push(`${ob5m.dir > 0 ? 'Bull' : 'Bear'}ish OB retest (${ob5m.nearPct}% away)`);
@@ -273,19 +633,22 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
     points += fvg5m.dir * 0.5;
     checks.push(`${fvg5m.type}`);
   }
+  if (st5) points += st5.direction * 1.5;
 
-  const dir = points >= 2 ? 1 : points <= -2 ? -1 : 0;
+  const dir = tfDir !== 0 ? tfDir : (points >= 2 ? 1 : points <= -2 ? -1 : 0);
   let triggerName = 'Range / Wait Confirmation';
   if (dir === 1) {
-    if (orbState === 'BULL' && trendI === 'BULL') triggerName = `ORB15 + Trend I${structure5m?.lastEvent ? ` + 5m ${structure5m.lastEvent.type}` : ''}`;
+    if (stBothBull && adxVal >= 22) triggerName = `SuperTrend 5m+15m Bull + ADX ${Math.round(adxVal)}${orbState === 'BULL' ? ' + ORB15' : ''}`;
+    else if (orbState === 'BULL' && trendI === 'BULL') triggerName = `ORB15 + Trend I${structure5m?.lastEvent ? ` + 5m ${structure5m.lastEvent.type}` : ''}`;
     else if (pdlSwept) triggerName = `PDL Sweep${structure5m?.lastEvent?.dir === 1 ? ` + ${structure5m.lastEvent.type}` : ''}`;
-    else if (structure5m?.lastEvent?.dir === 1) triggerName = `5m ${structure5m.lastEvent.type}${ob5m?.dir === 1 ? ' + OB' : ''}`;
-    else triggerName = 'Bullish Intraday Confluence';
+    else if (st5?.direction === 1 && st5FreshFlip) triggerName = 'Fresh 5m SuperTrend Bull Flip';
+    else triggerName = 'Bullish Multi-Indicator Trend';
   } else if (dir === -1) {
-    if (orbState === 'BEAR' && trendI === 'BEAR') triggerName = `ORB15 Bear + Trend I${structure5m?.lastEvent ? ` + 5m ${structure5m.lastEvent.type}` : ''}`;
+    if (stBothBear && adxVal >= 22) triggerName = `SuperTrend 5m+15m Bear + ADX ${Math.round(adxVal)}${orbState === 'BEAR' ? ' + ORB15' : ''}`;
+    else if (orbState === 'BEAR' && trendI === 'BEAR') triggerName = `ORB15 Bear + Trend I${structure5m?.lastEvent ? ` + 5m ${structure5m.lastEvent.type}` : ''}`;
     else if (pdhSwept) triggerName = `PDH Sweep${structure5m?.lastEvent?.dir === -1 ? ` + ${structure5m.lastEvent.type}` : ''}`;
-    else if (structure5m?.lastEvent?.dir === -1) triggerName = `5m ${structure5m.lastEvent.type}${ob5m?.dir === -1 ? ' + OB' : ''}`;
-    else triggerName = 'Bearish Intraday Confluence';
+    else if (st5?.direction === -1 && st5FreshFlip) triggerName = 'Fresh 5m SuperTrend Bear Flip';
+    else triggerName = 'Bearish Multi-Indicator Trend';
   }
 
   return {
@@ -308,6 +671,7 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
     pdlBreakdown,
     vwap,
     vwapMode,
+    ema9,
     ema21,
     ema50,
     trendI,
@@ -337,12 +701,255 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
     scorePoints: r2(points),
     triggerName,
     checks,
+    indicators: {
+      superTrend5m: st5 ? { dir: st5.direction, line: r2(st5.line), freshFlip: st5FreshFlip } : null,
+      superTrend15m: st15 ? { dir: st15.direction, line: r2(st15.line), freshFlip: st15FreshFlip } : null,
+      adx5m: adx5 ? { adx: r1(adx5.adx), plusDI: r1(adx5.plusDI), minusDI: r1(adx5.minusDI) } : null,
+      adx15m: adx15 ? { adx: r1(adx15.adx), plusDI: r1(adx15.plusDI), minusDI: r1(adx15.minusDI) } : null,
+      rsi5m: r1(rsi5),
+      macd5m: macd5 ? { macd: r2(macd5.macd), signal: r2(macd5.signal), hist: r2(macd5.hist), histSlope: r2(macd5.histSlope) } : null,
+      stoch5m: stoch5 ? { k: r1(stoch5.k), d: r1(stoch5.d) } : null,
+      bollinger5m: bb5 ? { upper: r2(bb5.upper), mid: r2(bb5.mid), lower: r2(bb5.lower), percentB: r2(bb5.percentB), widthPct: r2(bb5.widthPct) } : null,
+      efficiencyRatio5m: r2(er5),
+      atr5m: r2(atr5),
+      atr15m: r2(atr15),
+      patterns5m: patterns5,
+      fibo5m: fibo5 ? { swingHigh: r2(fibo5.swingHigh), swingLow: r2(fibo5.swingLow), inGoldenPocket: fibo5.inGoldenPocket, direction: fibo5.direction } : null,
+    },
+    trendFollow: {
+      available: true,
+      dir: tfDir,
+      verdict,
+      tradeBias,
+      netScore,
+      bullishPct,
+      bearishPct,
+      regimeLabel,
+      isChop,
+      isSqueezeBreakout,
+      indicatorChecklist: checklist,
+      strategies5m: strat5?.ok ? {
+        dir: strat5.dir,
+        confidence: r1(strat5.confidence),
+        agreement: r2(strat5.agreement),
+        regime: strat5.regime,
+        readyCount: strat5.readyCount,
+        votesFor: strat5.votesFor,
+        votesAgainst: strat5.votesAgainst,
+        topDrivers: (strat5.topDrivers || []).slice(0, 5),
+      } : null,
+      strategies15m: strat15?.ok ? {
+        dir: strat15.dir,
+        confidence: r1(strat15.confidence),
+        agreement: r2(strat15.agreement),
+        regime: strat15.regime,
+        readyCount: strat15.readyCount,
+        votesFor: strat15.votesFor,
+        votesAgainst: strat15.votesAgainst,
+        topDrivers: (strat15.topDrivers || []).slice(0, 5),
+      } : null,
+      chainFlow,
+    },
   };
 }
 
 /**
+ * Direct Real-Time Option Signal Card Synthesizer from `trendFollow` + Live Option Chain.
+ * Ensures accurate NIFTY & SENSEX CE/PE signals always populate from 5m/15m SuperTrend,
+ * ADX, EMA Stack, SMC, and 25-Strategy Ensemble even when slow macro deep consensus is FLAT!
+ */
+export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = null) {
+  const tf = marketLab?.trendFollow;
+  const dir = tf?.dir || 0;
+  if (!desk?.ok || dir === 0) return [];
+  const spot = Number(liveSpot) > 0 ? Number(liveSpot) : Number(desk.spot);
+  if (!(spot > 0) || !Array.isArray(desk.rows) || desk.rows.length === 0) return [];
+
+  const expiry = desk.expiry || nextWeeklyExpiryFor(symbol);
+  const T = yearsToExpiry(`${expiry}T15:30:00+05:30`);
+  if (!(T > 0)) return [];
+
+  const type = dir === 1 ? 'CE' : 'PE';
+  const side = dir === 1 ? 'LONG' : 'SHORT';
+  const rows = desk.rows;
+  const lotSize = Number(desk.lotSize) > 0 ? Math.floor(Number(desk.lotSize)) : (LOT_SIZES[symbol] || 1);
+  const step = STRIKE_STEPS[symbol] || 50;
+
+  const atm = rows.reduce((best, r) => (Math.abs(r.strike - spot) < Math.abs(best.strike - spot) ? r : best), rows[0]);
+  const byStrike = (k) => rows.find(r => Math.round(r.strike) === Math.round(k));
+  const otmDir = dir === 1 ? 1 : -1;
+
+  const cands = [];
+  const push = (row, bias) => {
+    if (!row) return;
+    const rawLtp = type === 'CE' ? row.callLTP : row.putLTP;
+    const ws = angelFeedEnabled()
+      ? getAngelContractTick({ underlying: symbol, expiry, strike: row.strike, optType: type }, 60_000)
+      : null;
+    const ltp = Number(ws?.ltp) > 0 ? Number(ws.ltp) : Number(rawLtp);
+    if (!(ltp >= 2.0)) return;
+    cands.push({ row, bias, strike: row.strike, ltp, ws });
+  };
+  push(atm, 'ATM');
+  push(byStrike(atm.strike - otmDir * step), 'ITM');
+  push(byStrike(atm.strike + otmDir * step), 'OTM');
+  if (cands.length === 0) return [];
+
+  // Structural spot geometry anchored on 5m ATR & SuperTrend line
+  const atr5 = Number(marketLab?.indicators?.atr5m) > 0 ? Number(marketLab.indicators.atr5m) : spot * 0.0022;
+  const stLine = Number(marketLab?.indicators?.superTrend5m?.line);
+  const rawStDist = Number.isFinite(stLine) && stLine > 0 && ((dir === 1 && stLine < spot) || (dir === -1 && stLine > spot))
+    ? Math.abs(spot - stLine)
+    : atr5 * 1.4;
+  const slSpotDist = Math.max(atr5 * 0.8, Math.min(atr5 * 2.4, rawStDist));
+  const spotStopLoss = dir === 1 ? spot - slSpotDist : spot + slSpotDist;
+  const spotT1 = dir === 1 ? spot + slSpotDist * 1.35 : spot - slSpotDist * 1.35;
+  const spotT2 = dir === 1 ? spot + slSpotDist * 2.25 : spot - slSpotDist * 2.25;
+
+  const liveChain = desk.source === 'nse' || desk.source === 'bse';
+  const ageFromFetched = Number.isFinite(Number(desk.chainFetchedAt)) ? Math.max(0, Date.now() - Number(desk.chainFetchedAt)) : null;
+  const chainAgeMs = liveChain
+    ? (Number.isFinite(Number(desk.chainAgeMs)) ? Math.max(0, Number(desk.chainAgeMs), ageFromFetched ?? 0) : ageFromFetched)
+    : null;
+  const freshness = !liveChain ? 'model' : chainAgeMs == null ? 'live-untimed' : chainAgeMs <= 45_000 ? 'live' : chainAgeMs <= 300_000 ? 'recent' : 'stale';
+  const chainFresh = freshness === 'live';
+  const scoreCap = freshness === 'live' ? 100 : freshness === 'recent' ? 79 : MODEL_CHAIN_SCORE_CAP;
+  const confluence = chainConfluence(desk, side);
+  const venue = desk.venue || (symbol === 'SENSEX' ? 'BSE' : 'NSE');
+  const dte = daysToExpiry(expiry);
+  const expLbl = expiryLabel(expiry);
+
+  const absNet = Math.abs(tf.netScore || 0);
+  const stratAgree = Number(tf.strategies5m?.agreement ?? tf.strategies15m?.agreement ?? 0.55);
+  const bothSt = marketLab?.indicators?.superTrend5m?.dir === dir && marketLab?.indicators?.superTrend15m?.dir === dir;
+  const confScore = Math.min(95, Math.round(52 + absNet * 0.35 + (bothSt ? 8 : 0) + stratAgree * 12));
+
+  return cands.map(({ row, bias, strike, ltp, ws }) => {
+    const ivPct = (type === 'CE' ? row.callIV : row.putIV) || desk.analytics?.atmIV || 13;
+    const sigma = Math.min(IV_CAP, Math.max(IV_FLOOR, ivPct / 100));
+    const g = bsGreeks(spot, strike, T, RISK_FREE, sigma, type);
+    const entry = roundTick05(ltp);
+
+    // BS delta shift anchored onto actual traded LTP (never disconnects from live quote)
+    const bsAtSpot = bsPrice(spot, strike, T, RISK_FREE, sigma, type);
+    const bsAtSl = bsPrice(spotStopLoss, strike, T, RISK_FREE, sigma, type);
+    const bsAtT1 = bsPrice(spotT1, strike, T, RISK_FREE, sigma, type);
+    const bsAtT2 = bsPrice(spotT2, strike, T, RISK_FREE, sigma, type);
+
+    const dropSl = Math.max(entry * 0.14, bsAtSpot - bsAtSl);
+    const gainT1 = Math.max(dropSl * 1.15, bsAtT1 - bsAtSpot);
+    const gainT2 = Math.max(gainT1 * 1.35, bsAtT2 - bsAtSpot);
+
+    let stopLoss = roundTick05(Math.max(entry * 0.45, entry - dropSl));
+    if (stopLoss >= entry) stopLoss = roundTick05(Math.max(0.05, entry * 0.8));
+    const target1 = roundTick05(entry + gainT1);
+    const target = roundTick05(entry + gainT2);
+
+    const risk = entry - stopLoss;
+    const reward = target - entry;
+    const rr = risk > 0 ? r2(reward / risk) : null;
+
+    const kEff = type === 'CE' ? strike + entry : strike - entry;
+    let pop = null;
+    if (kEff > 0) {
+      const d2 = (Math.log(spot / kEff) + (RISK_FREE - 0.5 * sigma * sigma) * T) / (sigma * Math.sqrt(T));
+      const p = type === 'CE' ? normCdf(d2) : 1 - normCdf(d2);
+      pop = Math.round(Math.max(0, Math.min(1, p)) * 1000) / 10;
+    }
+
+    const rrScore = rr != null ? Math.max(0, Math.min(1, rr / 2.2)) * 100 : 0;
+    const deltaFit = g.delta != null ? Math.max(0, 100 - (Math.abs(Math.abs(g.delta) - 0.5) / 0.5) * 100) : 50;
+    const rawScore = 0.42 * confScore + 0.18 * (pop ?? 45) + 0.20 * rrScore + 0.20 * deltaFit + (confluence.score || 0);
+    const aiScore = Math.max(30, Math.min(scoreCap, Math.round(rawScore)));
+    const tier = aiScore >= 85 ? 'ELITE' : aiScore >= 80 ? 'STRONG' : aiScore >= 65 ? 'ACTION' : 'WATCH';
+    const name = `${INDEX_NAMES[symbol] || symbol} ${expLbl || expiry} ${strike} ${type}`;
+
+    return {
+      kind: 'option-signal',
+      origin: 'trend-follow',
+      name,
+      symbol,
+      type,
+      strike,
+      direction: side,
+      expiry,
+      expiryLabel: expLbl,
+      dte,
+      entry,
+      target,
+      stopLoss,
+      ltp: r2(ltp),
+      delta: r2(g.delta),
+      theta: r2(g.theta),
+      iv: r1(ivPct),
+      lotSize,
+      perLotCost: Math.round(entry * lotSize),
+      perLotRisk: Math.round(risk * lotSize),
+      perLotReward: Math.round(reward * lotSize),
+      rr,
+      aiScore,
+      tier,
+      strongSignal: chainFresh && !confluence.opposed && (tier === 'ELITE' || tier === 'STRONG'),
+      signalLabel: `${tier} ${type} (${tf.verdict})`,
+      venue,
+      liveChain,
+      chainFresh,
+      chainAgeMs,
+      freshness,
+      scoreCap: scoreCap < 100 ? scoreCap : null,
+      tradingSymbol: ws?.tradingSymbol || null,
+      angelToken: ws?.token || null,
+      chainConfluence: {
+        aligned: confluence.aligned,
+        opposed: confluence.opposed,
+        pts: confluence.pts,
+        direction: confluence.direction,
+        score: confluence.score,
+        checks: confluence.checks,
+        warnings: confluence.warnings,
+      },
+      chainContext: desk.analytics ? {
+        spot: r2(spot),
+        pcr: r2(desk.analytics.pcr),
+        maxPain: desk.analytics.maxPain ?? null,
+        atmIV: r1(desk.analytics.atmIV),
+        ivPercentile: desk.analytics.ivPercentile ?? null,
+        oiLean: r2(desk.analytics.flow?.oiLean),
+        oiLeanRead: desk.analytics.flow?.oiLeanRead || null,
+        gammaFlip: desk.analytics.gex?.gammaFlip ?? null,
+        callWall: desk.analytics.gex?.callWall ?? null,
+        putWall: desk.analytics.gex?.putWall ?? null,
+      } : null,
+      pop,
+      breakeven: r1(type === 'CE' ? strike + entry : strike - entry),
+      expectedMovePct: spot > 0 ? r1((Math.abs(spotT1 - spot) / spot) * 100) : null,
+      strikeBias: bias,
+      trendTag: dir === 1 ? `▲ ${tf.verdict}` : `▼ ${tf.verdict}`,
+      exitPlan: {
+        t1: target1,
+        t1Note: 'book 50% · SL → breakeven',
+        t2: target,
+        t2Note: 'trail remainder via SuperTrend',
+        hardStop: stopLoss,
+        timeExit: '15:10 IST (expiry-day 14:30)',
+      },
+      consensus: {
+        side,
+        confidence: confScore,
+        grade: tier,
+        agreement: r2(stratAgree),
+      },
+      tradeable: tier !== 'WATCH',
+      basis: { target: 'supertrend-atr->bs-delta', stopLoss: 'supertrend-atr->bs-delta' },
+      indexLevels: { spot: r2(spot), target1: r2(spotT1), stopLoss: r2(spotStopLoss) },
+      source: desk.source,
+      note: `Real-time 5m/15m ${tf.verdict} (${marketLab.triggerName}) · SuperTrend SL ₹${r2(spotStopLoss)} -> Target ₹${r2(spotT2)}.`,
+    };
+  });
+}
+
+/**
  * Indian index option round-trip charges for BUY entry -> EXIT (NSE / BSE F&O).
- * Follows `market-lab-main/lab/report.py` cost_r discipline so micro-SL traps get caught.
  */
 export function computeOptionCostEstimate({ venue = 'NSE', entry = 100, target = 120, lotSize = 75, perLotRisk = 1000 }) {
   const e = Number(entry) || 0;
@@ -350,8 +957,8 @@ export function computeOptionCostEstimate({ venue = 'NSE', entry = 100, target =
   const qty = Math.max(1, Math.round(Number(lotSize) || 1));
   const buyVal = e * qty;
   const sellVal = ((e + t) / 2) * qty;
-  const brokerage = 40; // ₹20 buy + ₹20 sell (Dhan F&O flat)
-  const stt = sellVal * 0.001; // 0.1% on option sell leg (India statutory)
+  const brokerage = 40;
+  const stt = sellVal * 0.001;
   const exchRate = String(venue).toUpperCase() === 'BSE' ? 0.000325 : 0.0003503;
   const exchTxn = (buyVal + sellVal) * exchRate;
   const sebi = (buyVal + sellVal) * 0.000001;
@@ -369,21 +976,29 @@ export function computeOptionCostEstimate({ venue = 'NSE', entry = 100, target =
 }
 
 /**
- * Combines `optionsDesk` option card with Market-Lab intraday SMC/ORB structure + costR check.
+ * Scores an option candidate against Real-Time Dual Trend Follow + 25-Strategy Ensemble
+ * + SMC/ORB + Chain OI Confluence + AI Confirm + CostR reality.
  */
 export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   const sessionOpen = opts.sessionOpen ?? isNseMarketOpen();
   const istMin = opts.istMin ?? istMinutes();
-  const sideSign = card?.type === 'PE' ? -1 : 1; // CE = bullish index (+1), PE = bearish index (-1)
+  const sideSign = card?.type === 'PE' ? -1 : 1;
   const isExpiryDay = card?.dte === 0;
   const entryWindowOpen = sessionOpen && istMin >= 9 * 60 + 20 && istMin <= (isExpiryDay ? 14 * 60 + 15 : 15 * 60);
 
   const mlAvailable = !!marketLab?.available;
-  const mlAligned = mlAvailable && marketLab.dir === sideSign;
-  const mlOpposed = mlAvailable && marketLab.dir === -sideSign;
+  const tf = marketLab?.trendFollow || null;
+  const st5Dir = marketLab?.indicators?.superTrend5m?.dir ?? 0;
+  const st15Dir = marketLab?.indicators?.superTrend15m?.dir ?? 0;
+
+  const mlAligned = mlAvailable && (tf?.dir === sideSign || marketLab.dir === sideSign);
+  const mlOpposed = mlAvailable && (tf?.dir === -sideSign || marketLab.dir === -sideSign);
+  const dualTrendAligned = mlAvailable && st5Dir === sideSign && (st15Dir === 0 || st15Dir === sideSign);
+  const nonChopRegime = !tf?.isChop;
   const orbAligned = mlAvailable && ((sideSign === 1 && marketLab.orb15?.state === 'BULL') || (sideSign === -1 && marketLab.orb15?.state === 'BEAR'));
   const trendAligned = mlAvailable && ((sideSign === 1 && marketLab.trendI === 'BULL') || (sideSign === -1 && marketLab.trendI === 'BEAR'));
   const smc5Aligned = mlAvailable && (marketLab.structure5m?.lastEvent?.dir === sideSign || marketLab.smc5m?.dir === sideSign);
+  const stratAligned = Boolean(tf?.strategies5m?.dir === sideSign || tf?.strategies15m?.dir === sideSign);
 
   const cost = computeOptionCostEstimate({
     venue: card?.venue || (card?.symbol === 'SENSEX' ? 'BSE' : 'NSE'),
@@ -396,21 +1011,21 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   const baseScore = Number(card?.aiScore) || 50;
   let mlDelta = 0;
   if (mlAvailable) {
-    if (mlAligned && orbAligned && trendAligned) mlDelta = 5;
+    if (mlAligned && dualTrendAligned && (orbAligned || trendAligned)) mlDelta = 6;
+    else if (mlAligned && dualTrendAligned) mlDelta = 4;
     else if (mlAligned) mlDelta = 3;
-    else if (mlOpposed) mlDelta = -8;
-    else if (orbAligned || trendAligned) mlDelta = 1;
+    else if (mlOpposed) mlDelta = -10;
+    else if (orbAligned || trendAligned || stratAligned) mlDelta = 1;
+    if (tf?.isChop) mlDelta -= 6;
   }
 
   let fusedScore = Math.max(10, Math.min(98, Math.round(baseScore + mlDelta)));
-  // Preserve honesty ceiling: synthetic/model or stale chain CANNOT reach STRONG (>= 80)
   if (!card?.liveChain || !card?.chainFresh) {
-    const cap = Number(card?.scoreCap) || 74;
+    const cap = Number(card?.scoreCap) || MODEL_CHAIN_SCORE_CAP;
     fusedScore = Math.min(fusedScore, cap);
   }
-  if (!cost.costOk) {
-    fusedScore = Math.min(fusedScore, 76);
-  }
+  if (!cost.costOk) fusedScore = Math.min(fusedScore, 76);
+  if (tf?.isChop) fusedScore = Math.min(fusedScore, 74);
 
   let tier = 'WATCH';
   if (fusedScore >= 85 && card?.liveChain && card?.chainFresh) tier = 'ELITE';
@@ -420,7 +1035,10 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   const gates = {
     chainFresh: !!(card?.liveChain && card?.chainFresh),
     smcNotOpposed: !mlOpposed,
-    smcAligned: mlAligned || orbAligned || trendAligned || smc5Aligned,
+    smcAligned: mlAligned || orbAligned || trendAligned || smc5Aligned || dualTrendAligned,
+    dualTrendAligned: mlAvailable ? (dualTrendAligned || (st5Dir === sideSign && !mlOpposed)) : true,
+    nonChopRegime,
+    strategyAligned: stratAligned || !mlAvailable,
     chainFlowOk: !card?.chainConfluence?.opposed,
     aiConfirmOk: !card?.aiConflict,
     costOk: cost.costOk,
@@ -434,34 +1052,39 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     card?.tradeable &&
     gates.chainFresh &&
     gates.smcNotOpposed &&
+    gates.nonChopRegime &&
     gates.chainFlowOk &&
     gates.aiConfirmOk &&
     gates.costOk &&
     gates.rrOk
   );
 
-  // Market-Lab checks preview
   const marketLabReasons = [];
-  if (mlAligned) marketLabReasons.push(`Market-Lab aligned (${marketLab.triggerName})`);
-  else if (mlOpposed) marketLabReasons.push(`CONFLICT vs Market-Lab (${marketLab.triggerName})`);
-  else if (mlAvailable) marketLabReasons.push(`Market-Lab ${marketLab.triggerName}`);
-  if (orbAligned) marketLabReasons.push(`ORB15 ${marketLab.orb15?.state}`);
-  if (trendAligned) marketLabReasons.push(`Trend I ${marketLab.trendI}`);
+  if (tf?.verdict) marketLabReasons.push(`Trend: ${tf.verdict} (${tf.bullishPct}%B / ${tf.bearishPct}%S)`);
+  if (mlOpposed) marketLabReasons.push(`CONFLICT vs ${marketLab.triggerName}`);
+  else if (mlAligned && marketLab?.triggerName) marketLabReasons.push(`Trigger: ${marketLab.triggerName}`);
+  if (tf?.strategies5m?.topDrivers?.length) {
+    marketLabReasons.push(`Strategies: ${tf.strategies5m.topDrivers.slice(0, 2).map(d => d.name).join(' + ')}`);
+  }
   marketLabReasons.push(`Est cost ₹${cost.estCostPerLotINR}/lot (${cost.costR}R)`);
 
   return {
     ...card,
     exchangeSegment: card?.symbol === 'SENSEX' ? 'BSE_FNO' : 'NSE_FNO',
+    angelExchange: card?.symbol === 'SENSEX' ? 'BFO' : 'NFO',
     baseAiScore: card?.aiScore ?? null,
     fusedScore,
     tier,
     strongBoardQualified,
     marketLabAligned: mlAligned,
     marketLabOpposed: mlOpposed,
+    dualTrendAligned,
     orbAligned,
     trendAligned,
     smcAligned: smc5Aligned,
+    strategyAligned: stratAligned,
     marketLabTrigger: marketLab?.triggerName || null,
+    trendVerdict: tf?.verdict || null,
     marketLabReasons,
     costEstimate: cost,
     gates,
@@ -521,12 +1144,18 @@ function applyLiveAngelOverlay(payload) {
 }
 
 let _boardCache = { at: 0, promise: null, data: null };
-const BOARD_CACHE_MS = 12_000;
+function _boardCacheTtl() {
+  try {
+    return (isNseOpen() || isNseMarketOpen()) && angelFeedEnabled() ? 5_000 : 10_000;
+  } catch {
+    return 10_000;
+  }
+}
 
 export async function buildNseFnoBoard(deps, opts = {}) {
   const force = opts?.force === true;
   const now = Date.now();
-  if (!force && _boardCache.data && now - _boardCache.at < BOARD_CACHE_MS) {
+  if (!force && _boardCache.data && now - _boardCache.at < _boardCacheTtl()) {
     return applyLiveAngelOverlay(_boardCache.data);
   }
   if (!force && _boardCache.promise) return _boardCache.promise;
@@ -556,23 +1185,59 @@ export async function buildNseFnoBoard(deps, opts = {}) {
       const s5Bars = useAngel ? getAngelStitchedBars('SENSEX', 5, s5) : s5;
       const s15Bars = useAngel ? getAngelStitchedBars('SENSEX', 15, s15) : s15;
 
+      const nSpotLive = nSpotTick?.ltp ?? deskMap.NIFTY?.spot;
+      const sSpotLive = sSpotTick?.ltp ?? deskMap.SENSEX?.spot;
+
       const marketLabMap = {
-        NIFTY: computeMarketLabIndex('NIFTY', n5Bars, n15Bars, nSpotTick?.ltp ?? deskMap.NIFTY?.spot),
-        SENSEX: computeMarketLabIndex('SENSEX', s5Bars, s15Bars, sSpotTick?.ltp ?? deskMap.SENSEX?.spot),
+        NIFTY: computeMarketLabIndex('NIFTY', n5Bars, n15Bars, nSpotLive, deskMap.NIFTY),
+        SENSEX: computeMarketLabIndex('SENSEX', s5Bars, s15Bars, sSpotLive, deskMap.SENSEX),
       };
 
       const sessionOpen = isNseOpen() || isNseMarketOpen();
       const istMin = istMinutes();
       const today = istDayKey();
 
-      const rawCards = Array.isArray(optView?.cards) ? optView.cards : [];
-      // When Angel One WS is active, subscribe ATM +/- 6 weekly contracts for NIFTY (NFO) & SENSEX (BFO)
+      // Merge macro deep consensus cards + live real-time 5m/15m Trend-Follow synthesized cards
+      const baseCards = Array.isArray(optView?.cards) ? optView.cards : [];
+      const synthCards = [];
+      for (const sym of NSE_FNO_INDICES) {
+        const d = deskMap[sym];
+        const ml = marketLabMap[sym];
+        const sp = sym === 'NIFTY' ? nSpotLive : sSpotLive;
+        const tfDir = ml?.trendFollow?.dir || 0;
+        if (tfDir === 0) continue;
+        const wantType = tfDir === 1 ? 'CE' : 'PE';
+        const hasAligned = baseCards.some(c => c.symbol === sym && c.type === wantType);
+        if (!hasAligned) {
+          synthCards.push(...synthesizeTrendOptionCards(sym, d, ml, sp));
+        }
+      }
+
+      // Optional FreeLLMAPI confirm on newly synthesized live-chain cards
+      if (synthCards.length > 0) {
+        try {
+          const llmMod = await import('./optionsAiConfirm.js');
+          await llmMod.confirmOptionCards(synthCards);
+        } catch { /* non-fatal if FreeLLMAPI offline */ }
+      }
+
+      const byContractKey = new Map();
+      for (const c of [...baseCards, ...synthCards]) {
+        const key = `${c.symbol}|${c.expiry}|${Math.round(c.strike)}|${c.type}`;
+        const prev = byContractKey.get(key);
+        if (!prev || (c.aiScore || 0) > (prev.aiScore || 0)) {
+          byContractKey.set(key, c);
+        }
+      }
+      const rawCards = [...byContractKey.values()];
+
+      // Subscribe active weekly contracts to Angel One WS 2.0 when connected
       if (useAngel) {
         const toWatch = [];
         for (const sym of NSE_FNO_INDICES) {
           const d = deskMap[sym];
           const exp = d?.expiry || nextWeeklyExpiryFor(sym);
-          const sp = (sym === 'NIFTY' ? nSpotTick?.ltp : sSpotTick?.ltp) ?? d?.spot;
+          const sp = sym === 'NIFTY' ? nSpotLive : sSpotLive;
           if (exp && sp > 0) {
             const list = await getAngelWeeklyOptionContracts(sym, exp, sp, 6).catch(() => []);
             toWatch.push(...list);
@@ -594,6 +1259,9 @@ export async function buildNseFnoBoard(deps, opts = {}) {
       scored.sort((a, b) => {
         if (b.strongBoardQualified !== a.strongBoardQualified) {
           return Number(b.strongBoardQualified) - Number(a.strongBoardQualified);
+        }
+        if (Boolean(b.marketLabAligned) !== Boolean(a.marketLabAligned)) {
+          return Number(Boolean(b.marketLabAligned)) - Number(Boolean(a.marketLabAligned));
         }
         if ((b.fusedScore || 0) !== (a.fusedScore || 0)) {
           return (b.fusedScore || 0) - (a.fusedScore || 0);

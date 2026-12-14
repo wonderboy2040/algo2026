@@ -131,6 +131,7 @@ import {
 } from '../server/ai/angelOne.js';
 import {
   computeMarketLabIndex,
+  synthesizeTrendOptionCards,
   computeOptionCostEstimate,
   scoreFnoBoardCandidate,
 } from '../server/ai/nseFnoBoard.js';
@@ -455,5 +456,118 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     const blocked = await executeNseFnoOrder({}, { mode: 'live', candidateName: SAMPLE_LIVE_CARD.name, lots: 1, confirmPhrase: 'LIVE' });
     expect(blocked.ok).toBe(false);
     expect(blocked.error).toMatch(/Strong Board qualification required/);
+  });
+});
+
+function buildSidewaysChop5mCandles() {
+  const bars: { time: number; open: number; high: number; low: number; close: number; volume: number }[] = [];
+  const prevBase = Date.parse('2026-12-14T03:45:00Z');
+  for (let i = 0; i < 60; i++) {
+    const px = 24750 + (i % 2 === 0 ? 4 : -4);
+    bars.push({
+      time: prevBase + i * 5 * 60_000,
+      open: px - 1,
+      high: px + 4,
+      low: px - 4,
+      close: px,
+      volume: 1000,
+    });
+  }
+  const curBase = Date.parse('2026-12-15T03:45:00Z');
+  for (let i = 0; i < 40; i++) {
+    const px = 24750 + (i % 2 === 0 ? 3 : -3);
+    bars.push({
+      time: curBase + i * 5 * 60_000,
+      open: px,
+      high: px + 3,
+      low: px - 3,
+      close: px + (i % 4 === 0 ? 1 : -1),
+      volume: 1050,
+    });
+  }
+  return bars;
+}
+
+describe('v21.54 NSE F&O — Real-Time Trend-Follow Engine & Signal Synthesis', () => {
+  it('computeMarketLabIndex evaluates Bullish & Bearish SuperTrend, ADX, EMA, and 25-Strategy Ensemble', () => {
+    const bullMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+    expect(bullMl.available).toBe(true);
+    expect(bullMl.trendFollow?.available).toBe(true);
+    expect(bullMl.trendFollow?.dir).toBe(1);
+    expect(bullMl.trendFollow?.verdict).toMatch(/BULLISH/);
+    expect(bullMl.indicators?.superTrend5m?.dir).toBe(1);
+    expect((bullMl.trendFollow?.indicatorChecklist || []).length).toBeGreaterThanOrEqual(8);
+    expect(bullMl.trendFollow?.strategies5m?.votesFor).toBeGreaterThanOrEqual(0);
+
+    const bearMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: false }), [], 24535);
+    expect(bearMl.available).toBe(true);
+    expect(bearMl.trendFollow?.dir).toBe(-1);
+    expect(bearMl.trendFollow?.verdict).toMatch(/BEARISH/);
+    expect(bearMl.indicators?.superTrend5m?.dir).toBe(-1);
+    expect((bearMl.trendFollow?.bearishPct ?? 0)).toBeGreaterThan(bullMl.trendFollow?.bearishPct ?? 0);
+  });
+
+  it('detects sideways chop regime and blocks STRONG qualification during choppy markets', () => {
+    const chopMl = computeMarketLabIndex('NIFTY', buildSidewaysChop5mCandles(), [], 24750);
+    expect(chopMl.available).toBe(true);
+    expect(chopMl.trendFollow?.isChop).toBe(true);
+    expect(chopMl.trendFollow?.dir).toBe(0);
+
+    const blocked = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, chopMl, { sessionOpen: true, istMin: 615 });
+    expect(blocked.gates.nonChopRegime).toBe(false);
+    expect(blocked.strongBoardQualified).toBe(false);
+    expect(blocked.fusedScore).toBeLessThanOrEqual(74);
+  });
+
+  it('synthesizeTrendOptionCards generates ITM/ATM/OTM CE cards on live bullish desk and caps BS-model chain', () => {
+    const bullMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+    const liveDesk = {
+      ok: true,
+      source: 'nse',
+      venue: 'NSE',
+      expiry: '2026-12-15',
+      lotSize: 75,
+      spot: 24965,
+      chainFetchedAt: Date.now(),
+      analytics: { pcr: 1.24, atmIV: 13.5, maxPain: 24900, flow: { oiLean: 0.45, oiLeanRead: 'PUT WRITING' } },
+      rows: [
+        { strike: 24900, callLTP: 158, putLTP: 72, callIV: 13.4, putIV: 13.8, callOI: 120000, putOI: 260000 },
+        { strike: 24950, callLTP: 118, putLTP: 95, callIV: 13.5, putIV: 14.0, callOI: 160000, putOI: 220000 },
+        { strike: 25000, callLTP: 84, putLTP: 132, callIV: 13.6, putIV: 14.2, callOI: 210000, putOI: 175000 },
+      ],
+    };
+
+    const cards = synthesizeTrendOptionCards('NIFTY', liveDesk, bullMl, 24965);
+    expect(cards.length).toBe(3);
+    expect(cards.every(c => c.type === 'CE' && c.origin === 'trend-follow')).toBe(true);
+    for (const c of cards) {
+      expect(c.stopLoss).toBeLessThan(c.entry);
+      expect(c.target).toBeGreaterThan(c.entry);
+      expect(c.exitPlan?.t1).toBeGreaterThan(c.entry);
+      expect(c.rr ?? 0).toBeGreaterThan(0);
+    }
+
+    const modelCards = synthesizeTrendOptionCards('NIFTY', { ...liveDesk, source: 'bs-model-nifty', chainFetchedAt: undefined }, bullMl, 24965);
+    expect(modelCards.length).toBe(3);
+    expect(modelCards.every(c => c.aiScore <= 74 && c.strongSignal === false)).toBe(true);
+  });
+
+  it('patchLiveSpotIntoBars applies live intraday Spot to SuperTrend, dayHigh & ORB15 during session hours', () => {
+    vi.useFakeTimers();
+    try {
+      // Last bar of build5mSampleCandles is 07:00 UTC (12:30 IST); test at 12:33 IST
+      vi.setSystemTime(new Date('2026-12-15T07:03:00Z'));
+      const bars = build5mSampleCandles({ bull: true });
+      const baseMl = computeMarketLabIndex('NIFTY', bars, [], null);
+      const patchedMl = computeMarketLabIndex('NIFTY', bars, [], 25040);
+
+      expect(patchedMl.available).toBe(true);
+      expect(patchedMl.dayHigh).toBe(25040);
+      expect(patchedMl.dayHigh ?? 0).toBeGreaterThan(baseMl.dayHigh ?? 0);
+      expect(patchedMl.orb15?.state).toBe('BULL');
+      expect(patchedMl.trendFollow?.dir).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

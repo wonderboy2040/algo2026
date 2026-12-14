@@ -2320,6 +2320,7 @@ export interface MarketLabIndexSnapshot {
   pdlBreakdown?: boolean;
   vwap?: number | null;
   vwapMode?: 'VWAP' | 'TWAP' | string | null;
+  ema9?: number | null;
   ema21?: number | null;
   ema50?: number | null;
   trendI?: 'BULL' | 'BEAR' | 'NEUTRAL' | string | null;
@@ -2346,6 +2347,63 @@ export interface MarketLabIndexSnapshot {
   scorePoints?: number | null;
   triggerName?: string;
   checks?: string[];
+  indicators?: {
+    superTrend5m?: { dir: number; line: number; freshFlip: boolean } | null;
+    superTrend15m?: { dir: number; line: number; freshFlip: boolean } | null;
+    adx5m?: { adx: number; plusDI: number; minusDI: number } | null;
+    adx15m?: { adx: number; plusDI: number; minusDI: number } | null;
+    rsi5m?: number | null;
+    macd5m?: { macd: number; signal: number; hist: number; histSlope: number } | null;
+    stoch5m?: { k: number; d: number } | null;
+    bollinger5m?: { upper: number; mid: number; lower: number; percentB: number; widthPct: number } | null;
+    efficiencyRatio5m?: number | null;
+    atr5m?: number | null;
+    atr15m?: number | null;
+    patterns5m?: { name: string; bias: number }[];
+    fibo5m?: { swingHigh: number; swingLow: number; inGoldenPocket: boolean; direction: string } | null;
+  };
+  trendFollow?: {
+    available: boolean;
+    dir: number;
+    verdict: string;
+    tradeBias: string;
+    netScore: number;
+    bullishPct: number;
+    bearishPct: number;
+    regimeLabel: string;
+    isChop: boolean;
+    isSqueezeBreakout?: boolean;
+    indicatorChecklist: {
+      id: string;
+      name: string;
+      tf: string;
+      state: 'BULL' | 'BEAR' | 'NEUTRAL' | string;
+      value: string;
+      weight: number;
+      detail: string;
+    }[];
+    strategies5m?: {
+      dir: number;
+      confidence: number | null;
+      agreement: number | null;
+      regime: string;
+      readyCount: number;
+      votesFor: number;
+      votesAgainst: number;
+      topDrivers: { id: string; name: string; dir: number; strength: number }[];
+    } | null;
+    strategies15m?: {
+      dir: number;
+      confidence: number | null;
+      agreement: number | null;
+      regime: string;
+      readyCount: number;
+      votesFor: number;
+      votesAgainst: number;
+      topDrivers: { id: string; name: string; dir: number; strength: number }[];
+    } | null;
+    chainFlow?: { pts: number; direction: string; why: string[] } | null;
+  };
 }
 
 export interface AngelOneStatus {
@@ -2422,6 +2480,7 @@ export interface NseFnoIndexSummary {
 }
 
 export interface NseFnoBoardCandidate extends OptionSignalCard {
+  origin?: 'trend-follow' | string;
   exchangeSegment?: 'NSE_FNO' | 'BSE_FNO' | string;
   angelExchange?: 'NFO' | 'BFO' | string;
   tradingSymbol?: string | null;
@@ -2433,10 +2492,13 @@ export interface NseFnoBoardCandidate extends OptionSignalCard {
   strongBoardQualified: boolean;
   marketLabAligned?: boolean;
   marketLabOpposed?: boolean;
+  dualTrendAligned?: boolean;
   orbAligned?: boolean;
   trendAligned?: boolean;
   smcAligned?: boolean;
+  strategyAligned?: boolean;
   marketLabTrigger?: string | null;
+  trendVerdict?: string | null;
   marketLabReasons?: string[];
   costEstimate?: {
     estCostPerLotINR: number;
@@ -2448,6 +2510,9 @@ export interface NseFnoBoardCandidate extends OptionSignalCard {
     chainFresh: boolean;
     smcNotOpposed: boolean;
     smcAligned: boolean;
+    dualTrendAligned?: boolean;
+    nonChopRegime?: boolean;
+    strategyAligned?: boolean;
     chainFlowOk: boolean;
     aiConfirmOk: boolean;
     costOk: boolean;

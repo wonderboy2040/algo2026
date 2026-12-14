@@ -1,16 +1,21 @@
 // ============================================================
-// src/components/tabs/NseFnoTab.tsx — v21.53 ANGEL ONE NSE F&O TAB
+// src/components/tabs/NseFnoTab.tsx — v21.54 ANGEL ONE NSE F&O TAB
 // ------------------------------------------------------------
-// Real-time tick-by-tick NIFTY (Tue / NFO) & SENSEX (Thu / BFO)
-// Weekly Expiry Strong Trade Board powered by Angel One SmartAPI
-// WebSocket 2.0 (250ms SSE stream, 1m/5m/15m live bar stitching)
-// + SmartAPI F&O Auto Live & Paper Trades modes.
+// Upgraded Weekly Expiry (NIFTY Tue / NFO & SENSEX Thu / BFO)
+// Institutional Trend-Following & Option Signals Desk:
+//   • Real-Time Bullish / Bearish Indicator Matrix (SuperTrend
+//     5m & 15m, ADX/+DI/-DI, EMA 9/21/50 Ribbon, VWAP/TWAP,
+//     RSI & MACD Slope, ORB15, 5m/15m SMC BOS/CHoCH/Sweeps,
+//     25-Strategy Ensemble, Chain OI/PCR/GEX)
+//   • Live Angel One WebSocket 2.0 250ms Tick Stream
+//   • Strong Trade Board with multi-gate verification + 1-click
+//     Auto Live (Angel One NFO/BFO) and Paper Trades execution
 // ============================================================
 
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   RefreshCw, Zap, FlaskConical, ShieldCheck, AlertTriangle,
-  TrendingUp, TrendingDown, Activity, ChevronDown, ChevronUp, Wifi,
+  TrendingUp, TrendingDown, Activity, ChevronDown, ChevronUp, Wifi, Gauge,
 } from 'lucide-react';
 import { apiFetch, getProxyBase, getSessionToken } from '../../utils/api';
 import { AngelOnePanel } from '../aitrading/AngelOnePanel';
@@ -91,6 +96,7 @@ const IndexStructureCard = memo(function IndexStructureCard({
   liveSpotTick: AngelLiveTick | null;
 }) {
   const ml = idx.marketLab;
+  const tf = ml?.trendFollow;
   const spot = liveSpotTick?.ltp && liveSpotTick.ltp > 0 ? liveSpotTick.ltp : idx.spot;
   const pct = liveSpotTick && Number.isFinite(liveSpotTick.change) && liveSpotTick.change !== 0
     ? liveSpotTick.change
@@ -98,14 +104,33 @@ const IndexStructureCard = memo(function IndexStructureCard({
   const isUp = (pct ?? 0) >= 0;
   const isWsTick = !!(liveSpotTick && liveSpotTick.ltp > 0) || idx.spotSource === 'angel-ws';
 
+  // Live spot delta evaluation against SuperTrend / VWAP / ORB15 between full board scans
+  const st5Line = ml?.indicators?.superTrend5m?.line ?? null;
+  const liveVsVwap = spot != null && ml?.vwap != null ? (spot >= ml.vwap ? 'BULL' : 'BEAR') : null;
+  const liveVsSt5 = spot != null && st5Line != null ? (spot >= st5Line ? 'BULL' : 'BEAR') : null;
+  const liveVsOrb = spot != null && ml?.orb15?.hi != null && ml?.orb15?.lo != null
+    ? (spot > ml.orb15.hi ? 'BULL' : spot < ml.orb15.lo ? 'BEAR' : 'INSIDE')
+    : null;
+
   const chainBadgeCls = idx.liveChain && idx.chainFresh
     ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
     : idx.liveChain
       ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
       : 'bg-slate-700/40 text-amber-300 border-amber-500/25';
 
+  const tfDir = tf?.dir ?? ml?.dir ?? 0;
+  const verdictCls = tfDir > 0
+    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+    : tfDir < 0
+      ? 'bg-red-500/20 text-red-200 border-red-400/50'
+      : 'bg-amber-500/15 text-amber-200 border-amber-400/35';
+
+  const bullPct = tf?.bullishPct ?? 50;
+  const bearPct = tf?.bearishPct ?? 50;
+
   return (
     <div className="quantum-panel rounded-2xl p-4 space-y-3 border border-white/10">
+      {/* Header Row */}
       <div className="flex items-start justify-between gap-2 flex-wrap">
         <div>
           <div className="flex items-center gap-2 flex-wrap">
@@ -145,52 +170,98 @@ const IndexStructureCard = memo(function IndexStructureCard({
         </span>
       </div>
 
-      {/* Market-Lab Intraday Structure Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
-        <div className="bg-black/30 rounded-xl px-2.5 py-1.5">
-          <div className="text-[9px] text-slate-500 font-bold">ORB 15m</div>
-          <div className={`font-black ${ml?.orb15?.state === 'BULL' ? 'text-emerald-300' : ml?.orb15?.state === 'BEAR' ? 'text-red-300' : 'text-slate-300'}`}>
-            {ml?.orb15?.state || '—'}
+      {/* Real-Time Trend-Follow Verdict + Bull vs Bear Meter */}
+      <div className="bg-black/35 rounded-xl p-3 border border-white/10 space-y-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Gauge className="w-4 h-4 text-cyan-400" />
+            <span className="text-[11px] font-black tracking-wide text-slate-200 uppercase">REALTIME TREND FOLLOW</span>
+            {tf?.regimeLabel && (
+              <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-black border ${
+                tf.isChop
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  : 'bg-cyan-500/10 text-cyan-300 border-cyan-500/25'
+              }`}>
+                {tf.regimeLabel}
+              </span>
+            )}
           </div>
-          {ml?.orb15?.lo != null && ml?.orb15?.hi != null && (
-            <div className="text-[9px] text-slate-500">{fmtNum(ml.orb15.lo, 0)}–{fmtNum(ml.orb15.hi, 0)}</div>
+          <span className={`px-2.5 py-0.5 rounded-lg text-[11px] font-mono font-black border ${verdictCls}`}>
+            {tfDir > 0 ? '▲ ' : tfDir < 0 ? '▼ ' : '◆ '}
+            {tf?.verdict || (ml?.dir > 0 ? 'BULLISH' : ml?.dir < 0 ? 'BEARISH' : 'NEUTRAL')}
+            {tf?.tradeBias ? ` · ${tf.tradeBias}` : ''}
+          </span>
+        </div>
+
+        {/* Bullish vs Bearish Tug-of-War Bar */}
+        <div className="space-y-1">
+          <div className="flex justify-between text-[10px] font-mono font-bold">
+            <span className="text-emerald-300">BULLISH {bullPct}%</span>
+            <span className="text-slate-400">Net {tf?.netScore != null ? (tf.netScore >= 0 ? `+${tf.netScore}` : tf.netScore) : '0'}</span>
+            <span className="text-red-300">BEARISH {bearPct}%</span>
+          </div>
+          <div className="flex h-2 rounded-full overflow-hidden bg-slate-800/80 border border-white/10">
+            <div className="bg-emerald-500/85 transition-all duration-300" style={{ width: `${bullPct}%` }} />
+            <div className="bg-slate-600/40 flex-1" />
+            <div className="bg-red-500/85 transition-all duration-300" style={{ width: `${bearPct}%` }} />
+          </div>
+        </div>
+
+        {/* Live Spot Alignment Strip (instant check per tick) */}
+        <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono pt-0.5">
+          <span className="text-slate-500">Live Tick vs:</span>
+          {liveVsSt5 && (
+            <span className={`px-1.5 py-0.5 rounded border ${liveVsSt5 === 'BULL' ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : 'bg-red-500/10 text-red-300 border-red-500/25'}`}>
+              ST(5m) {liveVsSt5} ({fmtNum(st5Line, 0)})
+            </span>
           )}
-        </div>
-        <div className="bg-black/30 rounded-xl px-2.5 py-1.5">
-          <div className="text-[9px] text-slate-500 font-bold">TREND I ({ml?.vwapMode || 'VWAP'})</div>
-          <div className={`font-black ${ml?.trendI === 'BULL' ? 'text-emerald-300' : ml?.trendI === 'BEAR' ? 'text-red-300' : 'text-slate-300'}`}>
-            {ml?.trendI || '—'}
-          </div>
-          <div className="text-[9px] text-slate-500">{ml?.vwap != null ? fmtNum(ml.vwap, 0) : '—'}</div>
-        </div>
-        <div className="bg-black/30 rounded-xl px-2.5 py-1.5">
-          <div className="text-[9px] text-slate-500 font-bold">5m / 15m SMC</div>
-          <div className={`font-black ${ml?.dir > 0 ? 'text-emerald-300' : ml?.dir < 0 ? 'text-red-300' : 'text-slate-300'}`}>
-            {ml?.structure5m?.lastEvent
-              ? `5m ${ml.structure5m.lastEvent.type} ${ml.structure5m.lastEvent.dir > 0 ? '▲' : '▼'}`
-              : 'Range'}
-          </div>
-          <div className="text-[9px] text-slate-500 truncate">
-            {ml?.structure15m?.lastEvent
-              ? `15m ${ml.structure15m.lastEvent.type} ${ml.structure15m.lastEvent.dir > 0 ? '▲' : '▼'}`
-              : '15m neutral'}
-          </div>
-        </div>
-        <div className="bg-black/30 rounded-xl px-2.5 py-1.5">
-          <div className="text-[9px] text-slate-500 font-bold">PDH / PDL</div>
-          <div className="text-slate-200 font-bold text-[10px]">
-            {ml?.pdh != null ? fmtNum(ml.pdh, 0) : '—'} / {ml?.pdl != null ? fmtNum(ml.pdl, 0) : '—'}
-          </div>
-          <div className="text-[9px] text-cyan-300 truncate">
-            {ml?.pdlSwept ? 'PDL SWEPT ▲' : ml?.pdhSwept ? 'PDH SWEPT ▼' : ml?.pdhBreakout ? 'Above PDH' : ml?.pdlBreakdown ? 'Below PDL' : 'Inside'}
-          </div>
+          {liveVsVwap && (
+            <span className={`px-1.5 py-0.5 rounded border ${liveVsVwap === 'BULL' ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : 'bg-red-500/10 text-red-300 border-red-500/25'}`}>
+              {ml?.vwapMode || 'VWAP'} {liveVsVwap} ({fmtNum(ml?.vwap, 0)})
+            </span>
+          )}
+          {liveVsOrb && (
+            <span className={`px-1.5 py-0.5 rounded border ${liveVsOrb === 'BULL' ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : liveVsOrb === 'BEAR' ? 'bg-red-500/10 text-red-300 border-red-500/25' : 'bg-slate-700/40 text-slate-300 border-white/10'}`}>
+              ORB15 {liveVsOrb}
+            </span>
+          )}
+          {ml?.indicators?.efficiencyRatio5m != null && (
+            <span className="text-slate-400">ER {ml.indicators.efficiencyRatio5m}</span>
+          )}
         </div>
       </div>
 
-      {/* Option Chain & GEX Metrics */}
-      <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 text-[11px] font-mono pt-1 border-t border-white/5">
+      {/* Live 10-Check Institutional Indicator Checklist Grid */}
+      {(tf?.indicatorChecklist?.length || 0) > 0 && (
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[10px] font-mono">
+          {tf!.indicatorChecklist.map(ind => {
+            const cls = ind.state === 'BULL'
+              ? 'border-emerald-500/30 bg-emerald-500/[0.06] text-emerald-200'
+              : ind.state === 'BEAR'
+                ? 'border-red-500/30 bg-red-500/[0.06] text-red-200'
+                : 'border-white/10 bg-black/30 text-slate-300';
+            const badgeCls = ind.state === 'BULL'
+              ? 'text-emerald-400'
+              : ind.state === 'BEAR'
+                ? 'text-red-400'
+                : 'text-slate-400';
+            return (
+              <div key={ind.id} title={ind.detail} className={`rounded-xl px-2 py-1.5 border ${cls}`}>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[9px] text-slate-400 truncate">{ind.name}</span>
+                  <span className={`text-[8px] font-black shrink-0 ${badgeCls}`}>{ind.tf}</span>
+                </div>
+                <div className="font-black text-[10px] truncate mt-0.5">{ind.value}</div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Active 25-Strategy Drivers + Option Chain Levels */}
+      <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-[11px] font-mono pt-1 border-t border-white/5">
         <div>
-          <span className="text-[9px] text-slate-500 block">PCR</span>
+          <span className="text-[9px] text-slate-500 block">PCR / OI</span>
           <span className={`font-bold ${(idx.pcr ?? 1) >= 1.1 ? 'text-emerald-300' : (idx.pcr ?? 1) <= 0.8 ? 'text-red-300' : 'text-slate-200'}`}>
             {idx.pcr != null ? idx.pcr.toFixed(2) : '—'}
           </span>
@@ -208,19 +279,29 @@ const IndexStructureCard = memo(function IndexStructureCard({
           <span className="font-bold text-red-300">{idx.callWall != null ? fmtNum(idx.callWall, 0) : '—'}</span>
         </div>
         <div>
+          <span className="text-[9px] text-slate-500 block">PDH / PDL</span>
+          <span className="font-bold text-slate-200">{ml?.pdh != null ? fmtNum(ml.pdh, 0) : '—'}/{ml?.pdl != null ? fmtNum(ml.pdl, 0) : '—'}</span>
+        </div>
+        <div>
           <span className="text-[9px] text-slate-500 block">GAMMA FLIP</span>
           <span className="font-bold text-cyan-300">{idx.gammaFlip != null ? fmtNum(idx.gammaFlip, 0) : '—'}</span>
         </div>
       </div>
 
-      {ml?.triggerName && (
-        <div className="text-[11px] font-mono bg-white/[0.03] rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
-          <span className="text-slate-400">Market-Lab Trigger: <b className="text-slate-100">{ml.triggerName}</b></span>
-          <span className={`text-[10px] font-black px-1.5 py-0.5 rounded ${
-            ml.dir > 0 ? 'bg-emerald-500/15 text-emerald-300' : ml.dir < 0 ? 'bg-red-500/15 text-red-300' : 'bg-slate-700/50 text-slate-400'
-          }`}>
-            {ml.dir > 0 ? 'BULL BIAS' : ml.dir < 0 ? 'BEAR BIAS' : 'NEUTRAL'}
+      {/* Strategy Playbook Summary Footer */}
+      {(tf?.strategies5m?.topDrivers?.length || ml?.triggerName) && (
+        <div className="text-[10px] font-mono bg-white/[0.03] rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 flex-wrap">
+          <span className="text-slate-400">
+            <b className="text-slate-200">{ml?.triggerName || 'Setup'}</b>
+            {tf?.strategies5m?.topDrivers?.length ? (
+              <> · 5m Playbook: <span className="text-cyan-300">{tf.strategies5m.topDrivers.slice(0, 3).map(d => d.name).join(', ')}</span></>
+            ) : null}
           </span>
+          {tf?.strategies5m && (
+            <span className="text-[9px] text-slate-400">
+              {tf.strategies5m.votesFor}✓ / {tf.strategies5m.votesAgainst}✕ ({Math.round((tf.strategies5m.agreement ?? 0) * 100)}% fit)
+            </span>
+          )}
         </div>
       )}
     </div>
@@ -267,7 +348,9 @@ const StrongTradeCard = memo(function StrongTradeCard({
     <div className={`quantum-panel rounded-2xl p-4 space-y-3 border transition-colors ${
       card.strongBoardQualified
         ? 'border-emerald-500/45 shadow-[0_0_24px_rgba(16,185,129,0.08)]'
-        : 'border-white/10'
+        : card.marketLabAligned
+          ? 'border-cyan-500/30'
+          : 'border-white/10'
     }`}>
       <div className="flex items-start justify-between gap-2 flex-wrap">
         <div>
@@ -276,7 +359,7 @@ const StrongTradeCard = memo(function StrongTradeCard({
               isCe ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-red-500/15 text-red-300 border-red-500/30'
             }`}>
               {isCe ? <TrendingUp className="w-3 h-3 inline mr-1" /> : <TrendingDown className="w-3 h-3 inline mr-1" />}
-              {card.symbol} {card.type}
+              {card.symbol} {card.type} ({isCe ? 'BULLISH' : 'BEARISH'})
             </span>
             <span className="text-sm font-black text-white font-mono">{card.name}</span>
             <span className={`px-2 py-0.5 rounded-md text-[10px] font-black font-mono border ${tierColor}`}>
@@ -287,6 +370,11 @@ const StrongTradeCard = memo(function StrongTradeCard({
                 STRONG TRADE
               </span>
             )}
+            {card.origin === 'trend-follow' && (
+              <span className="px-2 py-0.5 rounded-md text-[9px] font-mono font-black bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                5m/15m TREND FOLLOW
+              </span>
+            )}
           </div>
           <div className="text-[11px] font-mono text-slate-400 mt-1 flex items-center gap-3 flex-wrap">
             <span>{card.angelExchange || (card.symbol === 'SENSEX' ? 'BFO' : 'NFO')}{card.tradingSymbol ? ` (${card.tradingSymbol})` : ''}</span>
@@ -294,6 +382,7 @@ const StrongTradeCard = memo(function StrongTradeCard({
             <span>Expiry: <b className={card.dte === 0 ? 'text-amber-300' : 'text-slate-200'}>{card.expiryLabel || card.expiry} ({card.dte === 0 ? 'EXPIRY DAY' : `${card.dte} DTE`})</b></span>
             {card.pop != null && <span>POP <b className="text-cyan-300">{card.pop}%</b></span>}
             {card.delta != null && <span>Δ {card.delta}</span>}
+            {card.indexLevels?.stopLoss != null && <span>Spot SL <b className="text-slate-300">{fmtNum(card.indexLevels.stopLoss, 0)}</b></span>}
           </div>
         </div>
         <div className="text-right font-mono">
@@ -332,10 +421,13 @@ const StrongTradeCard = memo(function StrongTradeCard({
         </div>
       </div>
 
+      {/* Institutional Gate Checklist */}
       <div className="flex flex-wrap gap-1.5">
         <GatePill ok={card.gates.chainFresh} label={card.gates.chainFresh ? 'Live Chain Fresh' : `Model/Stale (${card.source})`} />
-        <GatePill ok={card.gates.smcNotOpposed && card.gates.smcAligned} label={card.marketLabTrigger || 'Market-Lab SMC'} detail={(card.marketLabReasons || []).join(' · ')} />
-        <GatePill ok={card.gates.chainFlowOk} label={`Chain Flow (${card.chainConfluence?.direction || 'FLAT'})`} />
+        <GatePill ok={card.gates.dualTrendAligned !== false && card.gates.smcNotOpposed} label={card.trendVerdict || card.marketLabTrigger || '5m/15m Trend'} detail={(card.marketLabReasons || []).join(' · ')} />
+        <GatePill ok={card.gates.nonChopRegime !== false} label={card.gates.nonChopRegime !== false ? 'Trending Regime' : 'Choppy Filter'} />
+        <GatePill ok={card.gates.strategyAligned !== false} label={card.gates.strategyAligned !== false ? '25-Strat Fit' : 'Strat Diverge'} />
+        <GatePill ok={card.gates.chainFlowOk} label={`Chain OI (${card.chainConfluence?.direction || 'FLAT'})`} />
         <GatePill
           ok={card.gates.aiConfirmOk}
           label={`AI: ${card.aiConfirm?.verdict || 'PENDING'}`}
@@ -343,7 +435,7 @@ const StrongTradeCard = memo(function StrongTradeCard({
         />
         <GatePill
           ok={card.gates.costOk}
-          label={`Cost ${card.costEstimate?.costR ?? '—'}R (${fmtInr(card.costEstimate?.estCostPerLotINR, 0)}/lot)`}
+          label={`Cost ${card.costEstimate?.costR ?? '—'}R`}
         />
         <GatePill ok={card.gates.entryWindowOpen} label={card.gates.entryWindowOpen ? 'Session Active' : 'Session Closed'} />
       </div>
@@ -356,7 +448,7 @@ const StrongTradeCard = memo(function StrongTradeCard({
 
       <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-white/5">
         <div className="text-[10px] font-mono text-slate-400">
-          {card.marketLabReasons?.slice(0, 2).join(' · ') || card.note}
+          {card.marketLabReasons?.slice(0, 3).join(' · ') || card.note}
         </div>
         <div className="flex items-center gap-2 ml-auto">
           <button
@@ -398,7 +490,7 @@ export function NseFnoTab() {
   const [refreshing, setRefreshing] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
-  const [filterMode, setFilterMode] = useState<'ALL' | 'STRONG' | 'NIFTY' | 'SENSEX'>('ALL');
+  const [filterMode, setFilterMode] = useState<'ALL' | 'STRONG' | 'CE' | 'PE' | 'NIFTY' | 'SENSEX'>('ALL');
   const [livePhrase, setLivePhrase] = useState('');
   const [showLiveModal, setShowLiveModal] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
@@ -437,7 +529,7 @@ export function NseFnoTab() {
         if (aJson?.ok) setAngelStatus(aJson);
       }
     } catch {
-      /* retain previous state on network blip */
+      /* retain previous state */
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -453,7 +545,7 @@ export function NseFnoTab() {
 
   useEffect(() => {
     loadAll(false);
-    const id = setInterval(() => loadAll(false), 20_000);
+    const id = setInterval(() => loadAll(false), 10_000);
     return () => clearInterval(id);
   }, [loadAll]);
 
@@ -474,7 +566,7 @@ export function NseFnoTab() {
         setSseConnected(true);
         if (d.angel) setAngelStatus(d.angel);
         if (d.ticks) setLiveTicks(prev => ({ ...prev, ...d.ticks }));
-      } catch { /* ignore parse blip */ }
+      } catch { /* ignore */ }
     };
 
     const onTick = (ev: MessageEvent) => {
@@ -694,10 +786,18 @@ export function NseFnoTab() {
   const visibleTrades = useMemo(() => {
     const list = board?.trades || [];
     if (filterMode === 'STRONG') return list.filter(t => t.strongBoardQualified);
+    if (filterMode === 'CE') return list.filter(t => t.type === 'CE');
+    if (filterMode === 'PE') return list.filter(t => t.type === 'PE');
     if (filterMode === 'NIFTY') return list.filter(t => t.symbol === 'NIFTY');
     if (filterMode === 'SENSEX') return list.filter(t => t.symbol === 'SENSEX');
     return list;
   }, [board, filterMode]);
+
+  const bothChop = useMemo(() => {
+    const nTf = board?.indices?.NIFTY?.marketLab?.trendFollow;
+    const sTf = board?.indices?.SENSEX?.marketLab?.trendFollow;
+    return Boolean(nTf?.available && sTf?.available && nTf.dir === 0 && sTf.dir === 0);
+  }, [board]);
 
   const liveOpen = status?.liveOpen || [];
   const paperOpen = status?.paperOpen || [];
@@ -709,7 +809,7 @@ export function NseFnoTab() {
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-base font-black text-white tracking-tight">🇮🇳 NSE &amp; BSE F&amp;O — WEEKLY EXPIRY STRONG TRADE BOARD</span>
+              <span className="text-base font-black text-white tracking-tight">🇮🇳 NSE &amp; BSE F&amp;O — WEEKLY TREND-FOLLOW &amp; STRONG BOARD</span>
               <span className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-black border ${
                 board?.sessionOpen ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35' : 'bg-slate-700/40 text-slate-300 border-white/10'
               }`}>
@@ -736,7 +836,7 @@ export function NseFnoTab() {
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-1 font-mono">
-              NIFTY Weekly Tuesday (NFO) · SENSEX Weekly Thursday (BFO) · Angel One SmartAPI WS 2.0 Tick-by-Tick + Market-Lab SMC/ORB15 + FreeLLMAPI
+              NIFTY Tue (NFO) · SENSEX Thu (BFO) · SuperTrend 5m/15m + ADX/DI + EMA 9/21/50 + VWAP + ORB15 + SMC + 25-Strategy Engine + Chain OI
             </p>
           </div>
 
@@ -836,7 +936,7 @@ export function NseFnoTab() {
               ARM AUTO LIVE NSE/BSE F&amp;O EXECUTION (REAL CAPITAL VIA ANGEL ONE SMARTAPI)
             </div>
             <p className="text-[11px] text-slate-300 font-mono">
-              Live mode sirf STRONG TRADE qualified (score ≥ 80 + fresh live NSE/BSE chain + Cost OK + non-conflicting SMC &amp; AI) setups par NFO/BFO real orders dalta hai. Type <b className="text-white">LIVE</b> below:
+              Live mode sirf STRONG TRADE qualified (score ≥ 80 + fresh live NSE/BSE chain + Cost OK + non-conflicting Trend &amp; AI) setups par NFO/BFO real orders dalta hai. Type <b className="text-white">LIVE</b> below:
             </p>
             <div className="flex items-center gap-2 flex-wrap">
               <input
@@ -952,7 +1052,7 @@ export function NseFnoTab() {
         onRefresh={() => loadAll(true)}
       />
 
-      {/* NIFTY & SENSEX Live Structure + Option Chain Cards */}
+      {/* NIFTY & SENSEX Real-Time Trend-Follow & Indicator Cards */}
       <div className="grid lg:grid-cols-2 gap-4">
         {board?.indices?.NIFTY && <IndexStructureCard idx={board.indices.NIFTY} liveSpotTick={liveTicks.NIFTY || null} />}
         {board?.indices?.SENSEX && <IndexStructureCard idx={board.indices.SENSEX} liveSpotTick={liveTicks.SENSEX || null} />}
@@ -967,8 +1067,8 @@ export function NseFnoTab() {
               STRONG TRADE BOARD ({board?.strongCount ?? 0} Strong / {board?.trades?.length ?? 0} Total)
             </h2>
           </div>
-          <div className="flex items-center gap-1.5 text-[11px] font-mono">
-            {(['ALL', 'STRONG', 'NIFTY', 'SENSEX'] as const).map(f => (
+          <div className="flex items-center gap-1.5 text-[11px] font-mono flex-wrap">
+            {(['ALL', 'STRONG', 'CE', 'PE', 'NIFTY', 'SENSEX'] as const).map(f => (
               <button
                 key={f}
                 onClick={() => setFilterMode(f)}
@@ -984,15 +1084,22 @@ export function NseFnoTab() {
           </div>
         </div>
 
+        {bothChop && (
+          <div className="quantum-panel rounded-2xl px-4 py-3 border border-amber-500/35 bg-amber-500/[0.06] text-xs font-mono text-amber-200 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>Market abhi SIDEWAYS / CHOP regime me hai — jab tak SuperTrend 5m/15m + ADX directional breakout nahi deta, Option Buying se bachein (theta decay risk high).</span>
+          </div>
+        )}
+
         {loading && !board && (
           <div className="quantum-panel rounded-2xl p-8 text-center text-xs font-mono text-slate-400">
-            Scanning NIFTY &amp; SENSEX 5m/15m SMC + Option Chains + FreeLLMAPI...
+            Scanning NIFTY &amp; SENSEX 5m/15m SuperTrend, ADX, EMA, SMC + 25-Strategy Playbook + Option Chains...
           </div>
         )}
 
         {!loading && visibleTrades.length === 0 && (
           <div className="quantum-panel rounded-2xl p-6 text-center text-xs font-mono text-slate-400">
-            No {filterMode === 'STRONG' ? 'STRONG-qualified ' : ''}weekly NIFTY / SENSEX setups right now. Click Rescan or switch filter to ALL.
+            No {filterMode !== 'ALL' ? `${filterMode} ` : ''}weekly NIFTY / SENSEX setups right now (Market {bothChop ? 'in Sideways Chop — protect capital' : 'waiting clear trend break'}). Click Rescan or switch filter to ALL.
           </div>
         )}
 
