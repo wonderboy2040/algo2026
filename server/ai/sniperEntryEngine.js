@@ -121,6 +121,7 @@ async function _sniperTick({ symbol, market, ltp, ts } = {}) {
       const aiScore = Number(sig.super?.aiScore ?? sig.superIntel?.aiScore ?? 0);
       if (aiScore < minScore) continue;
       if (!sig.autoTrade?.eligible) continue;
+      if (sig.trendFollowConflict || sig.trendFollow?.isChop || sig.trendFollow?.entryTiming?.isLateOrExhausted) continue;
       const act = sig.action || {};
       const entry = Number(act.entry), sl = Number(act.stopLoss);
       const t1 = Number(act.target1);
@@ -162,7 +163,7 @@ async function _sniperTick({ symbol, market, ltp, ts } = {}) {
 
   const patient = patientEntryEnabled(cfg);
   const entryMode = classifyEntry({ ltp, entry: pick.entry, atr });
-  const useLimit = patient && (entryMode === 'EXTENDED' || entryMode === 'AT_ANCHOR');
+  const useLimit = patient && (entryMode === 'extended' || entryMode === 'at-anchor');
 
   if (!inZone && !useLimit) return;
 

@@ -1021,6 +1021,21 @@ export interface CryptoTrendFollowCheck {
   detail?: string;
 }
 
+export interface CryptoEntryTimingView {
+  action: 'ENTER_NOW' | 'PULLBACK_READY' | 'WAIT_PULLBACK' | 'LATE_EXHAUSTED' | 'CONFLICT' | 'NO_TRADE' | string;
+  badge: string;
+  headline: string;
+  ruleText: string;
+  allowAutoEntry: boolean;
+  isLateOrExhausted: boolean;
+  barsInDirection?: number;
+  distEma21Atr?: number | null;
+  distVwapAtr?: number | null;
+  idealZoneLow?: number | null;
+  idealZoneHigh?: number | null;
+  exhaustionReasons?: string[];
+}
+
 export interface CryptoTrendFollowView {
   symbol?: string | null;
   available: boolean;
@@ -1036,6 +1051,7 @@ export interface CryptoTrendFollowView {
   squeezeOn?: boolean;
   squeezeFired?: boolean;
   efficiencyRatio?: number | null;
+  entryTiming?: CryptoEntryTimingView | null;
   levels?: {
     spot?: number | null;
     stTrigDir?: number | null;
@@ -1088,6 +1104,9 @@ export interface CryptoPulseAnchor {
   regimeLabel: string;
   isChop: boolean;
   isSqueezeBreakout: boolean;
+  entryAction?: string | null;
+  entryBadge?: string | null;
+  allowAutoEntry?: boolean | null;
   stTrigLine?: number | null;
   stTrigDir?: number;
   vwapLine?: number | null;
@@ -1181,6 +1200,9 @@ export interface MtfDualRow {
   /** v21.36.0: independent 29-classic-strategy engine cross-check on this row. */
   strategyFit?: 'CONFIRM' | 'CONFLICT' | 'DIVERGENT' | 'NEUTRAL' | string | null;
   trendFollow?: CryptoTrendFollowView | null;
+  trendFollowConflict?: boolean;
+  entryTiming?: CryptoEntryTimingView | null;
+  rawTriggerFired?: boolean;
   strategyConsensus?: {
     side: 'LONG' | 'SHORT' | null; dir?: number | null;
     confidence: number; agreement: number; net: number;
@@ -1311,6 +1333,9 @@ export interface MtfScanRow {
   bullishPct?: number | null;
   bearishPct?: number | null;
   isChop?: boolean;
+  trendFollowConflict?: boolean;
+  entryAction?: string | null;
+  entryBadge?: string | null;
   blocker?: string | null;
   ok?: boolean;
   asOf?: number | null;

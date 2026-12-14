@@ -1035,6 +1035,12 @@ export function metalsEntryGate(row, cfg = MTF_AUTO_DEFAULTS) {
   if (row?.trigger?.reversalRisk) reasons.push('trigger reversal risk');
   if (row?.trigger?.opposingFlow) reasons.push('trigger opposing flow');
   if (row?.context?.exhausted) reasons.push('context exhausted');
+  if (row?.trendFollowConflict || (row?.trendFollow?.available && (side === 'LONG' || side === 'SHORT') && row.trendFollow.dir !== 0 && ((side === 'LONG' && row.trendFollow.dir === -1) || (side === 'SHORT' && row.trendFollow.dir === 1)))) {
+    reasons.push(`real-time trend-follow opposite (${row?.trendFollow?.verdict || 'conflict'} vs ${side})`);
+  }
+  if (row?.trendFollow?.isChop) reasons.push('sideways chop (low ER/ADX)');
+  if (row?.trendFollow?.entryTiming?.isLateOrExhausted) reasons.push(`late/exhausted trend (${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'})`);
+  else if (row?.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') reasons.push('wait pullback retest');
   return {
     ok: reasons.length === 0,
     reasons,
@@ -1295,6 +1301,17 @@ export function evaluateManualEntryGates({
     const verdict = row?.directionVerdict
       || `WAIT-${String(sideNorm || row?.side || '').toUpperCase()}`;
     blockers.push(`direction not PAKKA verified (${verdict})`);
+  }
+  if (row?.trendFollowConflict === true || (row?.trendFollow?.available && sideNorm && row.trendFollow.dir !== 0 && ((sideNorm === 'LONG' && row.trendFollow.dir === -1) || (sideNorm === 'SHORT' && row.trendFollow.dir === 1)))) {
+    blockers.push(`real-time trend-follow opposite (${row?.trendFollow?.verdict || 'conflict'} vs ${sideNorm})`);
+  }
+  if (row?.trendFollow?.isChop === true) {
+    blockers.push('sideways chop regime (low ER/ADX) — wait for clean breakout');
+  }
+  if (row?.trendFollow?.entryTiming?.isLateOrExhausted === true) {
+    blockers.push(`late/exhausted trend move blocked — ${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'}`);
+  } else if (row?.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
+    blockers.push(`extended from EMA21/VWAP — wait for pullback near ${row.trendFollow.entryTiming.idealZoneLow ?? 'EMA21'}`);
   }
 
   // 2) Entry quality — stop must clear the entry-time noise band and the
@@ -4936,6 +4953,10 @@ export async function mtfAutoTick(p = {}) {
         && !r.trigger?.reversalRisk
         && !r.trigger?.opposingFlow
         && !r.context?.exhausted
+        && !r.trendFollowConflict
+        && !r.trendFollow?.isChop
+        && !r.trendFollow?.entryTiming?.isLateOrExhausted
+        && r.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK'
         // v21.44.2 [LEAN ENTRY LANE]: the four secondary vetoes
         // (aiGuard/trap/zone/counterTrend) are DROPPED when lean — they
         // re-surface at commit time (hard pre-entry row flags + measure-only
@@ -5035,6 +5056,10 @@ export async function mtfAutoTick(p = {}) {
         && !r.trigger?.overextended
         && !r.trigger?.opposingFlow
         && !r.context?.exhausted
+        && !r.trendFollowConflict
+        && !r.trendFollow?.isChop
+        && !r.trendFollow?.entryTiming?.isLateOrExhausted
+        && r.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK'
         // v21.44.2 [LEAN ENTRY LANE]: same four-veto drop as the main pool —
         // they re-surface as hard pre-entry flags + measure-only vetoes.
         && leanCandidateFilter(r, { lean, strongOnly: false })

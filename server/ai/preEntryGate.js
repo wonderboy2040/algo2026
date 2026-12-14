@@ -209,6 +209,17 @@ export function preEntryRecheck({
   if (row?.trigger?.opposingFlow === true) block('action-TF opposing flow', 'VETO');
   if (row?.trigger?.postPeakTrap === true) block('post-peak late-entry trap', 'VETO');
   if (row?.trigger?.overextended === true) block('entry overextended / chase risk', 'VETO');
+  if (row?.trendFollowConflict === true || (row?.trendFollow?.available && s && row.trendFollow.dir !== 0 && ((s === 'LONG' && row.trendFollow.dir === -1) || (s === 'SHORT' && row.trendFollow.dir === 1)))) {
+    block(`real-time trend-follow opposite (${row.trendFollow?.verdict || 'conflict'} vs ${s})`, 'VETO');
+  }
+  if (row?.trendFollow?.isChop === true) {
+    block('sideways chop regime (low ER/ADX) — wait for breakout', 'VETO');
+  }
+  if (row?.trendFollow?.entryTiming?.isLateOrExhausted === true) {
+    block(`late/exhausted trend move (${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'overextended'}) — reversal risk`, 'VETO');
+  } else if (row?.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
+    block(`extended from EMA21/VWAP — wait for pullback near ${row.trendFollow.entryTiming.idealZoneLow ?? 'EMA21'}`, 'VETO');
+  }
   if (_sideStable(row) === false) {
     block('closed-bar reversal: last closed bar side differs from the live side', 'VETO');
   }

@@ -209,6 +209,15 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   const tripleAligned = dualAligned && ext === dir;
   const earlyIgnition = Boolean((plan?.context?.earlyIgnition || plan?.trigger?.earlyIgnition) && !plan?.context?.exhausted && !plan?.trigger?.reversalRisk);
   const reversalRisk = Boolean(plan?.trigger?.reversalRisk || plan?.context?.exhausted || plan?.trigger?.opposingFlow);
+  const tfAvail = Boolean(trendFollow?.available);
+  const tfDir = tfAvail ? Number(trendFollow.dir || 0) : 0;
+  const trendFollowConflict = Boolean(tfAvail && dir !== 0 && tfDir === -dir);
+  const trendFollowChop = Boolean(tfAvail && trendFollow.isChop);
+  const trendEntryTiming = tfAvail ? (trendFollow.entryTiming || null) : null;
+  const trendFollowLate = Boolean(trendEntryTiming?.isLateOrExhausted === true);
+  const trendFollowWaitPullback = Boolean(
+    tfAvail && dir !== 0 && tfDir === dir && trendEntryTiming?.action === 'WAIT_PULLBACK',
+  );
   if (dualAligned) { score += 4; drivers.push('dual-TF confirm: context+trigger aligned (+4)'); }
   if (tripleAligned) { score += 2; drivers.push('1d+4h extended bias bhi aligned (+2)'); }
   if (dualAligned && earlyIgnition) { score += 5; drivers.push('⚡ ultra-fast early trend ignition: EMA5/9/20 + MACD velocity (+5)'); }
@@ -231,6 +240,10 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     && !reversalRisk
     && !plan?.trigger?.opposingFlow
     && !plan?.trigger?.overextended
+    && !trendFollowConflict
+    && !trendFollowChop
+    && !trendFollowLate
+    && !trendFollowWaitPullback
     && _w8pre >= 5;
   if (fit === 'MISMATCH') { cap = 70; gates.push('TF-fit MISMATCH — score capped 70'); }
   else if (fit === 'STRETCH') { score -= 6; drivers.push('TF-fit STRETCH (−6)'); }
@@ -426,13 +439,31 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     cap = Math.min(cap ?? 99, 60);
     drivers.push('⚠ Fresh Supply/Demand Wall VETO (−12, capped ≤60)');
   }
-  if (trendFollow?.available && trendFollow.isChop) {
+  if (trendFollowConflict) {
+    score -= 14;
+    cap = Math.min(cap ?? 99, 58);
+    gates.push(`⛔ TREND CONFLICT: Signal ${side} vs Real-Time Trend-Follow ${trendFollow.verdict} — capped ≤58 (blocked)`);
+  } else if (trendFollowChop) {
     score -= 5;
     cap = Math.min(cap ?? 99, 74);
     gates.push('⚠ Sideways Chop (low ER/ADX) — capped ≤74 (auto blocked)');
-  } else if (trendFollow?.available && dir !== 0 && trendFollow.dir === dir && trendFollow.isSqueezeBreakout && !reversalRisk && !trapVeto && !zoneWallVeto) {
-    score += 2;
-    drivers.push('💥 TTM Squeeze Breakout + Trend Follow (+2)');
+  } else if (trendFollowLate) {
+    score -= 8;
+    cap = Math.min(cap ?? 99, 72);
+    gates.push(`🛑 LATE / EXHAUSTED ENTRY: ${trendEntryTiming?.exhaustionReasons?.[0] || 'trend extended'} — capped ≤72 (reversal risk)`);
+  } else if (trendFollowWaitPullback) {
+    score -= 4;
+    cap = Math.min(cap ?? 99, 74);
+    gates.push(`⏳ WAIT PULLBACK: ${trendEntryTiming?.headline || 'extended from EMA21/VWAP'} — capped ≤74 (enter on retest)`);
+  } else if (tfAvail && dir !== 0 && tfDir === dir && !reversalRisk && !trapVeto && !zoneWallVeto) {
+    if (trendFollow.isSqueezeBreakout) {
+      score += 2;
+      drivers.push('💥 TTM Squeeze Breakout + Trend Follow (+2)');
+    }
+    if (trendEntryTiming?.allowAutoEntry) {
+      score += 2;
+      drivers.push(`🎯 ${trendEntryTiming.action === 'PULLBACK_READY' ? 'Pullback-Reclaim' : 'Fresh Breakout'} Entry Timing (+2)`);
+    }
   }
   if (worldInd != null && !directionVerified) {
     cap = Math.min(cap ?? 99, 74);
@@ -560,8 +591,14 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   }
 
   const finalDirectionVerified = Boolean(
-    ultraClean5m
-    || (directionVerified && !boardOpposes && !svaOpposes && !councilHardNo && !lockOpposes && !dirResolution.mtf6Opposes)
+    !trendFollowConflict
+    && !trendFollowChop
+    && !trendFollowLate
+    && (ultraClean5m
+      || (directionVerified && !boardOpposes && !svaOpposes && !councilHardNo && !lockOpposes && !dirResolution.mtf6Opposes))
+  );
+  const effectiveTriggerFired = Boolean(
+    plan?.triggerFired && !trendFollowConflict && !trendFollowChop && !trendFollowLate,
   );
 
   // v21.25.0 EXPLICIT DIRECTION CERTIFICATE — hard integrity (valid side,
@@ -579,7 +616,7 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     requireTargets: Boolean(plan?.ok),
     directionVerified: finalDirectionVerified,
     conflictFlags: {
-      boardSideConflict: boardOpposes,
+      boardSideConflict: boardOpposes || trendFollowConflict,
       svaConflict: svaOpposes,
       councilConflict: councilHardNo,
       directionLockConflict: lockOpposes,
@@ -604,10 +641,14 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     side = null;
     dir = 0;
   }
+  if (trendFollowConflict) blockers.push(`⛔ TREND CONFLICT: Signal ${side || 'direction'} vs Real-Time Trend-Follow ${trendFollow.verdict} — wait for alignment`);
+  if (trendFollowChop) blockers.push('⚠ Sideways Chop (low ER/ADX) — auto entry blocked until breakout');
+  if (trendFollowLate) blockers.push(`🛑 LATE ENTRY BLOCKED: ${trendEntryTiming?.exhaustionReasons?.[0] || 'trend already ran / exhausted'} — reversal risk`);
+  if (trendFollowWaitPullback) blockers.push(`⏳ WAIT PULLBACK: price extended (${trendEntryTiming?.distEma21Atr ?? '—'}×ATR) — wait for retest ${trendEntryTiming?.idealZoneLow ?? 'EMA21'}`);
   if (!directionCertificate.ok) blockers.push(`direction certificate ${directionCertificate.verdict}: ${directionCertificate.reasons[0] || 'blocked'}`);
   if (!plan?.ok) blockers.push('plan unavailable');
   if (side !== 'LONG' && side !== 'SHORT') blockers.push('no clean side (WAIT/NEUTRAL)');
-  if (!plan?.triggerFired) blockers.push('trigger fire pending');
+  if (!effectiveTriggerFired) blockers.push('trigger fire pending');
   if (fit !== 'GOOD' && fit !== 'OK') blockers.push(`TF-fit ${fit || 'unknown'} (GOOD/OK chahiye)`);
   if (plan?.counterTrend) blockers.push('counter-trend');
   // v21.47.1 [ULTRA-FAST 5M DUAL-SIDE RULE LANE]: a clean 5m structure that the
@@ -722,7 +763,7 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     directionResolution: dirResolution,
     pakkaDirectionLabel: finalDirectionVerified && (side === 'LONG' || side === 'SHORT')
       ? `PAKKA ${side}`
-      : (side ? (boardOpposes || svaOpposes || councilHardNo || lockOpposes || dirResolution.mtf6Opposes ? `CONFLICT-${side}` : `WAIT-${side}`) : 'NEUTRAL'),
+      : (side ? (trendFollowConflict || boardOpposes || svaOpposes || councilHardNo || lockOpposes || dirResolution.mtf6Opposes ? `CONFLICT-${side}` : `WAIT-${side}`) : 'NEUTRAL'),
     trapVeto,
     zoneWallVeto,
     worldIndicatorsMeasured: Boolean(worldInd),
@@ -750,11 +791,14 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     strategyConsensus: compactStrategyConsensus(strat),
     strategyFit,
     trendFollow,
+    trendFollowConflict,
+    entryTiming: trendEntryTiming,
     fullConfluence,
     counterHtf,
     dualAligned, tripleAligned,
     earlyIgnition, reversalRisk,
-    triggerFired: !!plan?.triggerFired,
+    triggerFired: effectiveTriggerFired,
+    rawTriggerFired: !!plan?.triggerFired,
     tfFit: fit ?? null,
     tfFitNote: plan?.tfFit?.note ?? null,
     counterTrend: !!plan?.counterTrend,
@@ -2170,6 +2214,9 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
         bullishPct: r.trendFollow?.bullishPct ?? null,
         bearishPct: r.trendFollow?.bearishPct ?? null,
         isChop: Boolean(r.trendFollow?.isChop),
+        trendFollowConflict: Boolean(r.trendFollowConflict),
+        entryAction: r.trendFollow?.entryTiming?.action ?? null,
+        entryBadge: r.trendFollow?.entryTiming?.badge ?? null,
         blocker: Array.isArray(r.autoBlockers) && r.autoBlockers.length ? r.autoBlockers[0] : null,
         ok: r.ok !== false,
         asOf: r.asOf ?? null,
@@ -2292,7 +2339,7 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   const avgWinRatePct = _winRates.length
     ? Math.round(_winRates.reduce((s, v) => s + v, 0) / _winRates.length)
     : null;
-  const cryptoPulse = (isUsdtPerpDesk || isGlobalEqDesk)
+  const cryptoPulse = isUsdtPerpDesk
     ? buildCryptoMarketPulse(trimmed, metalsRowsAll, rows)
     : null;
 
@@ -2562,6 +2609,15 @@ export function mtfProEntryGate(row, {
   if (row.trigger?.reversalRisk) push('action-TF rejection wick risk');
   if (row.trigger?.postPeakTrap) push('post-peak late-entry trap');
   if (row.trigger?.overextended) push('entry overextended / chase risk');
+  if (row.trendFollowConflict || (row.trendFollow?.available && side && ((side === 'LONG' && row.trendFollow.dir === -1) || (side === 'SHORT' && row.trendFollow.dir === 1)))) {
+    push(`real-time trend-follow conflict: ${row.trendFollow?.verdict || 'opposite'} vs ${side}`);
+  }
+  if (row.trendFollow?.isChop) push('sideways chop regime (low ER/ADX) — wait for breakout');
+  if (row.trendFollow?.entryTiming?.isLateOrExhausted) {
+    push(`late/exhausted trend entry blocked — ${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'}`);
+  } else if (row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
+    push(`extended from EMA21/VWAP — wait for pullback near ${row.trendFollow.entryTiming.idealZoneLow ?? 'EMA21'}`);
+  }
   // v21.38.0 [MTF ↔ DEEP COMBINED VERDICT]: the super-intelligence gate.
   // The board already fuses MTF + the 29-model deep ensemble into
   // `finalVerdict`; an explicit HOLD (deep SVA/council veto) or STAND_ASIDE
@@ -2693,6 +2749,15 @@ export function dualAutoCandidates(rows, cfg = {}, ctx = {}) {
         ? row.autoBlockers.filter(b => !/main AI-BOARD ensemble|trigger fire pending|fresh scan ka wait/i.test(String(b)))
         : row.autoBlockers;
       if (kept.length) reasons.push(...kept);
+    }
+    if (row?.trendFollowConflict || (row?.trendFollow?.available && (row.side === 'LONG' || row.side === 'SHORT') && row.trendFollow.dir !== 0 && ((row.side === 'LONG' && row.trendFollow.dir === -1) || (row.side === 'SHORT' && row.trendFollow.dir === 1)))) {
+      reasons.push(`real-time trend-follow conflict (${row.trendFollow?.verdict || 'opposite'} vs ${row.side})`);
+    }
+    if (row?.trendFollow?.isChop) reasons.push('sideways chop regime (low ER/ADX)');
+    if (row?.trendFollow?.entryTiming?.isLateOrExhausted) {
+      reasons.push(`late/exhausted entry blocked — ${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'}`);
+    } else if (row?.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
+      reasons.push('wait pullback — extended from EMA21/VWAP');
     }
     if (openSymbols.has(String(row?.symbol || '').toUpperCase())) reasons.push('already open');
     // v21.38.0: HOLD / STAND_ASIDE are not decorations — the combined

@@ -785,6 +785,18 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       notify(false, `${row.symbol}: directional signal (LONG/SHORT) required`);
       return;
     }
+    if (row.trendFollowConflict || (row.trendFollow?.available && row.trendFollow.dir !== 0 && ((row.side === 'LONG' && row.trendFollow.dir === -1) || (row.side === 'SHORT' && row.trendFollow.dir === 1)))) {
+      notify(false, `⛔ ${row.symbol}: Signal ${row.side} vs Real-Time Trend ${row.trendFollow?.verdict || 'Opposite'} — Trend conflict blocked!`);
+      return;
+    }
+    if (row.trendFollow?.isChop) {
+      notify(false, `⚠ ${row.symbol}: Sideways CHOP regime — wait for breakout before Paper entry!`);
+      return;
+    }
+    if (row.trendFollow?.entryTiming?.isLateOrExhausted || row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
+      notify(false, `🛑 ${row.symbol}: ${row.trendFollow.entryTiming.headline || 'Late / extended move'} — chase mat karo, pullback ka wait!`);
+      return;
+    }
     // v21.25.0 DIRECTION CERTIFICATE: hard-block when signal→order is not clean.
     const cert = row.directionCertificate || null;
     if (cert && cert.ok !== true) {
@@ -862,14 +874,26 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       notify(false, `${row.symbol}: directional signal (LONG/SHORT) required`);
       return;
     }
+    if (row.trendFollowConflict || (row.trendFollow?.available && row.trendFollow.dir !== 0 && ((row.side === 'LONG' && row.trendFollow.dir === -1) || (row.side === 'SHORT' && row.trendFollow.dir === 1)))) {
+      notify(false, `⛔ ${row.symbol}: Signal ${row.side} vs Real-Time Trend ${row.trendFollow?.verdict || 'Opposite'} — Trend conflict blocked!`);
+      return;
+    }
+    if (row.trendFollow?.isChop) {
+      notify(false, `⚠ ${row.symbol}: Sideways CHOP regime — wait for breakout before Paper entry!`);
+      return;
+    }
+    if (row.trendFollow?.entryTiming?.isLateOrExhausted || row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
+      notify(false, `🛑 ${row.symbol}: ${row.trendFollow.entryTiming.headline || 'Late / extended move'} — chase mat karo, pullback ka wait!`);
+      return;
+    }
     // v21.25.0 DIRECTION CERTIFICATE: LIVE never fires on an invalid/ambiguous side.
     const cert = row.directionCertificate || null;
     if (cert && cert.ok !== true) {
       notify(false, `⛔ ${row.symbol}: LIVE blocked — direction certificate ${cert.verdict} (${cert.reasons[0] || 'signal/order direction invalid'})`);
       return;
     }
-    if (row.trapVeto || row.zoneWallVeto || row.reversalRisk || row.trigger?.opposingFlow || row.trigger?.postPeakTrap) {
-      notify(false, `🛑 ${row.symbol}: Post-Peak Exhaustion / Reversal / Liquidity Trap Risk active — late entry blocked to prevent SL hit!`);
+    if (row.trapVeto || row.zoneWallVeto || row.reversalRisk || row.trigger?.opposingFlow || row.trigger?.postPeakTrap || row.trendFollowConflict || row.trendFollow?.isChop || row.trendFollow?.entryTiming?.isLateOrExhausted || row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
+      notify(false, `🛑 ${row.symbol}: ${row.trendFollowConflict ? 'Trend Conflict' : row.trendFollow?.entryTiming?.isLateOrExhausted ? 'Late / Exhausted Move (Reversal Risk)' : row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK' ? 'Extended — Wait Pullback' : 'Post-Peak / Reversal / Liquidity Trap Risk'} — entry blocked to prevent SL hit!`);
       return;
     }
     if (activeLiveRows.length >= 1) {
@@ -1752,12 +1776,15 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       )}
 
       {/* ================= REAL-TIME CRYPTO TREND FOLLOW PULSE (BULLISH / BEARISH REGIME) ================= */}
-      {market !== 'INDIA' && board?.cryptoPulse && (
+      {market !== 'INDIA' && market !== 'GLOBALFUTURES' && deskFilter !== 'EQUITY_SIM' && board?.cryptoPulse && board.cryptoPulse.totalScanned > 0 && (
         <div data-testid="mtf-crypto-pulse" className="mt-2 rounded-xl border border-cyan-500/30 bg-slate-950/70 p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-[11px] font-black tracking-wider text-cyan-300 uppercase">
                 📈 REALTIME CRYPTO TREND FOLLOW PULSE
+              </span>
+              <span className="px-1.5 py-0.5 rounded text-[8px] font-mono border border-cyan-500/30 bg-cyan-500/10 text-cyan-200">
+                CRYPTO &amp; XAU/XAG ONLY
               </span>
               <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-black border ${
                 board.cryptoPulse.majorChop
@@ -1825,11 +1852,31 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       </span>
                       <span className="text-rose-300">{a.bearishPct}%S</span>
                     </div>
+                    {a.entryBadge && (
+                      <div className={`text-[8px] font-mono font-black truncate pt-0.5 ${
+                        a.allowAutoEntry
+                          ? 'text-emerald-300'
+                          : a.entryAction === 'LATE_EXHAUSTED'
+                            ? 'text-rose-300'
+                            : 'text-amber-300'
+                      }`}>
+                        {a.entryBadge}
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
           )}
+          <div className="rounded-lg border border-slate-700/60 bg-black/40 px-2.5 py-1.5 text-[9px] font-mono text-slate-300 flex items-center justify-between gap-2 flex-wrap">
+            <span>
+              🎯 <b className="text-cyan-300">KAB ENTRY LENA HAI (AUTO LIVE + PAPER):</b>{' '}
+              <span className="text-emerald-300">⚡ ENTER NOW / DIP RECLAIM</span> par hi entry (Fresh ST flip Bar #1–5 ya EMA9/21/VWAP retest).
+            </span>
+            <span className="text-rose-300">
+              🛑 <b>LATE EXHAUSTED / WAIT PULLBACK (&gt;1.35×ATR) / CHOP / CONFLICT</b> par Auto Live &amp; Paper BLOCKED (reversal loss guard).
+            </span>
+          </div>
         </div>
       )}
 
@@ -1914,20 +1961,27 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
               : '';
             const oppBoardSide = r.boardSide || r.signals?.board?.side || null;
             const hasBoardConflict = Boolean(r.boardSideConflict || (oppBoardSide && r.side && oppBoardSide !== r.side));
-            const rowLiveReady = canPaper && !dirBlocked && !!r.directionVerified && !r.counterTrend && !r.counterHtf && !hasBoardConflict && !r.svaConflict && !r.councilConflict
+            const tfConflict = Boolean(
+              r.trendFollowConflict
+              || (r.trendFollow?.available && r.side && r.trendFollow.dir !== 0
+                && ((r.side === 'LONG' && r.trendFollow.dir === -1) || (r.side === 'SHORT' && r.trendFollow.dir === 1))),
+            );
+            const tfChop = Boolean(r.trendFollow?.available && r.trendFollow.isChop);
+            const tfTiming = r.trendFollow?.entryTiming || r.entryTiming || null;
+            const tfLate = Boolean(tfTiming?.isLateOrExhausted);
+            const tfWaitPullback = Boolean(tfTiming?.action === 'WAIT_PULLBACK');
+            const cardTriggerFired = Boolean(r.triggerFired && !tfConflict && !tfChop && !tfLate);
+            const isPakkaSafe = Boolean(isPakka && !tfConflict && !tfChop && !tfLate);
+            const canPaperSafe = Boolean(canPaper && !tfConflict && !tfChop && !tfLate && !tfWaitPullback);
+            const rowLiveReady = canPaperSafe && !dirBlocked && !!r.directionVerified && !r.counterTrend && !r.counterHtf && !hasBoardConflict && !r.svaConflict && !r.councilConflict
               && r.assetClass !== 'EQUITY_SIM' && r.market !== 'GLOBALFUTURES' && Number(r.superScore ?? 0) >= 65;
-            // Target-style CONFIDENT LOOK, honest: a bold gold badge ONLY on a
-            // genuinely-pakka setup — dual-aligned + trigger fired + direction
-            // verified + ELITE/STRONG tier + zero trap/wall/counter/veto and
-            // zero cross-engine conflict. It never fabricates a 95% or a
-            // guessed 8/10; it just makes the *real* verified rows pop the way
-            // the target board did.
             const isHighConviction = Boolean(
-              r.dualAligned && r.triggerFired && isPakka
+              r.dualAligned && cardTriggerFired && isPakkaSafe
               && (r.tier === 'ELITE' || r.tier === 'STRONG')
               && !r.trapVeto && !r.zoneWallVeto && !r.reversalRisk
               && !r.counterTrend && !r.counterHtf
               && !hasBoardConflict && !r.svaConflict && !r.councilConflict
+              && !tfWaitPullback
             );
             return (
               <div key={key} data-testid={`mtf-card-${r.symbol}`} className="quantum-panel rounded-2xl p-3 border border-violet-500/15">
@@ -1939,10 +1993,14 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       <span className={`px-1.5 py-0.5 rounded-md text-[8px] font-black border ${assetTag.cls}`}>
                         {assetTag.label}
                       </span>
-                      <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-black tracking-wider ${sideCls}`}>
-                        {r.side ?? 'WAIT'} {r.triggerFired ? '· ⚡ FIRED' : r.side ? '· ⏸ PENDING' : ''}
+                      <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-black tracking-wider ${
+                        tfConflict ? 'bg-amber-500/20 text-amber-200 border border-amber-400/60' : sideCls
+                      }`}>
+                        {tfConflict
+                          ? `${r.side ?? 'SIGNAL'} · ⛔ CONFLICT (Trend ${r.trendFollow?.verdict || 'Opposite'})`
+                          : `${r.side ?? 'WAIT'} ${cardTriggerFired ? '· ⚡ FIRED' : r.side ? (tfLate ? '· 🛑 LATE / WAIT PULLBACK' : tfChop ? '· ⚠ CHOP / WAIT' : '· ⏸ PENDING') : ''}`}
                       </span>
-                      {dirCert && (
+                      {dirCert && !tfConflict && (
                         <span
                           data-testid={`mtf-dir-cert-${r.symbol}`}
                           className={`px-1.5 py-0.5 rounded-md text-[9px] font-black border font-mono ${
@@ -1967,10 +2025,28 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                           ⛔ DIRECTION BLOCKED · {dirVerdict}
                         </span>
                       )}
-                      {isPakka && (r.side === 'LONG' || r.side === 'SHORT') && (
+                      {isPakkaSafe && (r.side === 'LONG' || r.side === 'SHORT') && (
                         <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-black border ${long ? 'bg-emerald-500/25 text-emerald-100 border-emerald-400/60' : 'bg-rose-500/25 text-rose-100 border-rose-400/60'}`}
-                          title="PAKKA = ticket INTEGRITY certificate (direction lock + geometry + no trap/wall veto). Ye 'strong edge' nahi — measured edge niche MTF-FUSION (superScore) aur P(win) metric me dekho.">
+                          title="PAKKA = ticket INTEGRITY certificate (direction lock + geometry + no trap/wall/trend conflict).">
                           🔒 PAKKA · ticket OK
+                        </span>
+                      )}
+                      {tfConflict && (
+                        <span className="px-1.5 py-0.5 rounded-md text-[9px] font-black bg-red-500/30 text-red-100 border border-red-400/70"
+                          title="MTF signal vs Real-Time Trend-Follow opposite direction — Auto Live & Paper BLOCKED">
+                          ⛔ TREND CONFLICT · NO ENTRY
+                        </span>
+                      )}
+                      {tfLate && (
+                        <span className="px-1.5 py-0.5 rounded-md text-[9px] font-black bg-rose-500/30 text-rose-100 border border-rose-400/70"
+                          title={tfTiming?.ruleText || 'Late/Exhausted move — wait for pullback before entry'}>
+                          🛑 LATE / EXHAUSTED · NO CHASE
+                        </span>
+                      )}
+                      {tfWaitPullback && !tfLate && !tfConflict && (
+                        <span className="px-1.5 py-0.5 rounded-md text-[9px] font-black bg-amber-500/25 text-amber-100 border border-amber-400/60"
+                          title={tfTiming?.ruleText || 'Extended from EMA21/VWAP — wait for pullback retest'}>
+                          ⏳ WAIT PULLBACK{tfTiming?.idealZoneLow != null ? ` (${rowCcyPrefix}${fmt(tfTiming.idealZoneLow)})` : ''}
                         </span>
                       )}
                       {isHighConviction && (
@@ -2139,7 +2215,38 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                         {tf.levels?.adx != null && <span className="text-slate-400">ADX {fmt(tf.levels.adx, 0)}</span>}
                         {tf.levels?.rsi != null && <span className="text-slate-400">RSI {fmt(tf.levels.rsi, 0)}</span>}
                         {tf.efficiencyRatio != null && <span className="text-slate-400">ER {tf.efficiencyRatio}</span>}
+                        {tfTiming?.barsInDirection ? <span className="text-slate-400">ST Bar #{tfTiming.barsInDirection}</span> : null}
+                        {tfTiming?.distEma21Atr != null && <span className="text-slate-400">EMA21 {tfTiming.distEma21Atr >= 0 ? `+${tfTiming.distEma21Atr}` : tfTiming.distEma21Atr}×ATR</span>}
                       </div>
+                      {tfTiming && (
+                        <div className={`rounded-lg border px-2 py-1.5 text-[9px] font-mono space-y-0.5 ${
+                          tfConflict
+                            ? 'border-red-500/50 bg-red-500/10 text-red-200'
+                            : tfLate
+                              ? 'border-rose-500/50 bg-rose-500/10 text-rose-200'
+                              : tfTiming.allowAutoEntry
+                                ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-200'
+                                : 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                        }`}>
+                          <div className="flex items-center justify-between gap-2 flex-wrap font-black">
+                            <span>
+                              {tfConflict
+                                ? `⛔ CONFLICT — Signal ${r.side} vs Trend ${tf.verdict} (AUTO & PAPER BLOCKED)`
+                                : `${tfTiming.badge} — ${tfTiming.headline}`}
+                            </span>
+                            {tfTiming.idealZoneLow != null && tfTiming.idealZoneHigh != null && (
+                              <span className="text-[8px] font-bold opacity-90">
+                                Retest Zone: {rowCcyPrefix}{fmt(tfTiming.idealZoneLow)}–{rowCcyPrefix}{fmt(tfTiming.idealZoneHigh)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[8px] opacity-90">
+                            {tfConflict
+                              ? `MTF board aur real-time indicators opposite hain — yahan entry loss deti hai. Trend align hone ka wait karein.`
+                              : tfTiming.ruleText}
+                          </div>
+                        </div>
+                      )}
                       {tf.indicatorChecklist.length > 0 && (
                         <div className="grid grid-cols-2 sm:grid-cols-5 gap-1 text-[8px] font-mono pt-0.5">
                           {tf.indicatorChecklist.map(ind => (
@@ -2286,8 +2393,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                 {/* drivers + auto status + actions */}
                 <div className="mt-2 flex items-center justify-between gap-2 flex-wrap">
                   <div className="min-w-0">
-                    {isAutoReady
-                      ? <span className="px-1.5 py-0.5 rounded text-[9px] font-black border border-emerald-500/50 text-emerald-300 bg-emerald-500/10" title="Full confirm: main AI ensemble available + score≥bar + trigger fired + TF-fit GOOD/OK + dual aligned + not counter-trend + grade A/B + cost<0.5R">✅ AUTO-READY</span>
+                    {isAutoReady && !tfConflict && !tfChop && !tfLate && !tfWaitPullback
+                      ? <span className="px-1.5 py-0.5 rounded text-[9px] font-black border border-emerald-500/50 text-emerald-300 bg-emerald-500/10" title="Full confirm: main AI ensemble available + score≥bar + trigger fired + TF-fit GOOD/OK + fresh/pullback entry + dual aligned + grade A/B + cost<0.5R">✅ AUTO-READY</span>
                       : <span className="px-1.5 py-0.5 rounded text-[9px] font-black border border-slate-500/40 text-slate-400" title={[...(r.ensembleSignalAvailable === false ? ['main AI-BOARD ensemble signal unavailable'] : []), ...(r.autoBlockers || [])].join(' · ') || 'blocked'}>⛔ {autoBlockedLabel}{(r.autoBlockers?.length || 0) > 1 ? ` +${(r.autoBlockers?.length || 0) - 1}` : ''}</span>}
                     {r.autoPickBlockers?.length ? <span className="ml-1 text-[8px] text-amber-300/70 font-mono" title={r.autoPickBlockers.join(' · ')}>pick: {r.autoPickBlockers[0]}</span> : null}
                   </div>
@@ -2297,7 +2404,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                         {open ? '▾' : '▸'} why {r.superScore}?
                       </button>
                     )}
-                    {canPaper && (
+                    {canPaperSafe && (
                       <button
                         type="button"
                         data-testid={`mtf-card-paper-${r.symbol}`}
@@ -2398,11 +2505,17 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                   <div className="mt-0.5 flex items-center justify-between gap-1 text-[8px] font-mono text-slate-500">
                     <span>{s.ltp != null ? `${sCcy}${fmt(s.ltp)}` : '—'}</span>
                     <span>
-                      {s.isChop
-                        ? '⚠ CHOP'
-                        : s.bullishPct != null && s.bearishPct != null
-                          ? `${s.bullishPct}%B / ${s.bearishPct}%S`
-                          : (s.triggerFired ? 'trigger ✓' : s.directionVerified ? 'waiting' : 'scan')}
+                      {s.trendFollowConflict
+                        ? '⛔ CONFLICT'
+                        : s.isChop
+                          ? '⚠ CHOP'
+                          : s.entryAction === 'LATE_EXHAUSTED'
+                            ? '🛑 LATE'
+                            : s.entryAction === 'WAIT_PULLBACK'
+                              ? '⏳ RETEST'
+                              : s.bullishPct != null && s.bearishPct != null
+                                ? `${s.bullishPct}%B / ${s.bearishPct}%S`
+                                : (s.triggerFired ? 'trigger ✓' : s.directionVerified ? 'waiting' : 'scan')}
                     </span>
                   </div>
                 </div>

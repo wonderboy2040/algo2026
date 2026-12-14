@@ -69,6 +69,267 @@ function detectFreshStFlip(bars, stNow) {
   return Boolean(prev && prev.direction !== stNow.direction);
 }
 
+/**
+ * Count how many consecutive recent bars have closed in the current SuperTrend
+ * direction (capped at maxLookback bars) so fresh breakouts (#1–#5) can be
+ * distinguished from aged late waves (#14+).
+ */
+function countBarsInStDirection(bars, stDirNow, maxLookback = 24) {
+  if (!stDirNow || !Array.isArray(bars) || bars.length < 16) return 0;
+  let count = 1;
+  const limit = Math.min(maxLookback, bars.length - 14);
+  for (let offset = 1; offset < limit; offset++) {
+    const sub = bars.slice(0, bars.length - offset);
+    const stPrev = supertrend(sub, 10, 3);
+    if (stPrev && stPrev.direction === stDirNow) count++;
+    else break;
+  }
+  return count;
+}
+
+/**
+ * Institutional entry-timing & anti-late-entry classifier.
+ * Answers "Bullish / Bearish me kab entry lena hai?" cleanly for BOTH
+ * human operators and Auto Live / Paper execution engines so late/post-peak
+ * chase entries (where reversal hits SL immediately) are hard-blocked.
+ */
+function evaluateCryptoEntryTiming({
+  bars = [],
+  spot = 0,
+  tfDir = 0,
+  isChop = false,
+  isSqueezeBreakout = false,
+  stCtx = null,
+  stTrigFlip = false,
+  barsInDirection = 0,
+  e9 = null,
+  e21 = null,
+  vwLine = null,
+  atrTrig = null,
+  rsiTrig = null,
+  macdTrig = null,
+} = {}) {
+  const n = bars.length;
+  const lastBar = n > 0 ? bars[n - 1] : null;
+  const prevBar = n > 1 ? bars[n - 2] : null;
+  const distEma21Atr = atrTrig > 0 && e21 != null ? r2((spot - e21) / atrTrig) : null;
+  const distVwapAtr = atrTrig > 0 && vwLine != null ? r2((spot - vwLine) / atrTrig) : null;
+  const distEma9Atr = atrTrig > 0 && e9 != null ? r2((spot - e9) / atrTrig) : null;
+
+  const zoneCands = [e9, e21, vwLine].filter(v => Number.isFinite(v) && v > 0);
+  const idealZoneLow = zoneCands.length ? rPx(Math.min(...zoneCands)) : null;
+  const idealZoneHigh = zoneCands.length ? rPx(Math.max(...zoneCands)) : null;
+
+  if (isChop) {
+    return {
+      action: 'NO_TRADE',
+      badge: '⚠ CHOP / WAIT',
+      headline: 'Sideways Chop — Breakout Ka Wait Karein',
+      ruleText: 'ADX/ER kam hai (range-bound). Auto Live & Paper paused — clean SuperTrend breakout + EMA alignment ka wait karein.',
+      allowAutoEntry: false,
+      isLateOrExhausted: false,
+      barsInDirection,
+      distEma21Atr,
+      distVwapAtr,
+      idealZoneLow,
+      idealZoneHigh,
+      exhaustionReasons: ['Sideways chop (low ER / ADX)'],
+    };
+  }
+  if (tfDir === 0) {
+    return {
+      action: 'NO_TRADE',
+      badge: '⏸ NEUTRAL / WAIT',
+      headline: 'Mixed Signals — Clear Trend Confirm Pending',
+      ruleText: 'Indicators split hain. Bullish/Bearish consensus (≥18 net score + SuperTrend align) ke baad hi entry lein.',
+      allowAutoEntry: false,
+      isLateOrExhausted: false,
+      barsInDirection,
+      distEma21Atr,
+      distVwapAtr,
+      idealZoneLow,
+      idealZoneHigh,
+      exhaustionReasons: ['Mixed neutral trend balance'],
+    };
+  }
+
+  const recent20 = bars.slice(-Math.min(n, 20));
+  const upBars20 = recent20.filter(c => c.close > c.open).length;
+  const downBars20 = recent20.filter(c => c.close < c.open).length;
+  const avgVol = recent20.length ? recent20.reduce((s, c) => s + (Number(c.volume) || 0), 0) / recent20.length : 0;
+  const volFlat = recent20.every(c => Math.abs((Number(c.volume) || 0) - avgVol) <= 1e-6);
+  const stepUniform = recent20.length >= 6 && recent20.slice(-6).every((c, idx, arr) => idx === 0 || Math.abs((c.close - c.open) - (arr[0].close - arr[0].open)) <= Math.max(1e-6, Math.abs(arr[0].close - arr[0].open) * 0.25));
+  const isSyntheticRamp = (upBars20 >= 18 || downBars20 >= 18) && (volFlat || stepUniform);
+
+  const lastRange = lastBar ? Math.max(1e-9, lastBar.high - lastBar.low) : 0;
+  const upperWickPct = lastBar && lastRange > 0 ? (lastBar.high - Math.max(lastBar.open, lastBar.close)) / lastRange : 0;
+  const lowerWickPct = lastBar && lastRange > 0 ? (Math.min(lastBar.open, lastBar.close) - lastBar.low) / lastRange : 0;
+
+  const roc3 = n >= 4 && bars[n - 4].close > 0 ? ((spot - bars[n - 4].close) / bars[n - 4].close) * 100 : 0;
+  const roc6 = n >= 7 && bars[n - 7].close > 0 ? ((spot - bars[n - 7].close) / bars[n - 7].close) * 100 : 0;
+  const atrPctEst = atrTrig > 0 && spot > 0 ? (atrTrig / spot) * 100 : 0.35;
+
+  const macdHist = macdTrig?.hist ?? null;
+  const macdSlope = macdTrig?.histSlope ?? 0;
+
+  const freshFlip = Boolean(stTrigFlip || (barsInDirection >= 1 && barsInDirection <= 4));
+  const prior4 = bars.slice(-Math.min(n, 5), -1);
+  const recentPullbackTouch = tfDir === 1
+    ? Boolean(e21 != null && prior4.some(c => c.low <= Math.max(e21, e9 ?? e21) * 1.0018))
+    : Boolean(e21 != null && prior4.some(c => c.high >= Math.min(e21, e9 ?? e21) * 0.9982));
+
+  const exhaustionReasons = [];
+  let waitPullbackReason = null;
+
+  if (tfDir === 1 && !isSyntheticRamp) {
+    if (freshFlip) {
+      if ((rsiTrig != null && rsiTrig >= 76 && macdSlope < 0) || (distEma21Atr != null && distEma21Atr >= 2.8 && (lastBar?.close < lastBar?.open || upperWickPct >= 0.42))) {
+        exhaustionReasons.push('Breakout climax candle fading immediately — reversal risk');
+      }
+    } else {
+      if (rsiTrig != null && rsiTrig >= 72) {
+        exhaustionReasons.push(`RSI ${r1(rsiTrig)} overbought climax (≥72)`);
+      }
+      if (distEma21Atr != null && distEma21Atr >= 2.05) {
+        exhaustionReasons.push(`Price EMA21 se +${distEma21Atr}×ATR door (parabolic stretch)`);
+      } else if (distVwapAtr != null && distVwapAtr >= 2.35 && (distEma21Atr == null || distEma21Atr >= 1.45) && barsInDirection >= 8) {
+        exhaustionReasons.push(`Price VWAP (+${distVwapAtr}×ATR) aur EMA21 (+${distEma21Atr}×ATR) dono se door (Bar #${barsInDirection})`);
+      }
+      if (barsInDirection >= 14 && !recentPullbackTouch && (distEma21Atr == null || distEma21Atr >= 1.55)) {
+        exhaustionReasons.push(`Aged bullish wave (Bar #${barsInDirection} bina pullback) — late entry reversal risk`);
+      }
+      if (distEma21Atr != null && distEma21Atr >= 1.45 && (macdSlope < 0 || (lastBar && lastBar.close < lastBar.open && upperWickPct >= 0.35))) {
+        exhaustionReasons.push('Momentum decelerating after rally — mean-reversion reversal risk');
+      }
+      if (roc6 >= Math.max(0.9, atrPctEst * 2.8) && (rsiTrig == null || rsiTrig >= 65) && (lastBar?.close <= lastBar?.open || upperWickPct >= 0.38)) {
+        exhaustionReasons.push(`6-bar spike +${r2(roc6)}% fading at top wick`);
+      }
+      if (!exhaustionReasons.length && ((distEma21Atr != null && distEma21Atr >= 1.35) || (distVwapAtr != null && distVwapAtr >= 1.65 && (distEma21Atr == null || distEma21Atr >= 1.1)) || (rsiTrig != null && rsiTrig >= 68))) {
+        waitPullbackReason = `Trend BULLISH hai par price +${distEma21Atr ?? distVwapAtr}×ATR extended hai — EMA9/21 (${idealZoneLow ?? '—'}–${idealZoneHigh ?? '—'}) pullback par entry lo`;
+      }
+    }
+  } else if (tfDir === -1 && !isSyntheticRamp) {
+    if (freshFlip) {
+      if ((rsiTrig != null && rsiTrig <= 24 && macdSlope > 0) || (distEma21Atr != null && distEma21Atr <= -2.8 && (lastBar?.close > lastBar?.open || lowerWickPct >= 0.42))) {
+        exhaustionReasons.push('Breakdown climax candle bouncing immediately — short-squeeze risk');
+      }
+    } else {
+      if (rsiTrig != null && rsiTrig <= 28) {
+        exhaustionReasons.push(`RSI ${r1(rsiTrig)} oversold climax (≤28)`);
+      }
+      if (distEma21Atr != null && distEma21Atr <= -2.05) {
+        exhaustionReasons.push(`Price EMA21 se ${distEma21Atr}×ATR neeche (oversold dump stretch)`);
+      } else if (distVwapAtr != null && distVwapAtr <= -2.35 && (distEma21Atr == null || distEma21Atr <= -1.45) && barsInDirection >= 8) {
+        exhaustionReasons.push(`Price VWAP (${distVwapAtr}×ATR) aur EMA21 (${distEma21Atr}×ATR) dono se door (Bar #${barsInDirection})`);
+      }
+      if (barsInDirection >= 14 && !recentPullbackTouch && (distEma21Atr == null || distEma21Atr <= -1.55)) {
+        exhaustionReasons.push(`Aged bearish wave (Bar #${barsInDirection} bina bounce retest) — short-squeeze bounce risk`);
+      }
+      if (distEma21Atr != null && distEma21Atr <= -1.45 && (macdSlope > 0 || (lastBar && lastBar.close > lastBar.open && lowerWickPct >= 0.35))) {
+        exhaustionReasons.push('Selling momentum decelerating — dead-cat bounce risk');
+      }
+      if (roc6 <= -Math.max(0.9, atrPctEst * 2.8) && (rsiTrig == null || rsiTrig <= 35) && (lastBar?.close >= lastBar?.open || lowerWickPct >= 0.38)) {
+        exhaustionReasons.push(`6-bar dump ${r2(roc6)}% stalling with lower wick`);
+      }
+      if (!exhaustionReasons.length && ((distEma21Atr != null && distEma21Atr <= -1.35) || (distVwapAtr != null && distVwapAtr <= -1.65 && (distEma21Atr == null || distEma21Atr <= -1.1)) || (rsiTrig != null && rsiTrig <= 32))) {
+        waitPullbackReason = `Trend BEARISH hai par price ${distEma21Atr ?? distVwapAtr}×ATR neeche ja chuka hai — EMA9/21 (${idealZoneLow ?? '—'}–${idealZoneHigh ?? '—'}) bounce/retest par short lo`;
+      }
+    }
+  }
+
+  if (exhaustionReasons.length > 0) {
+    return {
+      action: 'LATE_EXHAUSTED',
+      badge: '🛑 LATE / EXHAUSTED',
+      headline: `Trend Already Ran — Reversal Risk (DO NOT CHASE ${tfDir > 0 ? 'LONG' : 'SHORT'})`,
+      ruleText: `${exhaustionReasons[0]}. Late entry par turant pullback reversal SL hit karta hai — Auto Live & Paper BLOCKED jab tak fresh pullback (${idealZoneLow ?? '—'}–${idealZoneHigh ?? '—'}) na aaye.`,
+      allowAutoEntry: false,
+      isLateOrExhausted: true,
+      barsInDirection,
+      distEma21Atr,
+      distVwapAtr,
+      idealZoneLow,
+      idealZoneHigh,
+      exhaustionReasons,
+    };
+  }
+
+  if (waitPullbackReason) {
+    return {
+      action: 'WAIT_PULLBACK',
+      badge: '⏳ WAIT PULLBACK',
+      headline: `Extended — ${tfDir > 0 ? 'Dip' : 'Bounce'} Retest Par Entry Lo`,
+      ruleText: waitPullbackReason,
+      allowAutoEntry: false,
+      isLateOrExhausted: false,
+      barsInDirection,
+      distEma21Atr,
+      distVwapAtr,
+      idealZoneLow,
+      idealZoneHigh,
+      exhaustionReasons: [waitPullbackReason],
+    };
+  }
+
+  // Check if recent 3 closed bars dipped/bounced to EMA9/21/VWAP and reclaimed cleanly
+  const prior3 = bars.slice(-4, -1);
+  const pullbackReclaimNow = tfDir === 1
+    ? Boolean(e21 != null && prior3.some(c => c.low <= Math.max(e21, e9 ?? e21) * 1.0015) && spot >= (e9 ?? e21) && (lastBar == null || lastBar.close >= lastBar.open || spot > prevBar?.close))
+    : Boolean(e21 != null && prior3.some(c => c.high >= Math.min(e21, e9 ?? e21) * 0.9985) && spot <= (e9 ?? e21) && (lastBar == null || lastBar.close <= lastBar.open || spot < prevBar?.close));
+
+  const alignedAnchor = stCtx == null || stCtx.direction === tfDir;
+  const sqNote = isSqueezeBreakout ? ' + TTM Squeeze Breakout' : '';
+
+  if (pullbackReclaimNow && !freshFlip) {
+    return {
+      action: 'PULLBACK_READY',
+      badge: `🎯 ENTER NOW · ${tfDir > 0 ? 'DIP RECLAIM' : 'BOUNCE REJECT'}`,
+      headline: `${tfDir > 0 ? 'Bullish Pullback Reclaim' : 'Bearish Retest Rejection'} Ready`,
+      ruleText: `EMA9/21/VWAP retest (${idealZoneLow ?? '—'}–${idealZoneHigh ?? '—'}) ke baad ${tfDir > 0 ? 'bullish reclaim' : 'bearish reject'} confirm${sqNote} — Auto Live & Paper ke liye optimal high-RR entry.`,
+      allowAutoEntry: true,
+      isLateOrExhausted: false,
+      barsInDirection,
+      distEma21Atr,
+      distVwapAtr,
+      idealZoneLow,
+      idealZoneHigh,
+      exhaustionReasons: [],
+    };
+  }
+
+  if (freshFlip || (alignedAnchor && (distEma9Atr == null || Math.abs(distEma9Atr) <= 1.2) && (macdHist == null || (tfDir > 0 ? macdHist >= 0 : macdHist <= 0)) && (tfDir > 0 ? roc3 >= 0 : roc3 <= 0))) {
+    return {
+      action: 'ENTER_NOW',
+      badge: `⚡ ENTER NOW · ${freshFlip ? `FRESH BAR #${Math.max(1, barsInDirection)}` : 'TREND IN-ZONE'}`,
+      headline: `${tfDir > 0 ? 'Fresh Bullish Entry' : 'Fresh Bearish Entry'}${sqNote}`,
+      ruleText: `${freshFlip ? `SuperTrend abhi turn hua (Bar #${Math.max(1, barsInDirection)})` : 'Price EMA9/21/VWAP sweet-spot me hai'} aur RSI/MACD fresh hai — Auto Live & Paper entry ke liye safe window.`,
+      allowAutoEntry: true,
+      isLateOrExhausted: false,
+      barsInDirection,
+      distEma21Atr,
+      distVwapAtr,
+      idealZoneLow,
+      idealZoneHigh,
+      exhaustionReasons: [],
+    };
+  }
+
+  return {
+    action: 'WAIT_PULLBACK',
+    badge: '⏳ WAIT TRIGGER / RETEST',
+    headline: `Retest Ya Confirmation Candle Ka Wait Karein`,
+    ruleText: `Trend ${tfDir > 0 ? 'BULLISH' : 'BEARISH'} hai par entry-bar trigger ya EMA9/21 (${idealZoneLow ?? '—'}–${idealZoneHigh ?? '—'}) retest pending hai — fake entry se bachne ke liye confirmation par enter karein.`,
+    allowAutoEntry: false,
+    isLateOrExhausted: false,
+    barsInDirection,
+    distEma21Atr,
+    distVwapAtr,
+    idealZoneLow,
+    idealZoneHigh,
+    exhaustionReasons: [],
+  };
+}
+
 function rollingTwap(bars, n = 48) {
   if (!Array.isArray(bars) || bars.length === 0) return null;
   const slice = bars.slice(-Math.min(bars.length, n));
@@ -92,6 +353,20 @@ function emptyTrendFollow(reason = 'Insufficient candle data') {
     squeezeOn: false,
     squeezeFired: false,
     efficiencyRatio: null,
+    entryTiming: {
+      action: 'NO_TRADE',
+      badge: 'WAIT / NO DATA',
+      headline: reason,
+      ruleText: 'Candles unavailable — wait for live feed.',
+      allowAutoEntry: false,
+      isLateOrExhausted: false,
+      barsInDirection: 0,
+      distEma21Atr: null,
+      distVwapAtr: null,
+      idealZoneLow: null,
+      idealZoneHigh: null,
+      exhaustionReasons: [reason],
+    },
     levels: null,
     perpPositioning: null,
     indicatorChecklist: [],
@@ -401,6 +676,24 @@ export function computeCryptoTrendFollow({
     tfDir = -1;
   }
 
+  const barsInDirection = stTrig ? countBarsInStDirection(primary, stTrig.direction, 24) : 0;
+  const entryTiming = evaluateCryptoEntryTiming({
+    bars: primary,
+    spot,
+    tfDir,
+    isChop,
+    isSqueezeBreakout,
+    stCtx,
+    stTrigFlip,
+    barsInDirection,
+    e9,
+    e21,
+    vwLine,
+    atrTrig,
+    rsiTrig,
+    macdTrig,
+  });
+
   return {
     symbol,
     available: true,
@@ -416,6 +709,7 @@ export function computeCryptoTrendFollow({
     squeezeOn: Boolean(sqTrig?.squeezeOn),
     squeezeFired: Boolean(sqTrig?.squeezeFired),
     efficiencyRatio: erTrig != null ? r2(erTrig) : null,
+    entryTiming,
     levels: {
       spot: rPx(spot),
       stTrigDir: stTrig?.direction ?? 0,
@@ -453,14 +747,32 @@ export function computeCryptoTrendFollow({
 }
 
 const PULSE_ANCHORS = ['BTC', 'ETH', 'SOL', 'XAU', 'XAG'];
+const NON_CRYPTO_PULSE_SYMBOLS = new Set([
+  'NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMZN', 'GOOGL', 'AMD', 'SPY', 'QQQ',
+  'RELIANCE', 'TCS', 'HDFCBANK', 'ICICIBANK', 'INFY', 'SBIN', 'BHARTIARTL',
+  'LT', 'AXISBANK', 'KOTAKBANK', 'ITC', 'SUNPHARMA', 'BAJFINANCE', 'MARUTI',
+  'NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY',
+]);
+
+function isCryptoOrMetalPulseRow(r) {
+  if (!r?.symbol) return false;
+  const s = String(r.symbol).toUpperCase().replace(/^B-/, '');
+  const mkt = String(r.market || '').toUpperCase();
+  const ac = String(r.assetClass || '').toUpperCase();
+  if (ac === 'EQUITY_SIM' || ac === 'INDIA') return false;
+  if (mkt === 'GLOBALFUTURES' || mkt === 'EQUITY_SIM' || mkt === 'INDIA') return false;
+  if (NON_CRYPTO_PULSE_SYMBOLS.has(s)) return false;
+  return true;
+}
 
 /**
- * Summarize real-time Bullish vs Bearish regime across anchor symbols & board universe.
+ * Summarize real-time Bullish vs Bearish regime across Crypto & Metals (XAU/XAG) ONLY.
+ * Never counts US stocks (EQUITY_SIM / GLOBALFUTURES) or India NSE equities.
  */
 export function buildCryptoMarketPulse(rows = [], metalsRows = [], allRows = []) {
   const bySym = new Map();
   for (const r of [...(allRows || []), ...(metalsRows || []), ...(rows || [])]) {
-    if (!r?.symbol) continue;
+    if (!isCryptoOrMetalPulseRow(r)) continue;
     const s = String(r.symbol).toUpperCase();
     if (!bySym.has(s) || (r.trendFollow?.available && !bySym.get(s)?.trendFollow?.available)) {
       bySym.set(s, r);
@@ -475,7 +787,7 @@ export function buildCryptoMarketPulse(rows = [], metalsRows = [], allRows = [])
     anchors.push({
       symbol: sym,
       assetClass: r.assetClass || (sym === 'XAU' || sym === 'XAG' ? 'METALS' : 'CRYPTO'),
-      side: r.side ?? null,
+      side: r.trendFollowConflict ? null : (r.side ?? null),
       ltp: r.ltp ?? r.plan?.entry ?? null,
       quoteCcy: r.quoteCcy || 'USDT',
       superScore: r.superScore ?? null,
@@ -488,6 +800,9 @@ export function buildCryptoMarketPulse(rows = [], metalsRows = [], allRows = [])
       regimeLabel: tf?.regimeLabel || r.regime || 'MIXED',
       isChop: Boolean(tf?.isChop),
       isSqueezeBreakout: Boolean(tf?.isSqueezeBreakout),
+      entryAction: tf?.entryTiming?.action ?? null,
+      entryBadge: tf?.entryTiming?.badge ?? null,
+      allowAutoEntry: tf?.entryTiming?.allowAutoEntry ?? null,
       stTrigLine: tf?.levels?.stTrigLine ?? null,
       stTrigDir: tf?.levels?.stTrigDir ?? 0,
       vwapLine: tf?.levels?.vwapLine ?? null,

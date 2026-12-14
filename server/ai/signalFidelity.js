@@ -224,6 +224,12 @@ export function evaluateSignalFidelity({
   if (row?.trapVeto === true) hardReasons.push('trap veto');
   if (row?.zoneWallVeto === true) hardReasons.push('zone-wall veto');
   if (row?.boardSideConflict === true) hardReasons.push('board side conflict');
+  if (row?.trendFollowConflict === true || (row?.trendFollow?.available && s && row.trendFollow.dir !== 0 && ((s === 'LONG' && row.trendFollow.dir === -1) || (s === 'SHORT' && row.trendFollow.dir === 1)))) {
+    hardReasons.push('trend-follow conflict');
+  }
+  if (row?.trendFollow?.isChop === true) hardReasons.push('trend-follow sideways chop');
+  if (row?.trendFollow?.entryTiming?.isLateOrExhausted === true) hardReasons.push('late/exhausted trend entry');
+  if (row?.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') hardReasons.push('wait for pullback retest');
 
   // Soft evidence: each is a genuine confirmation, never fabricated.
   const soft = [

@@ -1335,7 +1335,7 @@ export function registerAITradingRoutes(app, deps) {
         requireTargets: true,
         directionVerified: row.directionVerified === true,
         conflictFlags: {
-          boardSideConflict: row.boardSideConflict === true,
+          boardSideConflict: row.boardSideConflict === true || row.trendFollowConflict === true,
           svaConflict: row.svaConflict === true,
           councilConflict: row.councilConflict === true,
           trapVeto: row.trapVeto === true,
@@ -1589,11 +1589,15 @@ export function registerAITradingRoutes(app, deps) {
       if (row.reversalRisk || row.trigger?.opposingFlow) dirGateHits.push('active reversal / opposing flow');
       if (!row.directionVerified) dirGateHits.push('direction not pakka verified');
       if (Number(row.superScore) < 65) dirGateHits.push(`score ${row.superScore} < ACTION floor 65`);
+      if (row.trendFollowConflict) dirGateHits.push(`real-time trend-follow opposite (${row.trendFollow?.verdict || 'conflict'} vs ${side})`);
+      if (row.trendFollow?.isChop) dirGateHits.push('sideways chop regime (low ER/ADX)');
+      if (row.trendFollow?.entryTiming?.isLateOrExhausted) dirGateHits.push(`late/exhausted trend move (${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'})`);
+      else if (row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') dirGateHits.push('extended — wait for pullback retest');
       if (dirGateHits.length) {
         const gateMsg = `${symbol}: LIVE order blocked — ${dirGateHits.join(' · ')}`;
         return res.status(409).json({ ok: false, blocked: true, error: gateMsg, reason: gateMsg });
       }
-      if (row.trapVeto || row.zoneWallVeto || row.reversalRisk || row.trigger?.opposingFlow) {
+      if (row.trapVeto || row.zoneWallVeto || row.reversalRisk || row.trigger?.opposingFlow || row.trigger?.postPeakTrap) {
         const vetoMsg = `${symbol}: ${row.trapVeto ? 'Liquidity Sweep Trap Veto' : row.zoneWallVeto ? 'Fresh Supply/Demand Zone Wall Veto' : 'Active Bar Reversal / Exhaustion Risk'} detected — entry blocked`;
         return res.status(409).json({ ok: false, blocked: true, error: vetoMsg, reason: vetoMsg });
       }
@@ -1636,7 +1640,7 @@ export function registerAITradingRoutes(app, deps) {
         requireTargets: true,
         directionVerified: row.directionVerified === true,
         conflictFlags: {
-          boardSideConflict: row.boardSideConflict === true,
+          boardSideConflict: row.boardSideConflict === true || row.trendFollowConflict === true,
           svaConflict: row.svaConflict === true,
           councilConflict: row.councilConflict === true,
           trapVeto: row.trapVeto === true,
