@@ -520,6 +520,7 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
         // v21.41.0: strict STRONG/ELITE auto policy is the new default; this
         // test pins the LEGACY stored-floor contract, so opt out explicitly.
         autoStrongOnly: false,
+        liquidUniverseRestrict: false,
         desks: { india: false, crypto: true },
       },
     });
@@ -579,6 +580,7 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
       config: {
         enabled: true, executionMode: 'live', multiTradeMode: true, maxConcurrentTrades: 3,
         universalTradeAll: true, universalLiveFloor: 50,
+        liquidUniverseRestrict: false,
         desks: { india: false, crypto: true },
       },
     });
@@ -616,6 +618,7 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
         universalTradeAll: true, universalLiveFloor: 50,
         // v21.41.0: legacy floor contract — explicit opt-out of STRONG-only.
         autoStrongOnly: false,
+        liquidUniverseRestrict: false,
         desks: { india: false, crypto: true },
       },
     });
@@ -655,6 +658,7 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
         // `paperLiveParity` intentionally applies fidelity to paper and would
         // block this 60-score row on family minScore (65). Opt out explicitly.
         paperLiveParity: false,
+        liquidUniverseRestrict: false,
         desks: { india: false, crypto: true },
       },
     });

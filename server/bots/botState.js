@@ -33,16 +33,19 @@ export function loadBotState(stateDir, botId) {
  * @param {Object} state - State object to save
  */
 export function saveBotState(stateDir, botId, state) {
-  try {
-    const statePath = getStatePath(stateDir, botId);
-    const dir = path.dirname(statePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
-  } catch (e) {
-    console.error(`[botState] Failed to save state for ${botId}:`, e?.message || e);
+  if (!botId || !String(botId).trim()) {
+    throw new Error('botId is required for saveBotState');
   }
+  const cleanId = String(botId).trim();
+  const statePath = getStatePath(stateDir, cleanId);
+  const dir = path.dirname(statePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const payload = { ...(state && typeof state === 'object' ? state : {}), bot: cleanId };
+  const tmpPath = `${statePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmpPath, statePath);
 }
 
 /**
@@ -74,8 +77,16 @@ export function getEventsPath(stateDir, botId) {
 export function appendEvent(stateDir, botId, event) {
   try {
     const eventsPath = getEventsPath(stateDir, botId);
-    const eventsLine = JSON.stringify(event) + '\n';
-    fs.appendFileSync(eventsPath, eventsLine, 'utf8');
+    const dir = path.dirname(eventsPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const record = {
+      ...(event && typeof event === 'object' ? event : {}),
+      bot: event?.bot || botId,
+      at: event?.at ?? Date.now(),
+    };
+    fs.appendFileSync(eventsPath, JSON.stringify(record) + '\n', 'utf8');
   } catch (e) {
     console.error(`[botState] Failed to append event for ${botId}:`, e?.message || e);
   }
@@ -181,11 +192,36 @@ export function clearOldAttempts(stateDir, botId, maxAgeMinutes = 1440) {
 
 export function killSwitchActive(stateDir, botId) {
   try {
+    if (fs.existsSync(path.join(stateDir, `STOP_${botId}`))) return true;
     const state = loadBotState(stateDir, botId) || {};
     return state.killSwitch === true;
   } catch {
     return false;
   }
+}
+
+/**
+ * List all botIds that currently have an active kill switch (STOP_<botId> or state.killSwitch === true).
+ * @param {string} stateDir - Base state directory
+ * @returns {string[]}
+ */
+export function activeKillSwitches(stateDir) {
+  const out = new Set();
+  try {
+    if (!fs.existsSync(stateDir)) return [];
+    const entries = fs.readdirSync(stateDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      if (ent.name.startsWith('STOP_') && ent.name !== 'STOP_ALL') {
+        out.add(ent.name.slice(5));
+      } else if (ent.name.endsWith('.json') && ent.name !== 'global_pause.json') {
+        const botId = ent.name.slice(0, -5);
+        const st = loadBotState(stateDir, botId);
+        if (st?.killSwitch === true) out.add(botId);
+      }
+    }
+  } catch { /* ignore */ }
+  return [...out].sort();
 }
 
 /**
@@ -195,6 +231,7 @@ export function killSwitchActive(stateDir, botId) {
  */
 export function globalPauseActive(stateDir) {
   try {
+    if (fs.existsSync(path.join(stateDir, 'STOP_ALL'))) return true;
     const state = loadBotState(stateDir, 'global_pause') || {};
     return state.globalPause === true;
   } catch {
@@ -208,21 +245,33 @@ export function globalPauseActive(stateDir) {
  * @param {string} botId - Bot identifier
  * @param {boolean} state - True to activate kill switch
  * @param {string} [note] - Optional note
+ * @returns {boolean}
  */
 export function setKillSwitch(stateDir, botId, state, note) {
+  const active = Boolean(state);
   try {
+    if (!fs.existsSync(stateDir)) {
+      fs.mkdirSync(stateDir, { recursive: true });
+    }
+    const stopFile = path.join(stateDir, `STOP_${botId}`);
+    if (active) {
+      fs.writeFileSync(stopFile, JSON.stringify({ bot: botId, note: note || '', at: Date.now() }), 'utf8');
+    } else if (fs.existsSync(stopFile)) {
+      fs.unlinkSync(stopFile);
+    }
     const statePath = path.join(stateDir, `${botId}.json`);
     let stateData = {};
     try {
       const content = fs.readFileSync(statePath, 'utf8');
       stateData = JSON.parse(content);
     } catch { /* start with clean state object when file missing or invalid */ }
-    stateData.killSwitch = state;
+    stateData.killSwitch = active;
     if (note) stateData.killSwitchNote = note;
     fs.writeFileSync(statePath, JSON.stringify(stateData, null, 2), 'utf8');
   } catch {
     // best-effort only
   }
+  return active;
 }
 
 export default {
@@ -235,6 +284,7 @@ export default {
   readEvents,
   appendEvent,
   killSwitchActive,
+  activeKillSwitches,
   globalPauseActive,
   setKillSwitch
 };

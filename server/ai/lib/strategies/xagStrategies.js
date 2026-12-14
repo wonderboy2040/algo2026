@@ -32,7 +32,6 @@ function xagGoldRatioLeadLag(candles) {
   if (candles.length < 40) return null;
   const closes = closeArr(candles);
   const ap = atrPct(candles);
-  const window = Math.min(60, candles.length);
   const ema20 = emaSeries(closes, 20);
   const ema50 = emaSeries(closes, 50);
   if (!ema20 || !ema50) return null;
@@ -94,7 +93,7 @@ function xagMomentumBurst(candles) {
   const rsiV = rsi(closes, 14);
   const rsiOk = dir === 1 ? (rsiV != null && rsiV >= 50 && rsiV <= 70) : (rsiV != null && rsiV <= 50 && rsiV >= 30);
   let strength = dir === 0 ? 0 : 0.56;
-  if (dir !== 0 && ribbonBull || ribbonBear) strength += 0.12;
+  if (dir !== 0 && (ribbonBull || ribbonBear)) strength += 0.12;
   if (dir !== 0 && momentumOk) strength += 0.10;
   if (dir !== 0 && rsiOk) strength += 0.08;
   return vote({
@@ -221,7 +220,6 @@ function xagNyOpenMomentum(candles) {
     });
   }
   const dir = emaBull ? 1 : -1;
-  const prevClose = closes[i - 1] || close;
   const bodyPct = Math.abs(close - candles[i].open) / (ap?.a || 1);
   const strongCandle = bodyPct >= 0.8;
   const recentVol = candles.slice(-4).reduce((s, c) => s + (c.volume || 0), 0);

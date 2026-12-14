@@ -132,13 +132,14 @@ describe('tradePlanner — plan discipline (levels, RR, SL floor)', () => {
     expect(plan.bias).toBe('LONG');
   });
 
-  it('SL/T1/T2 obey the 1R / 2R geometry (long)', () => {
+  it('SL/T1/T2 obey the 0.8R / 2R INTRADAY measured geometry (long)', () => {
     const { entry, stopLoss, t1, t2 } = plan.plan;
     const risk = entry - stopLoss;
     expect(risk).toBeGreaterThan(0);
-    expect(t1 - entry).toBeCloseTo(risk, 1);
+    // v21.51.0 F3: INTRADAY T1 = 0.8R reachable target; T2 = 2R runner
+    expect(t1 - entry).toBeCloseTo(0.8 * risk, 1);
     expect(t2 - entry).toBeCloseTo(2 * risk, 1);
-    expect(plan.plan.grossRR).toEqual({ t1: 1, t2: 2 });
+    expect(plan.plan.grossRR).toEqual({ t1: 0.8, t2: 2 });
   });
 
   it('SL is never tighter than 0.9×ATR(trigger) — noise-proof floor', () => {

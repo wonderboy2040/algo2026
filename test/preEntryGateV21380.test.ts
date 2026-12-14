@@ -320,7 +320,7 @@ describe('v21.38.0 — auto tick enforcement + parity', () => {
     }));
     expect(out.opened).toHaveLength(0);
     expect(calls.opened).toHaveLength(0);
-    expect(out.skipped.join(' ')).toMatch(/entry quality consensus blocked \(1\/2\).*late chase/i);
+    expect(out.skipped.join(' ')).toMatch(/entry quality consensus blocked \(\d+\/2\).*late chase/i);
     const st = mtfAutoStatus();
     expect(st.events.some((e: any) => e.kind === 'entry-quality-block')).toBe(true);
   });

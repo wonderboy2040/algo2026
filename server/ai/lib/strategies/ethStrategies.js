@@ -8,12 +8,9 @@
 //   4. Golden Pocket 0.618-0.786 Fib + VWAP (75%+ win rate when confirmed)
 //   5. Staking Flow Accumulation (long-term demand bias, 66-72%)
 // ============================================================
-import { atr, emaSeries, fairValueGap, rsi } from '../indicators.js';
+import { atr, emaSeries, rsi } from '../indicators.js';
 import {
-  detectOrderBlock, detectSweep, swingStructure,
-} from '../smc.js';
-import {
-  closeArr, rrLevels, vote, inUtcWindow,
+  closeArr, rrLevels, vote,
 } from './common.js';
 
 function atrPct(candles) {
@@ -56,14 +53,17 @@ function ethVwapRsiDiv(candles) {
   const closes = closeArr(candles);
   const rsiV = rsi(closes, 14);
   const prevRsi = closes.length > 20 ? rsi(closes.slice(0, -1), 14) : null;
-  const ap = atrPct(candles);
   const close = closes[closes.length - 1];
   const prevClose = closes.length > 1 ? closes[closes.length - 2] : close;
   const e50 = closes.length >= 55 ? emaSeries(closes, 50) : null;
   const ema50 = e50 ? e50[e50.length - 1] : null;
   const atr14 = atr(candles, 14) || 0;
-  const vwapEst = candles.reduce((s, c) => s + c.close * (c.volume || 0), 0) / (candles.slice(-20).reduce((s, c) => s + (c.volume || 0), 0) || 1);
-  const nearVwap = Math.abs(close - vwapEst) <= 1.2 * atr14;
+  const vwBars = candles.slice(-20);
+  const vwVol = vwBars.reduce((s, c) => s + (c.volume || 0), 0);
+  const vwapEst = vwVol > 0
+    ? vwBars.reduce((s, c) => s + c.close * (c.volume || 0), 0) / vwVol
+    : vwBars.reduce((s, c) => s + c.close, 0) / vwBars.length;
+  const nearVwap = atr14 > 0 ? Math.abs(close - vwapEst) <= 1.2 * atr14 : false;
   const bullishDiv = rsiV != null && prevRsi != null && close < prevClose && rsiV > prevRsi && rsiV >= 45 && rsiV <= 65;
   const bearishDiv = rsiV != null && prevRsi != null && close > prevClose && rsiV < prevRsi && rsiV <= 55 && rsiV >= 35;
   const emaOk = ema50 != null ? (close > ema50 ? 1 : close < ema50 ? -1 : 0) : 0;
@@ -71,10 +71,11 @@ function ethVwapRsiDiv(candles) {
   let strength = dir === 0 ? 0 : 0.66;
   if (dir !== 0 && nearVwap) strength += 0.1;
   if (dir !== 0 && emaOk === dir) strength += 0.06;
+  const divLabel = dir === 1 ? 'Bullish RSI divergence' : dir === -1 ? 'Bearish RSI divergence' : 'No RSI divergence';
   return vote({
     id: 'eth_vwap_rsi_div', name: 'ETH: VWAP + RSI Divergence', family: 'momentum',
     dir, strength,
-    reasons: [`${dir === 1 ? 'Bullish' : 'Bearish'} RSI divergence${nearVwap ? ' at VWAP' : ''}${emaOk === dir ? ' + EMA50 aligned' : ''} RSI ${rsiV != null ? Math.round(rsiV) : '—'}`],
+    reasons: [`${divLabel}${nearVwap ? ' at VWAP' : ''}${emaOk === dir ? ' + EMA50 aligned' : ''} RSI ${rsiV != null ? Math.round(rsiV) : '—'}`],
     levels: dir !== 0 ? rrLevels({ dir, entry: close, stop: dir === 1 ? Math.min(...candles.slice(-6).map(c => c.low)) : Math.max(...candles.slice(-6).map(c => c.high)) }) : null,
     meta: { rsiDiv: dir !== 0, nearVwap, rsi: rsiV, vwap: vwapEst },
   });

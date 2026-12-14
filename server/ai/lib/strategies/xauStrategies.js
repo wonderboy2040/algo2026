@@ -10,7 +10,7 @@
 // ============================================================
 import { atr, emaSeries, rsi } from '../indicators.js';
 import {
-  detectSweep, swingStructure,
+  detectSweep,
 } from '../smc.js';
 import {
   closeArr, rrLevels, vote, inUtcWindow,
@@ -43,11 +43,11 @@ function xauWyckoffSpring(candles) {
     });
   }
   const close = candles[candles.length - 1].close;
-  const closes = closeArr(candles);
-  const swings = candles.slice(-40).reduce((acc, c, i) => {
-    if (i > 0 && i < candles.slice(-40).length - 1) {
-      const prev = candles.slice(-40)[i - 1];
-      const next = candles.slice(-40)[i + 1];
+  const recent40 = candles.slice(-40);
+  const swings = recent40.reduce((acc, c, i) => {
+    if (i > 0 && i < recent40.length - 1) {
+      const prev = recent40[i - 1];
+      const next = recent40[i + 1];
       if (c.low < prev.low && c.low < next.low) acc.lows.push({ price: c.low, i });
       if (c.high > prev.high && c.high > next.high) acc.highs.push({ price: c.high, i });
     }

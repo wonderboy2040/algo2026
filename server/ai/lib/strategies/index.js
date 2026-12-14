@@ -142,9 +142,10 @@ export function evaluateStrategies(candlesIn, opts = {}) {
   }
 
   const meta = classifyStrategyRegime(candles);
-  // v21.44.3: asset-specific strategies take priority over generic 25
+  // Asset-specific setups augment the core 25-strategy playbook so BTC/ETH/XAU/XAG
+  // never lose SuperTrend/Ichimoku/ADX/Breakout coverage outside session killzones.
   const assetStrategies = opts.market && opts.symbol ? resolveStrategies(opts.symbol) : null;
-  const registry = assetStrategies || STRATEGY_REGISTRY;
+  const registry = assetStrategies ? [...assetStrategies, ...STRATEGY_REGISTRY] : STRATEGY_REGISTRY;
   const totalStrategies = registry.length;
   const votes = [];
   for (const s of registry) {
@@ -166,7 +167,7 @@ export function evaluateStrategies(candlesIn, opts = {}) {
   if (readyCount === 0) {
     return {
       ok: false, reason: 'no strategy had enough data',
-      votes: [], readyCount: 0, totalStrategies: STRATEGY_COUNT,
+      votes: [], readyCount: 0, totalStrategies,
       side: null, dir: 0, confidence: 0, agreement: 0,
       regime: meta, families: {}, votesFor: 0, votesAgainst: 0, neutral: 0,
       topDrivers: [], dissent: [], fit: 'NEUTRAL',
@@ -239,7 +240,7 @@ export function evaluateStrategies(candlesIn, opts = {}) {
     ok: true,
     asOf: Date.now(),
     bars: candles.length,
-    totalStrategies: STRATEGY_COUNT,
+    totalStrategies,
     readyCount,
     votes,
     side,

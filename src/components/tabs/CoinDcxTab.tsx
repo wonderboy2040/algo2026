@@ -334,7 +334,10 @@ export default memo(function CoinDcxTab() {
   // hain (server FUT_<base> namespace — B-XAU_USDT is a normal USDT
   // perp; signals board par market 'FUTURES' carry karte hain).
   const metalsSyms = useMemo(() => (metals?.signals || []).map(s => s.symbol), [metals]);
-  const futWatch = useMemo(() => [...new Set([...futSyms, ...metalsSyms])], [futSyms, metalsSyms]);
+  const futWatch = useMemo(
+    () => [...new Set(['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB', 'AVAX', 'LINK', 'SUI', 'XAU', 'XAG', ...futSyms, ...metalsSyms])],
+    [futSyms, metalsSyms],
+  );
   const cxLive = useCxLivePrices(true, NO_SPOT_SYMS, futWatch, globSyms);
   const liveFor = cxLive.forSignal;
   // v21.23.13 [CRYPTO PAPER DESK]: desk-scoped paper panel (desk="CRYPTO") —
@@ -686,6 +689,7 @@ export default memo(function CoinDcxTab() {
             market={desk === 'METALS' ? 'METALS' : desk === 'GLOBAL' ? 'GLOBALFUTURES' : 'CRYPTO'}
             canLive={desk === 'GLOBAL' ? false : canLive}
             walletINR={(state as unknown as { wallet?: { equityINR?: number } })?.wallet?.equityINR ?? state?.config?.maxOrderINR ?? null}
+            livePrices={paperLivePrices}
             onPaperOpened={() => { void refreshPositions(); setPaperDeskTick(x => x + 1); }}
             onExecuteLive={(row, lev) => {
               setToast({ ok: true, text: `⚡ Live CoinDCX order placed: ${row.symbol} ${row.side} (${lev}x · 100% Wallet · Full Position Control)` });

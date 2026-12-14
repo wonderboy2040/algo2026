@@ -10,7 +10,7 @@
 // ============================================================
 import { atr, emaSeries, fairValueGap, rsi } from '../indicators.js';
 import {
-  detectOrderBlock, detectSweep, ictKillZone, swingStructure,
+  detectOrderBlock, detectSweep,
 } from '../smc.js';
 import {
   closeArr, rrLevels, vote, inUtcWindow,
@@ -37,7 +37,6 @@ function btcSweepObGrab(candles) {
   const minWick = ap ? ap.pct * 0.08 : 0;
   const wickOk = sweep.wick >= minWick;
   const close = candles[candles.length - 1].close;
-  const closes = closeArr(candles);
   const ob = detectOrderBlock(candles, 1.5, 80);
   const obDir = ob?.dir || 0;
   const obNear = ob ? ob.nearPct <= 2.5 : false;
@@ -118,19 +117,29 @@ function btcEmaRibbonRsiDiv(candles) {
     });
   }
   const dir = ribbonUp ? 1 : -1;
-  const nearEma21 = Math.abs(close - e21n) <= atr(candles, 14) || 0;
+  const atrVal = atr(candles, 14) || 0;
+  const nearEma21 = atrVal > 0 && Math.abs(close - e21n) <= atrVal;
   const rsiV = rsi(closes, 14);
   const prevRsi = closes.length > 20 ? rsi(closes.slice(0, -1), 14) : null;
   let rsiDiv = false;
   if (rsiV != null && prevRsi != null && nearEma21) {
-    const prevLow = Math.min(...closes.slice(-6, -1));
-    const prevRsiLow = Math.min(...closes.slice(-6, -1).map((_, idx, arr) => {
+    const prevRsis = closes.slice(-6, -1).map((_, idx) => {
       const sub = closes.slice(0, closes.length - 6 + idx);
       return sub.length > 14 ? rsi(sub, 14) : null;
-    }).filter(v => v != null));
-    if (prevLow < close && prevRsiLow != null && rsiV > prevRsiLow) rsiDiv = true;
+    }).filter(v => v != null);
+    if (prevRsis.length > 0) {
+      if (dir === 1) {
+        const prevLow = Math.min(...closes.slice(-6, -1));
+        const prevRsiLow = Math.min(...prevRsis);
+        if (prevLow < close && rsiV > prevRsiLow) rsiDiv = true;
+      } else {
+        const prevHigh = Math.max(...closes.slice(-6, -1));
+        const prevRsiHigh = Math.max(...prevRsis);
+        if (prevHigh > close && rsiV < prevRsiHigh) rsiDiv = true;
+      }
+    }
   }
-  const pullback = nearEma21 || Math.abs(close - e21n) / (atr(candles, 14) || 1) <= 1.5;
+  const pullback = nearEma21 || (atrVal > 0 && Math.abs(close - e21n) / atrVal <= 1.5);
   const dir2 = pullback ? dir : 0;
   let strength = dir2 === 0 ? 0 : 0.62;
   if (dir2 !== 0 && rsiDiv) strength += 0.12;
@@ -138,7 +147,7 @@ function btcEmaRibbonRsiDiv(candles) {
   return vote({
     id: 'btc_ema_ribbon_rsi', name: 'BTC: EMA Ribbon + RSI Div', family: 'trend',
     dir: dir2, strength,
-    reasons: [`${ribbonUp ? 'Bullish' : 'Bearish'} ribbon${pullback ? ' + pullback to EMA21' : ''}${rsiDiv ? ' + RSI bullish div' : ''} RSI ${rsiV != null ? Math.round(rsiV) : '—'}`],
+    reasons: [`${ribbonUp ? 'Bullish' : 'Bearish'} ribbon${pullback ? ' + pullback to EMA21' : ''}${rsiDiv ? ` + RSI ${dir === 1 ? 'bullish' : 'bearish'} div` : ''} RSI ${rsiV != null ? Math.round(rsiV) : '—'}`],
     levels: dir2 !== 0 ? rrLevels({ dir: dir2, entry: close, stop: dir2 === 1 ? Math.min(...candles.slice(-6).map(c => c.low)) : Math.max(...candles.slice(-6).map(c => c.high)) }) : null,
     meta: { ribbonUp, pullback, rsiDiv, rsi: rsiV },
   });
@@ -187,7 +196,6 @@ function btcEtfFlowBias(candles) {
   const isWed = dayOfWeek === 3;
   const closes = closeArr(candles);
   const rsiV = rsi(closes, 14);
-  const ap = atrPct(candles);
   if (!isWed) {
     return vote({
       id: 'btc_etf_flow', name: 'BTC: ETF Flow Bias (Wed)', family: 'momentum',

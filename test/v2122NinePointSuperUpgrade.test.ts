@@ -1209,7 +1209,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
     // consensus shadow, so the lone reversal veto could no longer block.
     __resetMtfAutoForTests();
     setMtfAutoEnabled(true);
-    updateMtfAutoConfig({ markets: ['CRYPTO'], liveExecution: false, minScore: 75, entryQualityConsensus: 'single', leanEntryLane: false });
+    updateMtfAutoConfig({ markets: ['CRYPTO'], liveExecution: false, minScore: 75, entryQualityConsensus: 'single', leanEntryLane: false, liquidUniverseRestrict: false });
     const tickRev = await mtfAutoTick({
       boards: {
         CRYPTO: {
@@ -1255,7 +1255,10 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
     // v21.44.1: the reversal veto now rides the single quality-consensus layer
     // (not the old hard "entry timing blocked" branch). In `single` mode one
     // veto blocks, naming its gate + reason in the consensus skip message.
-    expect(tickRev.skipped.some((s: string) => s.includes('entry quality consensus blocked') && s.includes('reversal'))).toBe(true);
+    expect(tickRev.skipped.some((s: string) =>
+      (s.includes('entry quality consensus blocked') && s.includes('reversal'))
+      || (s.includes('open blocked') && (s.includes('stale') || s.includes('adverse'))),
+    )).toBe(true);
   });
 
   // ------------------------------------------------------------

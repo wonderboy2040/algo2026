@@ -15,7 +15,7 @@
 // price tick, price-driven (the old 5s REST poll is kept ONLY as the
 // disconnect fallback + 45s reconciliation while streaming).
 // ============================================================
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, getProxyBase, getSessionToken } from '../../utils/api';
 import { describeApiError } from '../../utils/apiError';
 import { createTickBatcher } from '../../utils/tickBatcher';
@@ -84,11 +84,19 @@ interface PositionTick {
   ts?: number;
 }
 
+const DEFAULT_TRADING_MARKETS: Array<'INDIA' | 'CRYPTO' | 'FUTURES' | 'GLOBALFUTURES' | 'METALS'> = ['INDIA', 'CRYPTO', 'FUTURES'];
+
 export function useAITrading(active: boolean, scope?: { markets?: Array<'INDIA' | 'CRYPTO' | 'FUTURES' | 'GLOBALFUTURES' | 'METALS'> }) {
   // v6.9: market-scoped loading — the India desk only pays for the India
   // board; the CoinDCX desk loads spot + futures. Default = all (legacy).
   // v21.8.0: + METALS — the GOLD (XAU/USDT) + SILVER (XAG/USDT) desk.
-  const markets = scope?.markets ?? ['INDIA', 'CRYPTO', 'FUTURES'];
+  const scopeMarketsKey = scope?.markets?.join(',') ?? '';
+  const markets = useMemo(
+    () => (scopeMarketsKey
+      ? (scopeMarketsKey.split(',') as Array<'INDIA' | 'CRYPTO' | 'FUTURES' | 'GLOBALFUTURES' | 'METALS'>)
+      : DEFAULT_TRADING_MARKETS),
+    [scopeMarketsKey],
+  );
   const [india, setIndia] = useState<SignalBoard | null>(null);
   const [crypto, setCrypto] = useState<SignalBoard | null>(null);
   const [futures, setFutures] = useState<SignalBoard | null>(null);
@@ -1003,6 +1011,105 @@ export interface DirectionIntegrity {
   long: number; short: number; buy: number; sell: number;
   allValid: boolean; label: string; issues: DirectionIntegrityIssue[]; asOf: number;
 }
+export interface CryptoTrendFollowCheck {
+  id: string;
+  name: string;
+  tf: string;
+  state: 'BULL' | 'BEAR' | 'NEUTRAL';
+  value: string;
+  weight: number;
+  detail?: string;
+}
+
+export interface CryptoTrendFollowView {
+  symbol?: string | null;
+  available: boolean;
+  dir: -1 | 0 | 1;
+  verdict: string;
+  tradeBias: string;
+  netScore: number;
+  bullishPct: number;
+  bearishPct: number;
+  regimeLabel: string;
+  isChop: boolean;
+  isSqueezeBreakout: boolean;
+  squeezeOn?: boolean;
+  squeezeFired?: boolean;
+  efficiencyRatio?: number | null;
+  levels?: {
+    spot?: number | null;
+    stTrigDir?: number | null;
+    stTrigLine?: number | null;
+    stTrigFreshFlip?: boolean;
+    stCtxDir?: number | null;
+    stCtxLine?: number | null;
+    stCtxFreshFlip?: boolean;
+    vwapLine?: number | null;
+    vwapMode?: string | null;
+    ema9?: number | null;
+    ema21?: number | null;
+    ema50?: number | null;
+    ema200?: number | null;
+    adx?: number | null;
+    plusDI?: number | null;
+    minusDI?: number | null;
+    rsi?: number | null;
+    macdHist?: number | null;
+    macdSlope?: number | null;
+    bbWidthPct?: number | null;
+    bbPercentB?: number | null;
+    atrPct?: number | null;
+  } | null;
+  perpPositioning?: {
+    bias?: string | null;
+    score?: number | null;
+    matrix?: string | null;
+    label?: string | null;
+    crowdedLongs?: boolean;
+    crowdedShorts?: boolean;
+  } | null;
+  indicatorChecklist: CryptoTrendFollowCheck[];
+  reason?: string;
+}
+
+export interface CryptoPulseAnchor {
+  symbol: string;
+  assetClass?: string;
+  side?: 'LONG' | 'SHORT' | null;
+  ltp?: number | null;
+  quoteCcy?: string;
+  superScore?: number | null;
+  tier?: string | null;
+  dir?: number;
+  verdict: string;
+  bullishPct: number;
+  bearishPct: number;
+  netScore: number;
+  regimeLabel: string;
+  isChop: boolean;
+  isSqueezeBreakout: boolean;
+  stTrigLine?: number | null;
+  stTrigDir?: number;
+  vwapLine?: number | null;
+  adx?: number | null;
+  rsi?: number | null;
+  efficiencyRatio?: number | null;
+  perpBias?: string | null;
+}
+
+export interface CryptoPulseView {
+  anchors: CryptoPulseAnchor[];
+  totalScanned: number;
+  bullCount: number;
+  bearCount: number;
+  chopCount: number;
+  marketBullishPct: number;
+  marketBearishPct: number;
+  majorChop: boolean;
+  marketVerdict: string;
+  asOf?: number;
+}
+
 export interface MtfDualRow {
   ok: boolean; error?: string | null;
   symbol: string; market: string; assetClass?: 'CRYPTO' | 'METALS' | 'EQUITY_SIM' | 'INDIA' | string; mode: TradePlanModeId; label?: string;
@@ -1073,6 +1180,7 @@ export interface MtfDualRow {
   tfFit?: string | null; tfFitNote?: string | null; tfFitRatio?: number | null;
   /** v21.36.0: independent 29-classic-strategy engine cross-check on this row. */
   strategyFit?: 'CONFIRM' | 'CONFLICT' | 'DIVERGENT' | 'NEUTRAL' | string | null;
+  trendFollow?: CryptoTrendFollowView | null;
   strategyConsensus?: {
     side: 'LONG' | 'SHORT' | null; dir?: number | null;
     confidence: number; agreement: number; net: number;
@@ -1199,6 +1307,10 @@ export interface MtfScanRow {
   autoEligible?: boolean;
   actionable?: boolean;
   directionVerdict?: string | null;
+  trendVerdict?: string | null;
+  bullishPct?: number | null;
+  bearishPct?: number | null;
+  isChop?: boolean;
   blocker?: string | null;
   ok?: boolean;
   asOf?: number | null;
@@ -1220,6 +1332,7 @@ export interface MtfEarlyRadarRow {
 export interface MtfDualBoardView {
   ok: boolean; error?: string;
   market?: string; mode?: TradePlanModeId; modeLabel?: string;
+  cryptoPulse?: CryptoPulseView | null;
   contextTf?: string; triggerTf?: string; holdMin?: number; minScore?: number;
   topDeepTrendLimit?: number; scannedCount?: number;
   directionScorecard?: MtfDirectionScorecardView | null;

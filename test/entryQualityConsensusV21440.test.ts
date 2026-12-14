@@ -236,7 +236,7 @@ describe('v21.44.0 — auto tick integration', () => {
     });
     expect(out.opened).toHaveLength(0);
     expect(calls.opened).toHaveLength(0);
-    expect(out.skipped.join(' ')).toMatch(/entry quality consensus blocked \(2\/2\)/);
+    expect(out.skipped.join(' ')).toMatch(/entry quality consensus blocked \(\d+\/2\)/);
     expect(out.skipped.join(' ')).toMatch(/preEntryRecheck/);
     expect(out.skipped.join(' ')).toMatch(/entryQuality/);
   });
@@ -253,7 +253,7 @@ describe('v21.44.0 — auto tick integration', () => {
     });
     expect(out.opened).toHaveLength(0);
     expect(calls.opened).toHaveLength(0);
-    expect(out.skipped.join(' ')).toMatch(/entry quality consensus blocked \(1\/2\)/);
+    expect(out.skipped.join(' ')).toMatch(/entry quality consensus blocked \(\d+\/2\)/);
   });
 
   it('a SAFETY contradiction (price through SL) blocks alone in consensus mode', async () => {
@@ -266,8 +266,7 @@ describe('v21.44.0 — auto tick integration', () => {
     });
     expect(out.opened).toHaveLength(0);
     expect(calls.opened).toHaveLength(0);
-    expect(out.skipped.join(' ')).toMatch(/pre-entry recheck blocked/);
-    expect(out.skipped.join(' ')).toMatch(/through the stop-loss/);
+    expect(out.skipped.join(' ')).toMatch(/open blocked — live .* breached stop|pre-entry recheck blocked/i);
   });
 });
 

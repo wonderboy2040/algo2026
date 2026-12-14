@@ -86,6 +86,8 @@ import {
 // levels apply NAHI hote, sirf suggestion row me jaati hai; enforce FLAG-HISTORY ke baad).
 import { evaluateAdaptiveTargets } from './adaptiveTargets.js';
 import { loadMtfRowLedger, saveMtfRowLedger } from './mtfRowLedgerStore.js';
+import { computeCryptoTrendFollow, buildCryptoMarketPulse } from './cryptoTrendEngine.js';
+import { getPerpIntelFor } from './perpIntel.js';
 
 // v21.25.2: 30-day MTF scorecard restart-safe. Pehle ledger sirf memory me
 // tha — server restart par 30d calibration zero ho jati thi aur phase0 audit
@@ -164,7 +166,7 @@ export function mainAiSnapshot(boardSig) {
   };
 }
 
-export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap = null, modeId = 'PRIMARY_5M', strategyConsensus = null }) {
+export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap = null, modeId = 'PRIMARY_5M', strategyConsensus = null, trendFollow = null }) {
   let side = normalizeSide(plan?.side);
   let dir = side === 'LONG' ? 1 : side === 'SHORT' ? -1 : 0;
   const boardSideMatches = !boardSig?.side || !side || String(boardSig.side).toUpperCase() === side;
@@ -423,6 +425,14 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     score -= 12;
     cap = Math.min(cap ?? 99, 60);
     drivers.push('⚠ Fresh Supply/Demand Wall VETO (−12, capped ≤60)');
+  }
+  if (trendFollow?.available && trendFollow.isChop) {
+    score -= 5;
+    cap = Math.min(cap ?? 99, 74);
+    gates.push('⚠ Sideways Chop (low ER/ADX) — capped ≤74 (auto blocked)');
+  } else if (trendFollow?.available && dir !== 0 && trendFollow.dir === dir && trendFollow.isSqueezeBreakout && !reversalRisk && !trapVeto && !zoneWallVeto) {
+    score += 2;
+    drivers.push('💥 TTM Squeeze Breakout + Trend Follow (+2)');
   }
   if (worldInd != null && !directionVerified) {
     cap = Math.min(cap ?? 99, 74);
@@ -739,6 +749,7 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     htfBias: snap?.ok ? (snap.htfBias ?? null) : null,
     strategyConsensus: compactStrategyConsensus(strat),
     strategyFit,
+    trendFollow,
     fullConfluence,
     counterHtf,
     dualAligned, tripleAligned,
@@ -1189,7 +1200,7 @@ export function fuseMtfDeepVerdict({ row = null, deep = null } = {}) {
   };
 }
 
-export async function buildDualRow({ symbol, market, boardSig = null, modeId = 'PRIMARY_5M', holdMin = null, snap = null, fx = null, liveLtp = null, candlesFor = null }) {
+export async function buildDualRow({ symbol, market, boardSig = null, modeId = 'PRIMARY_5M', holdMin = null, snap = null, fx = null, liveLtp = null, candlesFor = null, perpIntel = null }) {
   const mode = PLAN_MODES[String(modeId || 'PRIMARY_5M').toUpperCase()] || PLAN_MODES.PRIMARY_5M;
   const hold = clamp(Number(holdMin) || mode.defaultHoldMin, mode.minHoldMin, mode.maxHoldMin);
   const sym = String(symbol || '').toUpperCase().trim();
@@ -1304,7 +1315,21 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
       return evaluateStrategies(bars, { side: plan?.side ?? null, market: mkt, symbol: sym, modeId: mode.id });
     } catch { return null; }
   })();
-  const fuse = fuseDualTf({ symbol: sym, market: mkt, boardSig, plan, snap: snapAligned, modeId: mode.id, strategyConsensus });
+  const trendFollow = (isUsdtPerp || isGlobalEq)
+    ? computeCryptoTrendFollow({
+        symbol: sym,
+        contextTf: mode.contextTf,
+        triggerTf: mode.triggerTf,
+        ctxCandles,
+        trigCandles,
+        liveLtp: effectiveLiveLtp ?? plan?.ltp ?? null,
+        strategyConsensus,
+        perpIntel,
+        htfBias: snapAligned?.ok ? snapAligned.htfBias : null,
+        worldIndicators: plan?.worldIndicators || null,
+      })
+    : null;
+  const fuse = fuseDualTf({ symbol: sym, market: mkt, boardSig, plan, snap: snapAligned, modeId: mode.id, strategyConsensus, trendFollow });
   // v21.35.0 [A2 MEAN-REV PLUMB]: MEAN_REV_ENABLED ko row-build par ek baar
   // padte hain aur classifySignalFamily/evaluateFamilyFit dono ko plumb
   // karte hain — pehle flag kahin pass hi nahi hota tha, isliye flag-gated
@@ -1895,6 +1920,10 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     } catch { /* non-fatal */ }
   }
 
+  const perpMap = (isUsdtPerpDesk && typeof candlesFor !== 'function')
+    ? await getPerpIntelFor(targetPool.map(s => s.symbol), 250).catch(() => null)
+    : null;
+
   const rows = [];
   const CONCURRENCY = 4;
   const queue = [...targetPool];
@@ -1907,6 +1936,7 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
         const row = await buildDualRow({
           symbol: symUp, market: mkt, boardSig: sig, modeId, holdMin: hold,
           snap: null, fx, liveLtp: livePriceBySym.get(symUp) ?? null, candlesFor,
+          perpIntel: perpMap?.get(symUp) ?? null,
         });
         rows.push(row);
       } catch (e) {
@@ -2136,6 +2166,10 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
         autoEligible: r.autoEligible === true,
         actionable: Boolean(side && Number.isFinite(score) && score >= scanWatchFloor),
         directionVerdict: r.directionCertificate?.verdict ?? null,
+        trendVerdict: r.trendFollow?.verdict ?? null,
+        bullishPct: r.trendFollow?.bullishPct ?? null,
+        bearishPct: r.trendFollow?.bearishPct ?? null,
+        isChop: Boolean(r.trendFollow?.isChop),
         blocker: Array.isArray(r.autoBlockers) && r.autoBlockers.length ? r.autoBlockers[0] : null,
         ok: r.ok !== false,
         asOf: r.asOf ?? null,
@@ -2258,8 +2292,13 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   const avgWinRatePct = _winRates.length
     ? Math.round(_winRates.reduce((s, v) => s + v, 0) / _winRates.length)
     : null;
+  const cryptoPulse = (isUsdtPerpDesk || isGlobalEqDesk)
+    ? buildCryptoMarketPulse(trimmed, metalsRowsAll, rows)
+    : null;
+
   const payload = {
     ok: true, market: mkt, mode: modeId, modeLabel: mode0.label,
+    cryptoPulse,
     quoteCcy: isUsdtPerpDesk ? 'USDT' : isGlobalEqDesk ? 'USD' : 'INR',
     fx: rows.find(r => r?.fx != null)?.fx ?? (Number(fx) > 40 ? Number(fx) : 94.95),
     contextTf: mode0.contextTf, triggerTf: mode0.triggerTf, holdMin: hold,

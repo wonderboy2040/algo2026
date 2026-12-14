@@ -378,6 +378,7 @@ async function _mtfAutoTickInner(deps, sendTelegram) {
       : { ok: true, signals: allSignals, dropped: [], version: MTF_SIGNAL_FILTER_VERSION + '|permissive', minTier: 'OFF' };
     for (const sig of filteredSignals.signals) {
       if (sig?.state !== 'ARMED') continue; // engine contract: auto-trade fires on ARMED only
+      if (sig?.stale === true || sig?.autoTrade?.eligible !== true) continue;
       const aiScore = Number(sig.super?.aiScore ?? 0);
       if (aiScore < minScore) continue; // config bar (80) — always ≤ the ELITE floor
       const act = sig.action || {};

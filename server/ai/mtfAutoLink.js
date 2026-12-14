@@ -76,8 +76,7 @@ import {
 // and ratchet-only giveback, armed before TP1. Pure module; this file owns the
 // wiring into the PRO ladder. Trend is used only to tighten, never to loosen.
 import { evaluatePreTp1NoLossTrail } from './preTp1Trail.js';
-import { computePosition } from './lib/positionSizer.js';
-import { recordTrade, evaluateLimits, getSizeMultiplier } from './drawdownBreaker.js';
+import { evaluateLimits } from './drawdownBreaker.js';
 import { detectRegime } from './macroRegime.js';
 // v21.24.0 SMART TRAIL v2: noise-aware ratchet + rolling TP2 (shadow default; SMART_TRAIL_V2=enforce to act).
 import { smartTrailMode, smartTrailConfig, smartTrailPlan, smartExtendTarget } from './smartTrail.js';
@@ -126,7 +125,7 @@ import { evaluateMonteCarloOddsGate, evaluateBreakoutConfirmGate, evaluateLateWa
 // v21.45.0 [IMPROVEMENT A + E] — OI smart-money read (A) + dissenter veto
 // consumption (E). Both are pure helpers; the OI read pulls the NSE index
 // chain that options-desk already fetches/caches (no new data source).
-import { oiSmartMoneyRead, indexChainFor, oiSmartMoneyMode } from './oiSmartMoney.js';
+import { oiSmartMoneyRead, indexChainFor } from './oiSmartMoney.js';
 import { evaluateLiquidityCascade, correlatedExposureGate } from './liquidityCascade.js';
 import { getPerpIntelFor, perpIntelEnabled } from './perpIntel.js';
 import { eventGuardCheck } from './eventGuard.js';
@@ -4098,11 +4097,9 @@ export async function mtfAutoTick(p = {}) {
       return out;
     }
   }
-  const sizeMultiplier = ddCheck.sizeMultiplier || 1.0;
 
   // v21.48.0 [MACRO REGIME]: detect regime for strategy weight adjustment
-  let regime = null;
-  try { if (typeof detectRegime === 'function') regime = detectRegime(p.candles, p.prevRegime); } catch { /* regime detection optional */ }
+  try { if (typeof detectRegime === 'function') detectRegime(p.candles, p.prevRegime); } catch { /* regime detection optional */ }
 
   const paper = p.paper || {};
   const summary = typeof paper.getPaperSummary === 'function' ? paper.getPaperSummary() : { open: [] };
@@ -5141,14 +5138,12 @@ export async function mtfAutoTick(p = {}) {
       };
       const sym = normalizeLinkSymbol(row.symbol, market);
       if (!sym || openSymbols.has(sym)) { out.skipped.push(`${sym}: already open`); continue; }
+      const rowDesk = String(row.market || '').toUpperCase();
+      const isPerpRow = market !== 'INDIA' && rowDesk !== 'GLOBALFUTURES';
       // ---------- v21.50.0 [LIQUID-UNIVERSE RESTRICTION] ----------
-      // Operator config `liquidUniverseRestrict` (default true) limits auto
-      // candidates to `liquidUniverse` (default: BTC/ETH/XAU/XAG/SOL/XRP). The
-      // SL-ledger analysis showed the midcap/micro universe (SOL 70%, DOGE
-      // 67%, WLD 45% SL-hit) is the dominant loss driver; restricting the auto
-      // lane to the liquid set cuts that. Disabled when the flag is false or
-      // the universe list is empty (fail-open).
-      if (cfg.liquidUniverseRestrict !== false) {
+      // Applies to crypto/metals perp rows only (leaves INDIA equities and
+      // GLOBALFUTURES Equity SIM rows unaffected).
+      if (isPerpRow && cfg.liquidUniverseRestrict !== false) {
         const uni = Array.isArray(cfg.liquidUniverse) && cfg.liquidUniverse.length
           ? cfg.liquidUniverse
           : MTF_AUTO_DEFAULTS.liquidUniverse;
@@ -5160,8 +5155,6 @@ export async function mtfAutoTick(p = {}) {
       // v21.30.0 [S4 PERP ENRICHMENT] — add the missing positioning fields
       // without mutating the cached board row. `dataStatus` makes coverage
       // explicit so a shadow veto can be distinguished from missing data.
-      const rowDesk = String(row.market || '').toUpperCase();
-      const isPerpRow = market !== 'INDIA' && rowDesk !== 'GLOBALFUTURES';
       const perpIntel = isPerpRow && perpIntelMap ? perpIntelMap.get(String(sym).toUpperCase()) : null;
       const perpOk = perpIntel?.ok === true;
       if (isPerpRow && perpIntelMap) {

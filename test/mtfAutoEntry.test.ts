@@ -72,7 +72,7 @@ vi.mock('../server/ai/coindcxOrders.js', () => ({
 }));
 
 import {
-  mtfAutoTick, mtfAutoStatus, setMtfAutoEnabled, __resetMtfAutoForTests,
+  mtfAutoTick, mtfAutoStatus, setMtfAutoEnabled, saveMtfAutoCfg, DEFAULT_CFG, __resetMtfAutoForTests,
 } from '../server/ai/mtfAutoEntry.js';
 
 const cfgFile = path.join(APP_ROOT, 'server', 'data', 'mtf-auto-config.json');
@@ -107,6 +107,8 @@ beforeEach(() => {
   _growwQuote = null;
   cfgBak = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, 'utf8') : null;
   stateBak = fs.existsSync(stateFile) ? fs.readFileSync(stateFile, 'utf8') : null;
+  // v21.50.0 defaulted mtfStrictFilter=true (ELITE 85+ only); tests here validate legacy 75+ path
+  saveMtfAutoCfg({ ...DEFAULT_CFG, mtfStrictFilter: false });
 });
 afterEach(() => {
   if (cfgBak != null) fs.writeFileSync(cfgFile, cfgBak); else { try { fs.unlinkSync(cfgFile); } catch { /* */ } }

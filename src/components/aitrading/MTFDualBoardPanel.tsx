@@ -50,6 +50,8 @@ interface Props {
   canLive?: boolean;
   walletINR?: number | null;
   onExecuteLive?: (row: MtfDualRow, leverage: number) => void;
+  /** Optional real-time WS LTP map synced from CoinDcxTab `useCxLivePrices`. */
+  livePrices?: Record<string, { price: number; src?: string; ts?: number }>;
 }
 
 // v21.18.0 USER SPEC: dual-timeframe modes — 5m/1m ultra-fast scalp + 15m/5m intraday + 1h/15m swing
@@ -179,11 +181,13 @@ const LADDER_STYLE: Record<string, string> = {
 };
 const LADDER_ICON: Record<string, string> = { DONE: '✓', ACTIVE: '▶', WAITING: '⏳', PENDING: '·' };
 
-export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDeep, onPaperOpened, canLive = false, walletINR = null, onExecuteLive }: Props) {
+export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDeep, onPaperOpened, canLive = false, walletINR = null, onExecuteLive, livePrices }: Props) {
   const [mode, setMode] = useState<TradePlanModeId>(STORED_AUTO_VIEW.mode);
   const [holdMin, setHoldMin] = useState<number>(STORED_AUTO_VIEW.holdMin);
   const [minScore, setMinScore] = useState<number>(STORED_AUTO_VIEW.minScore);
   const [deskFilter, setDeskFilter] = useState<'ALL' | 'MAIN' | 'METALS' | 'EQUITY_SIM' | 'UNIVERSAL'>('ALL');
+  const [sideFilter, setSideFilter] = useState<'ALL' | 'LONG' | 'SHORT'>('ALL');
+  const [ssePrices, setSsePrices] = useState<Record<string, number>>({});
   const [board, setBoard] = useState<MtfDualBoardView | null>(null);
   const [universalBoard, setUniversalBoard] = useState<CryptoUniversalView | null>(null);
   const [boardBusy, setBoardBusy] = useState(false);
@@ -457,27 +461,32 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const equitySimRows = useMemo(() => board?.equitySimRows || [], [board?.equitySimRows]);
   const scanRows = useMemo(() => board?.scanRows || [], [board?.scanRows]);
   const displayedRows = useMemo(() => {
-    if (deskFilter === 'METALS') return metalsRows;
-    if (deskFilter === 'EQUITY_SIM') return equitySimRows;
-    if (deskFilter === 'MAIN') return rows;
-    if (deskFilter === 'UNIVERSAL') {
+    let base: MtfDualRow[];
+    if (deskFilter === 'METALS') base = metalsRows;
+    else if (deskFilter === 'EQUITY_SIM') base = equitySimRows;
+    else if (deskFilter === 'MAIN') base = rows;
+    else if (deskFilter === 'UNIVERSAL') {
       const u = universalBoard;
-      if (!u) return [];
-      return [
-        ...(u.longs || []).map(r => ({ ...r, _univGroup: 'LONG' as const })),
-        ...(u.shorts || []).map(r => ({ ...r, _univGroup: 'SHORT' as const })),
-      ];
+      base = u
+        ? [
+            ...(u.longs || []).map(r => ({ ...r, _univGroup: 'LONG' as const })),
+            ...(u.shorts || []).map(r => ({ ...r, _univGroup: 'SHORT' as const })),
+          ]
+        : [];
+    } else {
+      // 'ALL': combine Top 6 + Gold/Silver (XAU/XAG) + Equity Sim (deduped by symbol)
+      const seen = new Set<string>();
+      const combined: MtfDualRow[] = [];
+      for (const r of [...rows, ...metalsRows, ...equitySimRows]) {
+        if (!r?.symbol || seen.has(r.symbol)) continue;
+        seen.add(r.symbol);
+        combined.push(r);
+      }
+      base = combined;
     }
-    // 'ALL': combine Top 6 + Gold/Silver (XAU/XAG) + Equity Sim (deduped by symbol)
-    const seen = new Set<string>();
-    const combined: MtfDualRow[] = [];
-    for (const r of [...rows, ...metalsRows, ...equitySimRows]) {
-      if (!r?.symbol || seen.has(r.symbol)) continue;
-      seen.add(r.symbol);
-      combined.push(r);
-    }
-    return combined;
-  }, [deskFilter, rows, metalsRows, equitySimRows, universalBoard]);
+    if (sideFilter !== 'ALL') return base.filter(r => r.side === sideFilter);
+    return base;
+  }, [deskFilter, sideFilter, rows, metalsRows, equitySimRows, universalBoard]);
 
   // P4 (ultra-fast prices): the 2s poll (declared earlier) is the SAFETY FLOOR.
   // On top of it we ride the same /api/stream SSE wire the live-price hooks
@@ -529,7 +538,25 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     // floor). A brand-new tick while a refresh is pending just holds it.
     let scanTimer: ReturnType<typeof setTimeout> | undefined;
     let pendingScan = false;
+    const tickBuf: Record<string, number> = {};
+    let tickFlushTimer: ReturnType<typeof setTimeout> | undefined;
     const DEBOUNCE_MS = 1_000; // = server board TTL floor
+
+    const flushSseTicks = () => {
+      tickFlushTimer = undefined;
+      if (disposed || document.hidden) return;
+      const entries = Object.entries(tickBuf);
+      if (entries.length === 0) return;
+      for (const k of Object.keys(tickBuf)) delete tickBuf[k];
+      setSsePrices(prev => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [k, px] of entries) {
+          if (next[k] !== px) { next[k] = px; changed = true; }
+        }
+        return changed ? next : prev;
+      });
+    };
 
     const scheduleScan = () => {
       if (pendingScan) return; // a refresh is already ≤1s away — don't re-arm
@@ -541,16 +568,42 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       }, DEBOUNCE_MS);
     };
 
+    const ingestEventData = (raw: string) => {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const applyItem = (keyRaw: string, item: unknown) => {
+          if (!item || typeof item !== 'object') return;
+          const px = Number((item as Record<string, unknown>).price ?? (item as Record<string, unknown>).ltp);
+          if (!(px > 0)) return;
+          const base = keyRaw.includes('_') ? keyRaw.slice(keyRaw.indexOf('_') + 1) : keyRaw;
+          if (base) tickBuf[base.toUpperCase()] = px;
+        };
+        if (parsed?.ticks && typeof parsed.ticks === 'object') {
+          for (const [k, v] of Object.entries(parsed.ticks as Record<string, unknown>)) applyItem(k, v);
+        } else if (typeof parsed?.symbol === 'string') {
+          applyItem(parsed.symbol, parsed);
+        } else if (typeof parsed?.key === 'string') {
+          applyItem(parsed.key, parsed);
+        }
+        if (Object.keys(tickBuf).length > 0 && !tickFlushTimer) {
+          tickFlushTimer = setTimeout(flushSseTicks, 350);
+        }
+      } catch { /* ignore non-JSON frames */ }
+    };
+
     const connect = () => {
       if (disposed || es) return;
       try {
         es = new EventSource(buildUrl());
         // ANY live frame (tick / snapshot / status) means tape moved or the
         // feed confirmed itself — refresh the board, debounced to the TTL floor.
-        const onFrame = () => { scheduleScan(); };
-        es.addEventListener('tick', onFrame);
-        es.addEventListener('snapshot', onFrame);
-        es.addEventListener('status', onFrame);
+        const onFrame = (ev?: MessageEvent) => {
+          if (ev && typeof ev.data === 'string') ingestEventData(ev.data);
+          scheduleScan();
+        };
+        es.addEventListener('tick', onFrame as EventListener);
+        es.addEventListener('snapshot', onFrame as EventListener);
+        es.addEventListener('status', onFrame as EventListener);
         es.onerror = () => {
           try { es?.close(); } catch { /* already gone */ }
           es = null;
@@ -570,6 +623,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       disposed = true;
       if (backoffTimer) clearTimeout(backoffTimer);
       if (scanTimer) clearTimeout(scanTimer);
+      if (tickFlushTimer) clearTimeout(tickFlushTimer);
       try { es?.close(); } catch { /* noop */ }
       es = null;
     };
@@ -1171,6 +1225,22 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
           <input type="range" min={65} max={90} step={5} value={minScore} onChange={e => setMinScore(Number(e.target.value))}
             className="w-24 accent-violet-400" title="Board ka 75+ bar" />
           <span className={`text-[10px] font-black font-mono ${minScore >= 75 ? 'text-emerald-300' : 'text-amber-300'}`}>{minScore}+</span>
+          <span className="text-slate-600 mx-0.5">|</span>
+          {(['ALL', 'LONG', 'SHORT'] as const).map(sf => (
+            <button
+              key={sf}
+              type="button"
+              onClick={() => setSideFilter(sf)}
+              className={`px-2 py-0.5 rounded text-[10px] font-black border ${
+                sideFilter === sf
+                  ? (sf === 'LONG' ? 'border-emerald-400/70 text-emerald-200 bg-emerald-500/20'
+                    : sf === 'SHORT' ? 'border-rose-400/70 text-rose-200 bg-rose-500/20'
+                      : 'border-cyan-400/70 text-cyan-200 bg-cyan-500/15')
+                  : 'border-slate-600/40 text-slate-400 hover:border-slate-400/50'
+              }`}>
+              {sf === 'LONG' ? '▲ BULLISH' : sf === 'SHORT' ? '▼ BEARISH' : 'ALL SIDES'}
+            </button>
+          ))}
         </div>
 
         {note && <div className="mt-1.5 text-[10px] font-bold text-slate-300">{note}</div>}
@@ -1681,6 +1751,88 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
         </div>
       )}
 
+      {/* ================= REAL-TIME CRYPTO TREND FOLLOW PULSE (BULLISH / BEARISH REGIME) ================= */}
+      {market !== 'INDIA' && board?.cryptoPulse && (
+        <div data-testid="mtf-crypto-pulse" className="mt-2 rounded-xl border border-cyan-500/30 bg-slate-950/70 p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[11px] font-black tracking-wider text-cyan-300 uppercase">
+                📈 REALTIME CRYPTO TREND FOLLOW PULSE
+              </span>
+              <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-black border ${
+                board.cryptoPulse.majorChop
+                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                  : board.cryptoPulse.bullCount > board.cryptoPulse.bearCount
+                    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                    : board.cryptoPulse.bearCount > board.cryptoPulse.bullCount
+                      ? 'bg-rose-500/20 text-rose-200 border-rose-400/50'
+                      : 'bg-slate-700/40 text-slate-300 border-slate-500/40'
+              }`}>
+                {board.cryptoPulse.marketVerdict}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-[10px] font-mono">
+              <span className="text-emerald-300 font-bold">BULL {board.cryptoPulse.marketBullishPct}% ({board.cryptoPulse.bullCount})</span>
+              <span className="text-slate-500">·</span>
+              <span className="text-rose-300 font-bold">BEAR {board.cryptoPulse.marketBearishPct}% ({board.cryptoPulse.bearCount})</span>
+              <span className="text-slate-500">·</span>
+              <span className="text-amber-300">CHOP {board.cryptoPulse.chopCount}/{board.cryptoPulse.totalScanned}</span>
+            </div>
+          </div>
+          {board.cryptoPulse.majorChop && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[10px] font-mono text-amber-200">
+              ⚠ BTC &amp; ETH abhi SIDEWAYS / CHOP regime me hain — low ADX / low Efficiency Ratio ki wajah se choppy setups blocked/capped (≤74) hain. Clear SuperTrend breakout ka wait karein.
+            </div>
+          )}
+          {board.cryptoPulse.anchors.length > 0 && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+              {board.cryptoPulse.anchors.map(a => {
+                const liveAnchorPx = livePrices?.[a.symbol]?.price ?? ssePrices[a.symbol] ?? a.ltp;
+                const liveVsSt = liveAnchorPx != null && a.stTrigLine != null
+                  ? (liveAnchorPx >= a.stTrigLine ? 'BULL' : 'BEAR')
+                  : null;
+                const aCls = a.isChop
+                  ? 'border-amber-500/40 bg-amber-500/[0.05]'
+                  : (a.dir ?? 0) > 0
+                    ? 'border-emerald-500/40 bg-emerald-500/[0.06]'
+                    : (a.dir ?? 0) < 0
+                      ? 'border-rose-500/40 bg-rose-500/[0.06]'
+                      : 'border-slate-700/60 bg-black/40';
+                return (
+                  <div key={`pulse-${a.symbol}`} className={`rounded-xl border px-2.5 py-2 space-y-1 ${aCls}`}>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[11px] font-black text-white">{a.symbol}</span>
+                      <span className="text-[10px] font-mono font-bold text-slate-200">
+                        {liveAnchorPx != null ? `$${fmt(liveAnchorPx)}` : '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1 text-[9px] font-mono font-black">
+                      <span className={a.isChop ? 'text-amber-300' : (a.dir ?? 0) > 0 ? 'text-emerald-300' : (a.dir ?? 0) < 0 ? 'text-rose-300' : 'text-slate-400'}>
+                        {(a.dir ?? 0) > 0 ? '▲ ' : (a.dir ?? 0) < 0 ? '▼ ' : '◆ '}{a.verdict}
+                      </span>
+                      {a.isSqueezeBreakout && <span className="text-fuchsia-300">💥SQZ</span>}
+                    </div>
+                    <div className="flex h-1.5 rounded-full overflow-hidden bg-slate-800 border border-white/10">
+                      <div className="bg-emerald-500/85" style={{ width: `${a.bullishPct}%` }} />
+                      <div className="bg-slate-600/30 flex-1" />
+                      <div className="bg-rose-500/85" style={{ width: `${a.bearishPct}%` }} />
+                    </div>
+                    <div className="flex items-center justify-between text-[8px] font-mono text-slate-400">
+                      <span className="text-emerald-300">{a.bullishPct}%B</span>
+                      <span>
+                        {liveVsSt ? `ST:${liveVsSt}` : a.regimeLabel.split(' ')[0]}
+                        {a.adx != null ? ` · ADX ${fmt(a.adx, 0)}` : ''}
+                      </span>
+                      <span className="text-rose-300">{a.bearishPct}%S</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ================= CARD GRID (Signal-Board parity + Gold/Silver XAU/XAG + Equity Sim) ================= */}
       {boardBusy && !displayedRows.length && <div className="text-[10px] text-slate-400 animate-pulse py-3">Dual-TF board compute ho raha hai…</div>}
       {!boardBusy && !displayedRows.length && (
@@ -1880,7 +2032,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       {r.tripleAligned && <span className="px-1.5 py-0.5 rounded-md text-[9px] font-black bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/40" title="1d+4h extended bias bhi aligned">TRIPLE ✓</span>}
                     </div>
                     <div className="mt-0.5 text-[9px] text-slate-500 font-mono">
-                      {r.label} · hold {r.holdMin}m · {isRowUsd ? `$ ${fmt(r.ltp ?? p?.entry)} ${r.quoteCcy}` : `₹ ${fmt(r.ltp ?? p?.entry)}`}
+                      {r.label} · hold {r.holdMin}m · {isRowUsd ? `$ ${fmt(livePrices?.[r.symbol]?.price ?? ssePrices[r.symbol] ?? r.ltp ?? p?.entry)} ${r.quoteCcy}` : `₹ ${fmt(r.ltp ?? p?.entry)}`}
+                      {(livePrices?.[r.symbol]?.price || ssePrices[r.symbol]) && <span className="text-emerald-400 font-bold"> ⚡LIVE</span>}
                       {r.ltpInr != null && <span className="text-slate-600"> (≈ ₹{fmt(r.ltpInr, 0)})</span>}
                       {r.signals?.board?.aiScore != null && <span> · main AI {r.signals.board.side ? `${r.signals.board.side} ` : ''}{r.signals.board.aiScore}{r.signals.board.aiTier ? ` ${r.signals.board.aiTier}` : ''}</span>}
                       {r.signals?.mtf6?.agreementPct != null && <span> · MTF6 {r.signals.mtf6.agreementPct}%</span>}
@@ -1927,6 +2080,94 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                     </div>
                   </div>
                 </div>
+
+                {/* Real-Time Bullish vs Bearish Multi-Indicator Trend-Follow Strip */}
+                {r.trendFollow?.available && (() => {
+                  const tf = r.trendFollow;
+                  const liveSpot = livePrices?.[r.symbol]?.price ?? ssePrices[r.symbol] ?? r.ltp ?? p?.entry ?? null;
+                  const stLine = tf.levels?.stTrigLine ?? null;
+                  const vwLine = tf.levels?.vwapLine ?? null;
+                  const tickVsSt = liveSpot != null && stLine != null ? (liveSpot >= stLine ? 'BULL' : 'BEAR') : null;
+                  const tickVsVw = liveSpot != null && vwLine != null ? (liveSpot >= vwLine ? 'ABOVE' : 'BELOW') : null;
+                  const tfCls = tf.isChop
+                    ? 'bg-amber-500/15 text-amber-200 border-amber-500/40'
+                    : tf.dir > 0
+                      ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
+                      : tf.dir < 0
+                        ? 'bg-rose-500/15 text-rose-200 border-rose-500/40'
+                        : 'bg-slate-700/40 text-slate-300 border-white/10';
+                  return (
+                    <div className="mt-2 rounded-xl border border-white/10 bg-black/35 p-2 space-y-1.5">
+                      <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[9px] font-black tracking-wider text-cyan-300 uppercase">TREND FOLLOW</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[8px] font-mono font-black border ${
+                            tf.isChop ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                              : tf.isSqueezeBreakout ? 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/35'
+                                : 'bg-cyan-500/10 text-cyan-300 border-cyan-500/25'
+                          }`}>
+                            {tf.regimeLabel}
+                          </span>
+                        </div>
+                        <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-black border ${tfCls}`}>
+                          {tf.dir > 0 ? '▲ ' : tf.dir < 0 ? '▼ ' : '◆ '}{tf.verdict}
+                        </span>
+                      </div>
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[9px] font-mono font-bold">
+                          <span className="text-emerald-300">BULLISH {tf.bullishPct}%</span>
+                          <span className="text-slate-400">Net {tf.netScore >= 0 ? `+${tf.netScore}` : tf.netScore}</span>
+                          <span className="text-rose-300">BEARISH {tf.bearishPct}%</span>
+                        </div>
+                        <div className="flex h-1.5 rounded-full overflow-hidden bg-slate-800 border border-white/10">
+                          <div className="bg-emerald-500/85" style={{ width: `${tf.bullishPct}%` }} />
+                          <div className="bg-slate-600/30 flex-1" />
+                          <div className="bg-rose-500/85" style={{ width: `${tf.bearishPct}%` }} />
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap text-[8px] font-mono">
+                        {tickVsSt && (
+                          <span className={`px-1 py-0.5 rounded border ${tickVsSt === 'BULL' ? 'border-emerald-500/35 text-emerald-300 bg-emerald-500/10' : 'border-rose-500/35 text-rose-300 bg-rose-500/10'}`}>
+                            ST({r.triggerTf || '5m'}) {tickVsSt} {fmt(stLine)}
+                          </span>
+                        )}
+                        {tickVsVw && (
+                          <span className={`px-1 py-0.5 rounded border ${tickVsVw === 'ABOVE' ? 'border-emerald-500/35 text-emerald-300 bg-emerald-500/10' : 'border-rose-500/35 text-rose-300 bg-rose-500/10'}`}>
+                            {tf.levels?.vwapMode || 'VWAP'} {tickVsVw}
+                          </span>
+                        )}
+                        {tf.levels?.adx != null && <span className="text-slate-400">ADX {fmt(tf.levels.adx, 0)}</span>}
+                        {tf.levels?.rsi != null && <span className="text-slate-400">RSI {fmt(tf.levels.rsi, 0)}</span>}
+                        {tf.efficiencyRatio != null && <span className="text-slate-400">ER {tf.efficiencyRatio}</span>}
+                      </div>
+                      {tf.indicatorChecklist.length > 0 && (
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-1 text-[8px] font-mono pt-0.5">
+                          {tf.indicatorChecklist.map(ind => (
+                            <div
+                              key={ind.id}
+                              title={ind.detail || ind.name}
+                              className={`rounded-lg px-1.5 py-1 border ${
+                                ind.state === 'BULL'
+                                  ? 'border-emerald-500/35 bg-emerald-500/[0.06] text-emerald-200'
+                                  : ind.state === 'BEAR'
+                                    ? 'border-rose-500/35 bg-rose-500/[0.06] text-rose-200'
+                                    : 'border-white/10 bg-black/30 text-slate-400'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-0.5">
+                                <span className="text-[7px] text-slate-400 truncate">{ind.name}</span>
+                                <span className={ind.state === 'BULL' ? 'text-emerald-400 font-black' : ind.state === 'BEAR' ? 'text-rose-400 font-black' : 'text-slate-500'}>
+                                  {ind.tf}
+                                </span>
+                              </div>
+                              <div className="font-black truncate">{ind.value}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* 8 Institutional Indicators live alignment strip */}
                 {inst8List.length > 0 && (
@@ -2156,7 +2397,13 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                   </div>
                   <div className="mt-0.5 flex items-center justify-between gap-1 text-[8px] font-mono text-slate-500">
                     <span>{s.ltp != null ? `${sCcy}${fmt(s.ltp)}` : '—'}</span>
-                    <span>{s.triggerFired ? 'trigger ✓' : s.directionVerified ? 'waiting' : 'scan'}</span>
+                    <span>
+                      {s.isChop
+                        ? '⚠ CHOP'
+                        : s.bullishPct != null && s.bearishPct != null
+                          ? `${s.bullishPct}%B / ${s.bearishPct}%S`
+                          : (s.triggerFired ? 'trigger ✓' : s.directionVerified ? 'waiting' : 'scan')}
+                    </span>
                   </div>
                 </div>
               );

@@ -338,7 +338,9 @@ function _onUncaught(err) {
   if (_state.exitOnFatal) {
     // legacy v18.1 behaviour, opt-in: clean restart beats zombie state
     try { _journalAppend({ ev: 'exit', reason: 'uncaught-exception-exit', detail: _state.lastError, at: _state.nowFn(), uptimeSec: Math.round(process.uptime()), uncaught: _state.uncaught }); } catch { /* noop */ }
-    setTimeout(() => process.exit(1), 250).unref?.();
+    if (_state._exitTimer) clearTimeout(_state._exitTimer);
+    _state._exitTimer = setTimeout(() => process.exit(1), 250);
+    _state._exitTimer.unref?.();
   }
 }
 
@@ -501,6 +503,7 @@ export function selfHealthSnapshot() {
 export function __resetSelfHealForTests() {
   try { if (_state._hist) { _state._hist.disable(); } } catch { /* noop */ }
   try { if (_state._watchTimer) clearInterval(_state._watchTimer); } catch { /* noop */ }
+  try { if (_state._exitTimer) clearTimeout(_state._exitTimer); } catch { /* noop */ }
   try {
     if (_state.emitter && _state.emitter !== process) {
       _state.emitter.removeAllListeners?.();
@@ -515,7 +518,7 @@ export function __resetSelfHealForTests() {
     lastError: null, lastErrorAt: 0,
     memPressure: false, rssMB: 0, heapMB: 0, loopLagMean: 0, loopLagMax: 0,
     _lastMemLogAt: 0, _lastLagLogAt: 0, _lastFlushAt: 0,
-    _hist: null, _watchTimer: null, _journalThisRun: false, _bootReported: null, _prevTail: null,
+    _hist: null, _watchTimer: null, _exitTimer: null, _journalThisRun: false, _bootReported: null, _prevTail: null,
     exitOnFatal: false, platformConstrained: false,
     _alertSink: null, _lastCrashAlertAt: 0, _lastRejectionAlertAt: 0,
   });

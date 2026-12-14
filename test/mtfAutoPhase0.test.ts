@@ -768,7 +768,7 @@ describe('Phase 0 — LIVE entry quality vetoes', () => {
     // entryQualityConsensusV21440); this test keeps the hard refusal.
     // v21.44.2: LEGACY off-path lock — the lean lane (default ON) forces the
     // consensus shadow, so a lone live-entry-quality veto can't block.
-    __resetMtfAutoForTests({ config: phase0Config({ entryQualityConsensus: 'single', leanEntryLane: false }) });
+    __resetMtfAutoForTests({ config: phase0Config({ entryQualityConsensus: 'single', leanEntryLane: false, liquidUniverseRestrict: false }) });
     const { paper, calls } = fakePaper();
     const exec = liveExec();
     const out = await mtfAutoTick({

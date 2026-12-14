@@ -199,10 +199,15 @@ describe('v21.26.0 S3/S4 — minimal loss only on CONFIRMED adverse move', () =>
 
   it('velocity-confirmed adverse move closes at minimal loss (before full -1R SL)', async () => {
     const { paper, calls } = fakePaper();
+    // v21.50.0 [FIX #4]: minimal-loss exit requires 15m structure break alongside velocityAdverse
+    const structBreakRow = {
+      ok: true, symbol: 'BTC', market: 'CRYPTO', side: null, superScore: 58,
+      context: { dir: -1 }, triggerDir: -1,
+    };
     const out = await mtfAutoSuperAgentManage({
       symbol: 'BTC', market: 'CRYPTO', ltp: 99.6, tickAgeMs: 80,
       velocityAdverse: true, velocityPct: 0.42,
-      p: agentP(paper),
+      p: agentP(paper, { getBoardRow: vi.fn(() => structBreakRow) }),
     });
 
     expect(out.closed).toBe(true);

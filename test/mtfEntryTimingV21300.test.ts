@@ -113,13 +113,17 @@ describe('v21.30.0 — entry timing + direction agreement', () => {
     expect(out.blockers.join(' | ')).toMatch(/overextended/i);
   });
 
-  it('blocks late chase beyond 35% of risk and allows 20%', () => {
-    const late = evaluateEntryTiming({ row: row(), livePrice: 100.4 });
+  it('blocks late chase beyond 10% default risk and allows 20% when explicit 35% cap passed', () => {
+    const lateDefault = evaluateEntryTiming({ row: row(), livePrice: 100.15 });
+    expect(lateDefault.ok).toBe(false);
+    expect(lateDefault.blockers.join(' | ')).toMatch(/late chase/i);
+
+    const late = evaluateEntryTiming({ row: row(), livePrice: 100.4, maxChaseRiskRatio: 0.35 });
     expect(late.ok).toBe(false);
     expect(late.metrics.chaseRatio).toBeCloseTo(0.4, 3);
     expect(late.blockers.join(' | ')).toMatch(/late chase/i);
 
-    const ok = evaluateEntryTiming({ row: row(), livePrice: 100.2 });
+    const ok = evaluateEntryTiming({ row: row(), livePrice: 100.2, maxChaseRiskRatio: 0.35 });
     expect(ok.ok).toBe(true);
     expect(ok.metrics.chaseRatio).toBeCloseTo(0.2, 3);
   });
@@ -132,7 +136,7 @@ describe('v21.30.0 — entry timing + direction agreement', () => {
 
     const shortRow = row({ side: 'SHORT', plan: { entry: 100, stopLoss: 101, t1: 98, t2: 97 }, context: { dir: -1 }, trigger: { dir: -1 } });
     expect(evaluateEntryTiming({ row: shortRow, livePrice: 100.2 }).ok).toBe(false); // moving against SHORT
-    expect(evaluateEntryTiming({ row: shortRow, livePrice: 99.8 }).ok).toBe(true);  // moving for SHORT
+    expect(evaluateEntryTiming({ row: shortRow, livePrice: 99.95 }).ok).toBe(true); // moving <= 10% for SHORT
   });
 
   it('blocks stale rows by builtAt age', () => {
