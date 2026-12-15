@@ -457,6 +457,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const { wallet: liveWallet } = useWalletPoll();
   const counts = board?.counts;
   const rows = useMemo(() => board?.rows || [], [board?.rows]);
+  const autoPoolRows = useMemo(() => board?.autoPoolRows || [], [board?.autoPoolRows]);
   const metalsRows = useMemo(() => board?.metalsRows || [], [board?.metalsRows]);
   const equitySimRows = useMemo(() => board?.equitySimRows || [], [board?.equitySimRows]);
   const scanRows = useMemo(() => board?.scanRows || [], [board?.scanRows]);
@@ -474,10 +475,10 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
           ]
         : [];
     } else {
-      // 'ALL': combine Top 6 + Gold/Silver (XAU/XAG) + Equity Sim (deduped by symbol)
+      // 'ALL': combine Top 6 + extended ELITE/STRONG pool + Gold/Silver (XAU/XAG) + Equity Sim (deduped by symbol)
       const seen = new Set<string>();
       const combined: MtfDualRow[] = [];
-      for (const r of [...rows, ...metalsRows, ...equitySimRows]) {
+      for (const r of [...rows, ...autoPoolRows, ...metalsRows, ...equitySimRows]) {
         if (!r?.symbol || seen.has(r.symbol)) continue;
         seen.add(r.symbol);
         combined.push(r);
@@ -486,7 +487,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     }
     if (sideFilter !== 'ALL') return base.filter(r => r.side === sideFilter);
     return base;
-  }, [deskFilter, sideFilter, rows, metalsRows, equitySimRows, universalBoard]);
+  }, [deskFilter, sideFilter, rows, autoPoolRows, metalsRows, equitySimRows, universalBoard]);
 
   // P4 (ultra-fast prices): the 2s poll (declared earlier) is the SAFETY FLOOR.
   // On top of it we ride the same /api/stream SSE wire the live-price hooks
@@ -496,7 +497,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   // anything faster just reads the same cached scan). If SSE is down this is
   // a no-op — the 2s poll keeps the board honest.
   const sseSymKey = useMemo(() => {
-    const syms = (deskFilter === 'METALS' ? metalsRows : deskFilter === 'EQUITY_SIM' ? equitySimRows : rows)
+    const syms = (deskFilter === 'METALS' ? metalsRows : deskFilter === 'EQUITY_SIM' ? equitySimRows : [...rows, ...autoPoolRows])
       .map(r => String(r?.symbol || '').toUpperCase()).filter(Boolean);
     // v21.46.x [CORE-4 ULTRAFAST]: BTC/ETH/XAU/XAG ALWAYS ride the fast SSE
     // cadence on the crypto desk, even when they re-rank out of the top rows
@@ -512,7 +513,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     const isCore4 = (s: string) => core4.includes(s);
     const nonCore = [...new Set(syms)].filter(s => !isCore4(s)).slice(0, 24);
     return [...new Set([...nonCore, ...core4])].sort().join(',');
-  }, [deskFilter, rows, metalsRows, equitySimRows, market]);
+  }, [deskFilter, rows, autoPoolRows, metalsRows, equitySimRows, market]);
 
   useEffect(() => {
     if (!sseSymKey && market !== 'INDIA') return; // nothing desk-specific to watch
@@ -793,6 +794,10 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       notify(false, `⚠ ${row.symbol}: Sideways CHOP regime — wait for breakout before Paper entry!`);
       return;
     }
+    if (row.trendFollow?.counterAnchor || row.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') {
+      notify(false, `⏳ ${row.symbol}: 15m Anchor SuperTrend abhi opposite hai — 5m+15m trend align hone ka wait!`);
+      return;
+    }
     if (row.trendFollow?.entryTiming?.isLateOrExhausted || row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
       notify(false, `🛑 ${row.symbol}: ${row.trendFollow.entryTiming.headline || 'Late / extended move'} — chase mat karo, pullback ka wait!`);
       return;
@@ -832,8 +837,15 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
         mode,
         holdMin,
         minScore,
+        liquidUniverseRestrict: false,
         maxOpenPositions: 1,
         deepMonitorEnabled: true,
+        ucFlipReverse: true,
+        adverseProtectiveExit: 'enforce',
+        fastExitLane: 'enforce',
+        adverseProtectiveThresholdR: -0.25,
+        adverseProtectiveNeverGreenR: -0.20,
+        superAgentMinLossR: -0.22,
       };
       if (effectiveWalletINR > 0) cfgPatch.walletAmountINR = effectiveWalletINR;
       const resCfg = await updateMtfAutoConfigApi(cfgPatch);
@@ -882,6 +894,10 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       notify(false, `⚠ ${row.symbol}: Sideways CHOP regime — wait for breakout before Paper entry!`);
       return;
     }
+    if (row.trendFollow?.counterAnchor || row.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') {
+      notify(false, `⏳ ${row.symbol}: 15m Anchor SuperTrend abhi opposite hai — 5m+15m trend align hone ka wait!`);
+      return;
+    }
     if (row.trendFollow?.entryTiming?.isLateOrExhausted || row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
       notify(false, `🛑 ${row.symbol}: ${row.trendFollow.entryTiming.headline || 'Late / extended move'} — chase mat karo, pullback ka wait!`);
       return;
@@ -892,8 +908,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       notify(false, `⛔ ${row.symbol}: LIVE blocked — direction certificate ${cert.verdict} (${cert.reasons[0] || 'signal/order direction invalid'})`);
       return;
     }
-    if (row.trapVeto || row.zoneWallVeto || row.reversalRisk || row.trigger?.opposingFlow || row.trigger?.postPeakTrap || row.trendFollowConflict || row.trendFollow?.isChop || row.trendFollow?.entryTiming?.isLateOrExhausted || row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
-      notify(false, `🛑 ${row.symbol}: ${row.trendFollowConflict ? 'Trend Conflict' : row.trendFollow?.entryTiming?.isLateOrExhausted ? 'Late / Exhausted Move (Reversal Risk)' : row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK' ? 'Extended — Wait Pullback' : 'Post-Peak / Reversal / Liquidity Trap Risk'} — entry blocked to prevent SL hit!`);
+    if (row.trapVeto || row.zoneWallVeto || row.reversalRisk || row.trigger?.opposingFlow || row.trigger?.postPeakTrap || row.trendFollowConflict || row.trendFollow?.isChop || row.trendFollow?.counterAnchor || row.trendFollow?.entryTiming?.isLateOrExhausted || row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK' || row.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') {
+      notify(false, `🛑 ${row.symbol}: ${row.trendFollowConflict ? 'Trend Conflict' : row.trendFollow?.counterAnchor || row.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR' ? '15m Anchor Opposite — Wait Alignment' : row.trendFollow?.entryTiming?.isLateOrExhausted ? 'Late / Exhausted Move (Reversal Risk)' : row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK' ? 'Extended — Wait Pullback' : 'Post-Peak / Reversal / Liquidity Trap Risk'} — entry blocked to prevent SL hit!`);
       return;
     }
     if (activeLiveRows.length >= 1) {
@@ -968,6 +984,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
         holdMin,
         minScore,
         walletDeployPct: 100,
+        liquidUniverseRestrict: false,
         maxOpenPositions: 2,
         maxTradesPerDay: 0,
         // v21.26.1 USER SPEC: daily trade quota UNLIMITED (0 sentinel) -
@@ -1207,7 +1224,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             type="button"
             onClick={() => setDeskFilter('ALL')}
             className={`px-2 py-0.5 rounded text-[10px] font-black border ${deskFilter === 'ALL' ? 'border-emerald-400/60 text-emerald-200 bg-emerald-500/15' : 'border-slate-600/40 text-slate-400 hover:border-slate-400/50'}`}>
-            🔥 ALL ({rows.length + metalsRows.length + equitySimRows.length})
+            🔥 ALL ({rows.length + autoPoolRows.length + metalsRows.length + equitySimRows.length})
           </button>
           <button
             type="button"
@@ -1970,9 +1987,10 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             const tfTiming = r.trendFollow?.entryTiming || r.entryTiming || null;
             const tfLate = Boolean(tfTiming?.isLateOrExhausted);
             const tfWaitPullback = Boolean(tfTiming?.action === 'WAIT_PULLBACK');
-            const cardTriggerFired = Boolean(r.triggerFired && !tfConflict && !tfChop && !tfLate);
-            const isPakkaSafe = Boolean(isPakka && !tfConflict && !tfChop && !tfLate);
-            const canPaperSafe = Boolean(canPaper && !tfConflict && !tfChop && !tfLate && !tfWaitPullback);
+            const tfWaitAnchor = Boolean(tfTiming?.action === 'WAIT_ANCHOR' || r.trendFollow?.counterAnchor);
+            const cardTriggerFired = Boolean(r.triggerFired && !tfConflict && !tfChop && !tfLate && !tfWaitAnchor);
+            const isPakkaSafe = Boolean(isPakka && !tfConflict && !tfChop && !tfLate && !tfWaitAnchor);
+            const canPaperSafe = Boolean(canPaper && !tfConflict && !tfChop && !tfLate && !tfWaitPullback && !tfWaitAnchor);
             const rowLiveReady = canPaperSafe && !dirBlocked && !!r.directionVerified && !r.counterTrend && !r.counterHtf && !hasBoardConflict && !r.svaConflict && !r.councilConflict
               && r.assetClass !== 'EQUITY_SIM' && r.market !== 'GLOBALFUTURES' && Number(r.superScore ?? 0) >= 65;
             const isHighConviction = Boolean(
@@ -1982,6 +2000,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
               && !r.counterTrend && !r.counterHtf
               && !hasBoardConflict && !r.svaConflict && !r.councilConflict
               && !tfWaitPullback
+              && !tfWaitAnchor
             );
             return (
               <div key={key} data-testid={`mtf-card-${r.symbol}`} className="quantum-panel rounded-2xl p-3 border border-violet-500/15">
@@ -1998,7 +2017,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       }`}>
                         {tfConflict
                           ? `${r.side ?? 'SIGNAL'} · ⛔ CONFLICT (Trend ${r.trendFollow?.verdict || 'Opposite'})`
-                          : `${r.side ?? 'WAIT'} ${cardTriggerFired ? '· ⚡ FIRED' : r.side ? (tfLate ? '· 🛑 LATE / WAIT PULLBACK' : tfChop ? '· ⚠ CHOP / WAIT' : '· ⏸ PENDING') : ''}`}
+                          : `${r.side ?? 'WAIT'} ${cardTriggerFired ? '· ⚡ FIRED' : r.side ? (tfLate ? '· 🛑 LATE / WAIT PULLBACK' : tfWaitAnchor ? '· ⏳ ANCHOR WAIT' : tfChop ? '· ⚠ CHOP / WAIT' : '· ⏸ PENDING') : ''}`}
                       </span>
                       {dirCert && !tfConflict && (
                         <span
@@ -2513,7 +2532,9 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                             ? '🛑 LATE'
                             : s.entryAction === 'WAIT_PULLBACK'
                               ? '⏳ RETEST'
-                              : s.bullishPct != null && s.bearishPct != null
+                              : s.entryAction === 'WAIT_ANCHOR'
+                                ? '⏳ ANCHOR'
+                                : s.bullishPct != null && s.bearishPct != null
                                 ? `${s.bullishPct}%B / ${s.bearishPct}%S`
                                 : (s.triggerFired ? 'trigger ✓' : s.directionVerified ? 'waiting' : 'scan')}
                     </span>

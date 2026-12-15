@@ -121,7 +121,7 @@ async function _sniperTick({ symbol, market, ltp, ts } = {}) {
       const aiScore = Number(sig.super?.aiScore ?? sig.superIntel?.aiScore ?? 0);
       if (aiScore < minScore) continue;
       if (!sig.autoTrade?.eligible) continue;
-      if (sig.trendFollowConflict || sig.trendFollow?.isChop || sig.trendFollow?.entryTiming?.isLateOrExhausted) continue;
+      if (sig.trendFollowConflict || sig.trendFollow?.isChop || sig.trendFollow?.counterAnchor || sig.trendFollow?.entryTiming?.isLateOrExhausted || sig.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') continue;
       const act = sig.action || {};
       const entry = Number(act.entry), sl = Number(act.stopLoss);
       const t1 = Number(act.target1);

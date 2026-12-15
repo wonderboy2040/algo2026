@@ -10,13 +10,16 @@
 //   6. TIME-STOP: hold-window expire → closePaperTrade w/ reason
 //      'MTF-TIME-EXIT'
 // ============================================================
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const APP_ROOT = path.resolve(__dirname, '..');
+const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'mtf-auto-entry-test-'));
+const PREV_MTF_DIR = process.env.MTF_AUTO_DATA_DIR;
+process.env.MTF_AUTO_DATA_DIR = TEST_DATA_DIR;
 
 // ---- shared mocks (hoisted) ----
 vi.mock('../server/intraday/time.js', () => ({
@@ -75,8 +78,8 @@ import {
   mtfAutoTick, mtfAutoStatus, setMtfAutoEnabled, saveMtfAutoCfg, DEFAULT_CFG, __resetMtfAutoForTests,
 } from '../server/ai/mtfAutoEntry.js';
 
-const cfgFile = path.join(APP_ROOT, 'server', 'data', 'mtf-auto-config.json');
-const stateFile = path.join(APP_ROOT, 'server', 'data', 'mtf-auto-state.json');
+const cfgFile = path.join(TEST_DATA_DIR, 'mtf-auto-config.json');
+const stateFile = path.join(TEST_DATA_DIR, 'mtf-auto-state.json');
 let cfgBak: string | null = null;
 let stateBak: string | null = null;
 
@@ -114,6 +117,11 @@ afterEach(() => {
   if (cfgBak != null) fs.writeFileSync(cfgFile, cfgBak); else { try { fs.unlinkSync(cfgFile); } catch { /* */ } }
   if (stateBak != null) fs.writeFileSync(stateFile, stateBak); else { try { fs.unlinkSync(stateFile); } catch { /* */ } }
   __resetMtfAutoForTests();
+});
+afterAll(() => {
+  if (PREV_MTF_DIR === undefined) delete process.env.MTF_AUTO_DATA_DIR;
+  else process.env.MTF_AUTO_DATA_DIR = PREV_MTF_DIR;
+  try { fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true }); } catch { /* */ }
 });
 
 describe('v21.16.0 MTF AUTO-LINK — toggle & guards', () => {

@@ -215,6 +215,9 @@ export function preEntryRecheck({
   if (row?.trendFollow?.isChop === true) {
     block('sideways chop regime (low ER/ADX) — wait for breakout', 'VETO');
   }
+  if (row?.trendFollow?.counterAnchor === true || row?.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') {
+    block('anchor SuperTrend opposite — wait for 5m+15m alignment', 'VETO');
+  }
   if (row?.trendFollow?.entryTiming?.isLateOrExhausted === true) {
     block(`late/exhausted trend move (${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'overextended'}) — reversal risk`, 'VETO');
   } else if (row?.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {

@@ -98,6 +98,7 @@ function evaluateCryptoEntryTiming({
   spot = 0,
   tfDir = 0,
   isChop = false,
+  counterAnchor = false,
   isSqueezeBreakout = false,
   stCtx = null,
   stTrigFlip = false,
@@ -150,6 +151,22 @@ function evaluateCryptoEntryTiming({
       idealZoneLow,
       idealZoneHigh,
       exhaustionReasons: ['Mixed neutral trend balance'],
+    };
+  }
+  if (counterAnchor) {
+    return {
+      action: 'WAIT_ANCHOR',
+      badge: '⏳ WAIT ANCHOR ALIGN',
+      headline: `Counter-Anchor Bounce — Anchor SuperTrend Abhi ${tfDir > 0 ? 'BEARISH' : 'BULLISH'} Hai`,
+      ruleText: `5m par ${tfDir > 0 ? 'bullish' : 'bearish'} flick hai par 15m/Anchor SuperTrend abhi opposite hai — reversal trap se bachne ke liye anchor alignment ka wait karein.`,
+      allowAutoEntry: false,
+      isLateOrExhausted: false,
+      barsInDirection,
+      distEma21Atr,
+      distVwapAtr,
+      idealZoneLow,
+      idealZoneHigh,
+      exhaustionReasons: ['Anchor SuperTrend still opposite'],
     };
   }
 
@@ -349,6 +366,8 @@ function emptyTrendFollow(reason = 'Insufficient candle data') {
     bearishPct: 50,
     regimeLabel: 'NO DATA',
     isChop: false,
+    counterAnchor: false,
+    anchorAligned: false,
     isSqueezeBreakout: false,
     squeezeOn: false,
     squeezeFired: false,
@@ -635,8 +654,10 @@ export function computeCryptoTrendFollow({
   const erVal = erTrig ?? 0.30;
   const adxVal = adxTrig?.adx ?? 20;
   const tightBb = bbTrig?.widthPct != null && bbTrig.widthPct < 0.25 && !sqTrig?.squeezeFired;
+  const deadAdxChop = Boolean(adxVal < 15 && !sqTrig?.squeezeFired && erVal < 0.42);
   const isChop = Boolean(
-    (erVal < 0.14 && (adxVal < 18 || tightBb))
+    deadAdxChop
+    || (erVal < 0.14 && (adxVal < 18 || tightBb))
     || (erVal < 0.17 && adxVal < 17 && Math.abs(netScore) < 48)
     || (tightBb && Math.abs(netScore) < 40),
   );
@@ -676,12 +697,24 @@ export function computeCryptoTrendFollow({
     tfDir = -1;
   }
 
+  const counterAnchor = Boolean(
+    !isChop
+    && tfDir !== 0
+    && stCtx
+    && stCtx.direction !== 0
+    && stCtx.direction === -tfDir
+    && adxVal < 28
+    && !(isSqueezeBreakout && Math.abs(netScore) >= 48),
+  );
+  const anchorAligned = Boolean(!isChop && tfDir !== 0 && (!stCtx || stCtx.direction === tfDir));
+
   const barsInDirection = stTrig ? countBarsInStDirection(primary, stTrig.direction, 24) : 0;
   const entryTiming = evaluateCryptoEntryTiming({
     bars: primary,
     spot,
     tfDir,
     isChop,
+    counterAnchor,
     isSqueezeBreakout,
     stCtx,
     stTrigFlip,
@@ -705,6 +738,8 @@ export function computeCryptoTrendFollow({
     bearishPct,
     regimeLabel,
     isChop,
+    counterAnchor,
+    anchorAligned,
     isSqueezeBreakout,
     squeezeOn: Boolean(sqTrig?.squeezeOn),
     squeezeFired: Boolean(sqTrig?.squeezeFired),

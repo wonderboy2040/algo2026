@@ -148,6 +148,7 @@ const PRE_ENTRY_HARD = [
   /closed-bar reversal/i,
   /trend-follow/i,
   /sideways chop/i,
+  /anchor SuperTrend/i,
   /late\/exhausted/i,
   /wait for pullback/i,
   /direction not PAKKA verified/i,

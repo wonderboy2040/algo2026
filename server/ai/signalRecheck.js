@@ -533,13 +533,17 @@ export async function recheckTick(now = Date.now()) {
         for (const mb of (Array.isArray(mtfBoards) ? mtfBoards : [])) {
           const allMtfRows = [
             ...(Array.isArray(mb?.rows) ? mb.rows : []),
+            ...(Array.isArray(mb?.autoPoolRows) ? mb.autoPoolRows : []),
             ...(Array.isArray(mb?.metalsRows) ? mb.metalsRows : []),
             ...(Array.isArray(mb?.equitySimRows) ? mb.equitySimRows : []),
           ];
           for (const mr of allMtfRows) {
             if (!mr?.ok || !mr?.symbol || !(mr.side === 'LONG' || mr.side === 'SHORT')) continue;
-            if (!_isWatchSymbol(mr.symbol)) continue; // v21.46.x: ultra-fast watch = 4 core symbols
             const tier = String(mr.tier || '').toUpperCase();
+            const isMtfStrongPerp = (tier === 'ELITE' || tier === 'STRONG')
+              && mr.assetClass !== 'EQUITY_SIM'
+              && String(mr.market || '').toUpperCase() !== 'GLOBALFUTURES';
+            if (!_isWatchSymbol(mr.symbol) && !isMtfStrongPerp) continue;
             const score = _num(mr.superScore) ?? 0;
             if (!(tier === 'ELITE' || tier === 'STRONG' || tier === 'ACTION' || score >= 75)) continue;
             if (mr.trapVeto || mr.zoneWallVeto || mr.reversalRisk) continue;

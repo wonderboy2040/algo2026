@@ -186,7 +186,7 @@ export const MTF_AUTO_DEFAULTS = {
   //   liquidUniverseRestrict: true → auto lane sirf `liquidUniverse` symbols.
   //   mtfStrictFilter: true → strict PAKKA candidate filter (ELITE · bias-
   //     aligned · not-CONFLICT · PAKKA cert); false = permissive legacy floor.
-  liquidUniverseRestrict: true,
+  liquidUniverseRestrict: false,
   liquidUniverse: ['BTC', 'ETH', 'XAU', 'XAG', 'SOL', 'XRP'],
   mtfStrictFilter: true,
   minScore: 75,                    // user spec: 75+ ACTION/STRONG
@@ -381,7 +381,7 @@ export const MTF_AUTO_DEFAULTS = {
   preEntryRecheck: 'enforce',
   preEntryMaxChaseRiskRatio: 0.10,  // v21.48.0: max 10% past entry = no chasing
   preEntryMaxAdverseRiskRatio: 0.15, // v21.48.0: max 15% adverse = early reversal block
-  preEntryMaxRowAgeMs: 30_000,       // v21.48.0: 30s max age = ultrafast signal
+  preEntryMaxRowAgeMs: 90_000,       // 90s max age accommodates 50-symbol scans while quote freshness stays 5s
   // v21.44.0 [ENTRY QUALITY CONSENSUS]: the auto lane's seven independent
   // quality vetoes (entry timing, pre-entry timing, fidelity, MC odds,
   // breakout, late wave, live entry quality) now vote. A single quality gate
@@ -852,7 +852,7 @@ function _sanitizeCfg(cfg) {
   // saved value actually reaches the runtime (the allowlist spread alone would
   // pass it through, but arrays/strings need shape validation: a typo'd list
   // must never brick the auto lane).
-  out.liquidUniverseRestrict = cfg.liquidUniverseRestrict !== false;
+  out.liquidUniverseRestrict = cfg.liquidUniverseRestrict === true;
   {
     const list = Array.isArray(cfg.liquidUniverse)
       ? cfg.liquidUniverse
@@ -1039,6 +1039,7 @@ export function metalsEntryGate(row, cfg = MTF_AUTO_DEFAULTS) {
     reasons.push(`real-time trend-follow opposite (${row?.trendFollow?.verdict || 'conflict'} vs ${side})`);
   }
   if (row?.trendFollow?.isChop) reasons.push('sideways chop (low ER/ADX)');
+  if (row?.trendFollow?.counterAnchor || row?.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') reasons.push('anchor SuperTrend opposite (wait 5m+15m alignment)');
   if (row?.trendFollow?.entryTiming?.isLateOrExhausted) reasons.push(`late/exhausted trend (${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'})`);
   else if (row?.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') reasons.push('wait pullback retest');
   return {
@@ -1307,6 +1308,9 @@ export function evaluateManualEntryGates({
   }
   if (row?.trendFollow?.isChop === true) {
     blockers.push('sideways chop regime (low ER/ADX) — wait for clean breakout');
+  }
+  if (row?.trendFollow?.counterAnchor === true || row?.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') {
+    blockers.push('anchor SuperTrend opposite — wait for 5m+15m trend alignment');
   }
   if (row?.trendFollow?.entryTiming?.isLateOrExhausted === true) {
     blockers.push(`late/exhausted trend move blocked — ${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'}`);
@@ -2497,10 +2501,19 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
   // Realtime Trend & Reversal Detection (Bullish <-> Bearish)
   const boardRow = liveCtx.boardRow || null;
   const oppSide = isLong ? 'SHORT' : 'LONG';
+  const oppDir = isLong ? -1 : 1;
+  const boardTfOpposite = Boolean(
+    boardRow?.trendFollow?.available
+    && !boardRow.trendFollow.isChop
+    && Number(boardRow.trendFollow.dir) === oppDir
+    && Math.abs(Number(boardRow.trendFollow.netScore) || 0) >= 35
+    && Number(boardRow.trendFollow?.levels?.stTrigDir) === oppDir
+  );
   const boardFlipped = Boolean(
     boardRow && (
-      (normalizeSide(boardRow.side) === oppSide && (boardRow.triggerFired || Number(boardRow.superScore) >= 65))
+      (normalizeSide(boardRow.side) === oppSide && (boardRow.triggerFired || Number(boardRow.superScore) >= 65 || boardTfOpposite))
       || (boardRow.context?.dir != null && ((isLong && boardRow.context.dir < 0 && boardRow.triggerDir < 0) || (!isLong && boardRow.context.dir > 0 && boardRow.triggerDir > 0)))
+      || (boardTfOpposite && boardRow.dualAligned === true && Number(boardRow.triggerDir) === oppDir)
     )
   );
   // v21.23.6: reversalRisk (trigger.reversalRisk / context.exhausted / opposingFlow) ek
@@ -3757,6 +3770,12 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
       && !boardRow.zoneWallVeto
       && !boardRow.reversalRisk
       && boardRow.trigger?.opposingFlow !== true
+      && !boardRow.trendFollowConflict
+      && !boardRow.trendFollow?.isChop
+      && !boardRow.trendFollow?.counterAnchor
+      && !boardRow.trendFollow?.entryTiming?.isLateOrExhausted
+      && boardRow.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK'
+      && boardRow.trendFollow?.entryTiming?.action !== 'WAIT_ANCHOR'
       && (boardRow.triggerFired === true || Number(boardRow.superScore) >= reverseScoreFloor)
       && boardRow.barConfirmation?.stable !== false
       && boardRow.signalStability?.stable !== false
@@ -4252,10 +4271,20 @@ export async function mtfAutoTick(p = {}) {
       }
 
       const oppSide = oppositeSideOf(b.side);
+      const oppDir = oppSide === 'SHORT' ? -1 : oppSide === 'LONG' ? 1 : 0;
+      const tfOpposite = Boolean(
+        oppDir !== 0
+        && effRow?.trendFollow?.available
+        && !effRow.trendFollow.isChop
+        && Number(effRow.trendFollow.dir) === oppDir
+        && Math.abs(Number(effRow.trendFollow.netScore) || 0) >= 35
+        && Number(effRow.trendFollow?.levels?.stTrigDir) === oppDir
+      );
       const revByRow = Boolean(
         oppSide && effRow && (
-          (normalizeSide(effRow.side) === oppSide && (effRow.triggerFired || Number(effRow.superScore) >= 65))
+          (normalizeSide(effRow.side) === oppSide && (effRow.triggerFired || Number(effRow.superScore) >= 65 || tfOpposite))
           || (effRow.context?.dir != null && ((b.side === 'LONG' && effRow.context.dir < 0 && effRow.triggerDir < 0) || (b.side === 'SHORT' && effRow.context.dir > 0 && effRow.triggerDir > 0)))
+          || (tfOpposite && effRow.dualAligned === true && Number(effRow.triggerDir) === oppDir)
         )
       );
       // v21.46.x [PULLBACK-vs-REVERSAL DISCRIMINATOR] — the ACTING flip signal.
@@ -4540,6 +4569,7 @@ export async function mtfAutoTick(p = {}) {
         boardFlipped: flipConfirmed,
         tp2Hit: deepEval.tp2Hit,
         adverseThresholdR: Number(cfg.adverseProtectiveThresholdR ?? -0.35),
+        neverGreenThresholdR: Number(cfg.adverseProtectiveNeverGreenR ?? -0.20),
         adverseFloorR: Number(cfg.adverseProtectiveFloorR ?? -1.0),
         peakRMax: Number(cfg.adverseProtectivePeakRMax ?? 1.0),
       });
@@ -4868,18 +4898,28 @@ export async function mtfAutoTick(p = {}) {
     const poolRows = metalsMode
       ? metalsPool
       : (market === 'CRYPTO'
-        ? [
+        ? (() => {
+            const poolSeen = new Set();
+            const merged = [];
+            for (const row of [
+              ...(board.rows || []),
+              ...(Array.isArray(board.autoPoolRows) ? board.autoPoolRows : []),
+              ...(Array.isArray(board.metalsRows) ? board.metalsRows : []),
+              ...(Array.isArray(board.equitySimRows) ? board.equitySimRows : []),
+            ]) {
+              const sKey = normalizeLinkSymbol(row?.symbol, market) || String(row?.symbol || '').toUpperCase();
+              if (!sKey || poolSeen.has(sKey)) continue;
+              poolSeen.add(sKey);
+              merged.push(row);
+            }
+            return merged;
+          })()
+        : [
             ...(board.rows || []),
-            ...(Array.isArray(board.metalsRows)
-              ? board.metalsRows.filter(m => !(board.rows || []).some(r => r?.symbol === m?.symbol))
+            ...(Array.isArray(board.autoPoolRows)
+              ? board.autoPoolRows.filter(a => !(board.rows || []).some(r => r?.symbol === a?.symbol))
               : []),
-            ...(Array.isArray(board.equitySimRows)
-              ? board.equitySimRows.filter(m =>
-                  !(board.rows || []).some(r => r?.symbol === m?.symbol)
-                  && !(Array.isArray(board.metalsRows) ? board.metalsRows : []).some(r => r?.symbol === m?.symbol))
-              : []),
-          ]
-        : board.rows);
+          ]);
     // v21.37.0 [COOLDOWN BYPASS REMOVED]: the old live-only
     // `sessionOpen().length === 0` bypass skipped the per-symbol cooldown
     // whenever nothing was open — exactly the window right after a close, so
@@ -4955,8 +4995,10 @@ export async function mtfAutoTick(p = {}) {
         && !r.context?.exhausted
         && !r.trendFollowConflict
         && !r.trendFollow?.isChop
+        && !r.trendFollow?.counterAnchor
         && !r.trendFollow?.entryTiming?.isLateOrExhausted
         && r.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK'
+        && r.trendFollow?.entryTiming?.action !== 'WAIT_ANCHOR'
         // v21.44.2 [LEAN ENTRY LANE]: the four secondary vetoes
         // (aiGuard/trap/zone/counterTrend) are DROPPED when lean — they
         // re-surface at commit time (hard pre-entry row flags + measure-only
@@ -5058,8 +5100,10 @@ export async function mtfAutoTick(p = {}) {
         && !r.context?.exhausted
         && !r.trendFollowConflict
         && !r.trendFollow?.isChop
+        && !r.trendFollow?.counterAnchor
         && !r.trendFollow?.entryTiming?.isLateOrExhausted
         && r.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK'
+        && r.trendFollow?.entryTiming?.action !== 'WAIT_ANCHOR'
         // v21.44.2 [LEAN ENTRY LANE]: same four-veto drop as the main pool —
         // they re-surface as hard pre-entry flags + measure-only vetoes.
         && leanCandidateFilter(r, { lean, strongOnly: false })
@@ -5272,7 +5316,7 @@ export async function mtfAutoTick(p = {}) {
         row, side: row.side, livePrice: timingQuote, now,
         maxChaseRiskRatio: Number(cfg.preEntryMaxChaseRiskRatio) || 0.10,
         maxAdverseRiskRatio: Number(cfg.preEntryMaxAdverseRiskRatio) || 0.15,
-        maxRowAgeMs: Number(cfg.preEntryMaxRowAgeMs) || 60_000,
+        maxRowAgeMs: Number(cfg.preEntryMaxRowAgeMs) || 90_000,
       });
       if (timingMode !== 'off' && timingEval.ok !== true) {
         for (const reason of timingEval.blockers) {
@@ -5593,7 +5637,7 @@ export async function mtfAutoTick(p = {}) {
           thresholds: {
             maxChaseRiskRatio: Number(cfg.preEntryMaxChaseRiskRatio) || 0.10,
             maxAdverseRiskRatio: Number(cfg.preEntryMaxAdverseRiskRatio) || 0.15,
-            maxRowAgeMs: Number(cfg.preEntryMaxRowAgeMs) || 60_000,
+            maxRowAgeMs: Number(cfg.preEntryMaxRowAgeMs) || 90_000,
             maxQuoteAgeMs: Number(cfg.preEntryMaxQuoteAgeMs) || 5_000,
           },
         });
@@ -6569,8 +6613,11 @@ export function getActiveAutoTradesDeepMonitor(liveQuotes = {}, opts = {}) {
     const protection = _deepMonitorProtection(b, mon);
     const ladder = _ladderTracker(b, mon);
     const nextAction = _nextActionPreview(b, mon, protection);
+    const _pbClsHb = classifyPullbackVsReversal({ side: b.side, boardRow: _snapshotRowFor(b.symbol, hbNow), minPakkaScore: Number(cfg.pullbackReversalMinScore) || 65 });
+    const flipConfirmedHb = (pullbackReversalGateMode() === 'enforce') ? _pbClsHb.confirmed : Boolean(mon.reversalDetected);
     return {
       ...mon,
+      flipConfirmed: flipConfirmedHb,
       // v21.28.0 [F9]: per-row decision stamp + protection/ladder/next action.
       decisionAt: hbNow,
       protection,
@@ -6996,10 +7043,20 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     : (s1 || s2);
 
   const oppSide = oppositeSideOf(b.side);
+  const oppDir = oppSide === 'SHORT' ? -1 : oppSide === 'LONG' ? 1 : 0;
+  const tfOpposite = Boolean(
+    oppDir !== 0
+    && effRow?.trendFollow?.available
+    && !effRow.trendFollow.isChop
+    && Number(effRow.trendFollow.dir) === oppDir
+    && Math.abs(Number(effRow.trendFollow.netScore) || 0) >= 35
+    && Number(effRow.trendFollow?.levels?.stTrigDir) === oppDir
+  );
   const revByRow = Boolean(
     oppSide && effRow && (
-      (normalizeSide(effRow.side) === oppSide && (effRow.triggerFired || Number(effRow.superScore) >= 65))
+      (normalizeSide(effRow.side) === oppSide && (effRow.triggerFired || Number(effRow.superScore) >= 65 || tfOpposite))
       || (effRow.context?.dir != null && ((side === 'LONG' && effRow.context.dir < 0 && effRow.triggerDir < 0) || (side === 'SHORT' && effRow.context.dir > 0 && effRow.triggerDir > 0)))
+      || (tfOpposite && effRow.dualAligned === true && Number(effRow.triggerDir) === oppDir)
     )
   );
   // v21.46.x [PULLBACK-vs-REVERSAL GATE] (super-agent lane): the loss-side
@@ -7206,6 +7263,10 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   // or the agent's tick-velocity confirmation) AND after the age guard. A
   // normal pullback never qualifies — that is the whipsaw firewall.
   const minLossR = clampN(cfg.superAgentMinLossR, -0.90, -0.10, -0.35);
+  const neverGreenMinLossR = clampN(cfg.superAgentNeverGreenMinLossR, -0.50, -0.10, -0.20);
+  const effectiveMinLossR = (ucFlipConfirmed && deepEval.peakR <= 0.12)
+    ? Math.max(minLossR, neverGreenMinLossR)
+    : minLossR;
   const superAgentAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? Math.max(UC_FLIP_MIN_AGE_MS_LIVE, 60_000) : UC_FLIP_MIN_AGE_MS_PAPER);
   // v21.50.0 [FIX #4 — MINIMAL-LOSS ONLY ON 15m STRUCTURE BREAK]: a raw WS
   // tick-velocity flick (velocityAdverse) used to confirm the minimal-loss exit
@@ -7223,7 +7284,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     && !deepEval.tp2Hit
     && superAgentAgeOk
     && adverseConfirmed
-    && deepEval.currentR <= minLossR
+    && deepEval.currentR <= effectiveMinLossR
   );
 
   let exitReason = null;

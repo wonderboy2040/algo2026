@@ -765,8 +765,12 @@ export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = n
   const spot = Number(liveSpot) > 0 ? Number(liveSpot) : Number(desk.spot);
   if (!(spot > 0) || !Array.isArray(desk.rows) || desk.rows.length === 0) return [];
 
-  const expiry = desk.expiry || nextWeeklyExpiryFor(symbol);
-  const T = yearsToExpiry(`${expiry}T15:30:00+05:30`);
+  let expiry = desk.expiry || nextWeeklyExpiryFor(symbol);
+  let T = yearsToExpiry(`${expiry}T15:30:00+05:30`);
+  if (!(T > 0) && desk.source !== 'nse' && desk.source !== 'bse') {
+    expiry = nextWeeklyExpiryFor(symbol);
+    T = yearsToExpiry(`${expiry}T15:30:00+05:30`);
+  }
   if (!(T > 0)) return [];
 
   const type = dir === 1 ? 'CE' : 'PE';

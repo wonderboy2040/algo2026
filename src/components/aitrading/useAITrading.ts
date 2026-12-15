@@ -1022,7 +1022,7 @@ export interface CryptoTrendFollowCheck {
 }
 
 export interface CryptoEntryTimingView {
-  action: 'ENTER_NOW' | 'PULLBACK_READY' | 'WAIT_PULLBACK' | 'LATE_EXHAUSTED' | 'CONFLICT' | 'NO_TRADE' | string;
+  action: 'ENTER_NOW' | 'PULLBACK_READY' | 'WAIT_PULLBACK' | 'WAIT_ANCHOR' | 'LATE_EXHAUSTED' | 'CONFLICT' | 'NO_TRADE' | string;
   badge: string;
   headline: string;
   ruleText: string;
@@ -1047,6 +1047,8 @@ export interface CryptoTrendFollowView {
   bearishPct: number;
   regimeLabel: string;
   isChop: boolean;
+  counterAnchor?: boolean;
+  anchorAligned?: boolean;
   isSqueezeBreakout: boolean;
   squeezeOn?: boolean;
   squeezeFired?: boolean;
@@ -1103,6 +1105,8 @@ export interface CryptoPulseAnchor {
   netScore: number;
   regimeLabel: string;
   isChop: boolean;
+  counterAnchor?: boolean;
+  anchorAligned?: boolean;
   isSqueezeBreakout: boolean;
   entryAction?: string | null;
   entryBadge?: string | null;
@@ -1386,6 +1390,7 @@ export interface MtfDualBoardView {
   directionIntegrity?: DirectionIntegrity | null;
   quoteCcy?: 'USDT' | 'USD' | 'INR' | null; fx?: number | null;
   rows?: MtfDualRow[];
+  autoPoolRows?: MtfDualRow[];
   metalsRows?: MtfDualRow[];
   equitySimRows?: MtfDualRow[];
   /** v21.25.1 — every scanned symbol (including NEUTRAL/WAIT) for the never-empty market scan strip. */

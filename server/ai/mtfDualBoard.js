@@ -213,10 +213,16 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   const tfDir = tfAvail ? Number(trendFollow.dir || 0) : 0;
   const trendFollowConflict = Boolean(tfAvail && dir !== 0 && tfDir === -dir);
   const trendFollowChop = Boolean(tfAvail && trendFollow.isChop);
+  const trendFollowCounterAnchor = Boolean(tfAvail && dir !== 0 && tfDir === dir && trendFollow.counterAnchor === true);
   const trendEntryTiming = tfAvail ? (trendFollow.entryTiming || null) : null;
   const trendFollowLate = Boolean(trendEntryTiming?.isLateOrExhausted === true);
   const trendFollowWaitPullback = Boolean(
     tfAvail && dir !== 0 && tfDir === dir && trendEntryTiming?.action === 'WAIT_PULLBACK',
+  );
+  const weakAdxChop = Boolean(
+    plan?.context?.adx != null && plan.context.adx < 15
+    && !plan?.context?.squeezeFired && !trendFollow?.isSqueezeBreakout
+    && (!tfAvail || (trendFollow?.efficiencyRatio ?? 0) < 0.42),
   );
   if (dualAligned) { score += 4; drivers.push('dual-TF confirm: context+trigger aligned (+4)'); }
   if (tripleAligned) { score += 2; drivers.push('1d+4h extended bias bhi aligned (+2)'); }
@@ -242,8 +248,10 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     && !plan?.trigger?.overextended
     && !trendFollowConflict
     && !trendFollowChop
+    && !trendFollowCounterAnchor
     && !trendFollowLate
     && !trendFollowWaitPullback
+    && !weakAdxChop
     && _w8pre >= 5;
   if (fit === 'MISMATCH') { cap = 70; gates.push('TF-fit MISMATCH — score capped 70'); }
   else if (fit === 'STRETCH') { score -= 6; drivers.push('TF-fit STRETCH (−6)'); }
@@ -277,7 +285,16 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   if (trendDir != null && dir !== 0 && trendDir !== dir) { score -= 8; drivers.push('deep-TF context side ke against (−8)'); }
   if (dir !== 0 && trigDir === -dir) { score -= 10; drivers.push('action-TF flow side ke against (−10)'); }
   if (plan?.trigger?.overextended) { score -= 6; drivers.push('entry overextended (−6)'); }
-  if (plan?.context?.adx != null && plan.context.adx < 15) { score -= 4; drivers.push(`ADX ${Math.round(plan.context.adx)} weak/range (−4)`); }
+  if (plan?.context?.adx != null && plan.context.adx < 15) {
+    if (weakAdxChop) {
+      score -= 10;
+      cap = Math.min(cap ?? 99, 74);
+      gates.push(`⚠ ADX ${Math.round(plan.context.adx)} < 15 weak/choppy range — capped ≤74 (auto blocked)`);
+    } else {
+      score -= 4;
+      drivers.push(`ADX ${Math.round(plan.context.adx)} weak/range (−4)`);
+    }
+  }
   if (plan?.costs?.costR != null && plan.costs.costR > 0.3) { score -= 3; drivers.push(`cost ${plan.costs.costR.toFixed(2)}R bhaari (−3)`); }
   // v21.16.0 SUPERINTEL: board ka calibrated P(win)/EV block (winProb.js —
   // ledger-calibrated) fuse me leta hai. Sirf tab jab present ho (crypto/
@@ -447,6 +464,10 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     score -= 5;
     cap = Math.min(cap ?? 99, 74);
     gates.push('⚠ Sideways Chop (low ER/ADX) — capped ≤74 (auto blocked)');
+  } else if (trendFollowCounterAnchor) {
+    score -= 6;
+    cap = Math.min(cap ?? 99, 74);
+    gates.push('⏳ Anchor SuperTrend opposite — wait for 5m+15m alignment (capped ≤74)');
   } else if (trendFollowLate) {
     score -= 8;
     cap = Math.min(cap ?? 99, 72);
@@ -593,12 +614,14 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   const finalDirectionVerified = Boolean(
     !trendFollowConflict
     && !trendFollowChop
+    && !trendFollowCounterAnchor
     && !trendFollowLate
+    && !weakAdxChop
     && (ultraClean5m
       || (directionVerified && !boardOpposes && !svaOpposes && !councilHardNo && !lockOpposes && !dirResolution.mtf6Opposes))
   );
   const effectiveTriggerFired = Boolean(
-    plan?.triggerFired && !trendFollowConflict && !trendFollowChop && !trendFollowLate,
+    plan?.triggerFired && !trendFollowConflict && !trendFollowChop && !trendFollowCounterAnchor && !trendFollowLate && !weakAdxChop,
   );
 
   // v21.25.0 EXPLICIT DIRECTION CERTIFICATE — hard integrity (valid side,
@@ -643,6 +666,8 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   }
   if (trendFollowConflict) blockers.push(`⛔ TREND CONFLICT: Signal ${side || 'direction'} vs Real-Time Trend-Follow ${trendFollow.verdict} — wait for alignment`);
   if (trendFollowChop) blockers.push('⚠ Sideways Chop (low ER/ADX) — auto entry blocked until breakout');
+  if (weakAdxChop) blockers.push(`⚠ ADX ${Math.round(plan.context.adx)} < 15 choppy market — wait for trend strength`);
+  if (trendFollowCounterAnchor) blockers.push('⏳ Anchor SuperTrend opposite — wait for 5m+15m alignment');
   if (trendFollowLate) blockers.push(`🛑 LATE ENTRY BLOCKED: ${trendEntryTiming?.exhaustionReasons?.[0] || 'trend already ran / exhausted'} — reversal risk`);
   if (trendFollowWaitPullback) blockers.push(`⏳ WAIT PULLBACK: price extended (${trendEntryTiming?.distEma21Atr ?? '—'}×ATR) — wait for retest ${trendEntryTiming?.idealZoneLow ?? 'EMA21'}`);
   if (!directionCertificate.ok) blockers.push(`direction certificate ${directionCertificate.verdict}: ${directionCertificate.reasons[0] || 'blocked'}`);
@@ -1558,6 +1583,24 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
         && Number(fuse.superScore) >= 75
         && (fuse.side === 'LONG' || fuse.side === 'SHORT')
         && fuse.triggerFired === true)
+      || (!boardSig
+        && Number(fuse.superScore) >= 80
+        && ['STRONG', 'ELITE'].includes(String(fuse.tier || '').toUpperCase())
+        && (fuse.side === 'LONG' || fuse.side === 'SHORT')
+        && fuse.directionVerified === true
+        && fuse.triggerFired === true
+        && !fuse.counterHtf
+        && !fuse.counterTrend
+        && !fuse.boardSideConflict
+        && !fuse.svaConflict
+        && !fuse.councilConflict
+        && !fuse.trapVeto
+        && !fuse.zoneWallVeto
+        && !fuse.reversalRisk
+        && !fuse.trendFollowConflict
+        && !fuse.trendFollow?.isChop
+        && !fuse.trendFollow?.counterAnchor
+        && !fuse.trendFollow?.entryTiming?.isLateOrExhausted)
       // v21.47.1 [ULTRA-FAST 5M DUAL-SIDE RULE LANE]: a clean 5m structure
       // verified by the pure RULE gate is a self-sufficient trade signal —
       // mark it ensemble-available even with no boardSig and FreeLLMAPI off,
@@ -1744,8 +1787,8 @@ const SIDEABLE = new Set(['LONG', 'SHORT']);
 function _candidateUniverseSize(mkt) {
   if (mkt === 'CRYPTO' || mkt === 'FUTURES') {
     const raw = Number(process.env.MTF_BOARD_CRYPTO_UNIVERSE);
-    if (Number.isFinite(raw) && raw >= 18) return Math.min(50, Math.floor(raw));
-    return 19;
+    if (Number.isFinite(raw) && raw >= 18) return Math.min(52, Math.floor(raw));
+    return 50;
   }
   return 20;
 }
@@ -1873,18 +1916,21 @@ export function buildEarlyRadar(rows, limit = 3) {
     }));
 }
 
-export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', holdMin = null, boardSigs = [], minScore = 75, entryFloor = null, limit = TOP_DEEP_TREND_LIMIT, fx = null, fresh = false, force = false, candlesFor = null, deepFor = null } = {}) {
+export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', holdMin = null, boardSigs = [], minScore = 75, entryFloor = null, limit = TOP_DEEP_TREND_LIMIT, includeExtended = false, fx = null, fresh = false, force = false, candlesFor = null, deepFor = null } = {}) {
   ensureMtfLedgerHydrated();
   const rawMkt = String(market || 'INDIA').toUpperCase();
   const mkt = rawMkt === 'EQUITY_SIM' ? 'GLOBALFUTURES' : rawMkt;
   const modeId = DUAL_BOARD_MODES.includes(String(mode || 'PRIMARY_5M').toUpperCase()) ? String(mode || 'PRIMARY_5M').toUpperCase() : 'PRIMARY_5M';
   const mode0 = PLAN_MODES[modeId] || PLAN_MODES.PRIMARY_5M;
   const hold = clamp(Number(holdMin) || mode0.defaultHoldMin, mode0.minHoldMin, mode0.maxHoldMin);
-  const maxRows = Math.max(1, Math.min(TOP_DEEP_TREND_LIMIT, Number(limit) || TOP_DEEP_TREND_LIMIT));  const isUsdtPerpDesk = mkt === 'CRYPTO' || mkt === 'FUTURES' || mkt === 'METALS';
+  const maxRows = includeExtended
+    ? Math.max(1, Math.min(50, Number(limit) || 50))
+    : Math.max(1, Math.min(TOP_DEEP_TREND_LIMIT, Number(limit) || TOP_DEEP_TREND_LIMIT));
+  const isUsdtPerpDesk = mkt === 'CRYPTO' || mkt === 'FUTURES' || mkt === 'METALS';
   const isGlobalEqDesk = mkt === 'GLOBALFUTURES';
   const fxTag = (isUsdtPerpDesk || isGlobalEqDesk) && Number(fx) > 40 && Number(fx) < 150 ? Math.round(Number(fx) * 10) / 10 : 'd';
   const sigFp = (boardSigs || []).slice(0, 6).map(s => `${s?.symbol || ''}:${s?.side || ''}`).join(',');
-  const key = `${mkt}:${modeId}:${hold}:${minScore}:${entryFloor ?? ''}:${maxRows}:${boardSigs.length}:${sigFp}:${fxTag}`;
+  const key = `${mkt}:${modeId}:${hold}:${minScore}:${entryFloor ?? ''}:${maxRows}:${includeExtended ? 1 : 0}:${boardSigs.length}:${sigFp}:${fxTag}`;
   const now = Date.now();
   const hit = _boardCache.get(key);
   // v21.47.0 [STALE-CACHE GUARD]: cache is fresh only within TTL AND within
@@ -1969,7 +2015,7 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     : null;
 
   const rows = [];
-  const CONCURRENCY = 4;
+  const CONCURRENCY = 6;
   const queue = [...targetPool];
   const worker = async () => {
     while (queue.length) {
@@ -2122,14 +2168,14 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   // karo — unka analysis har cycle pe fire ho. Build a unified set: trimmed
   // (which now includes pinned from all lanes) + any pinned symbols from
   // metalsRows/equitySim that weren't in trimmed.
-  const deepEligibleRows = trimmed.filter(r => r && r.ok && r.symbol && (SIDEABLE.has(r.side) || r.pinned)).slice(0, maxRows);
+  const deepEligibleRows = trimmed.filter(r => r && r.ok && r.symbol && (SIDEABLE.has(r.side) || r.pinned)).slice(0, Math.min(maxRows, TOP_DEEP_TREND_LIMIT));
   // Also check metals/equity rows for pinned symbols not yet in trimmed
   const trimmedSymbolsSet = new Set(trimmed.map(r => String(r.symbol || '').toUpperCase()));
   const extraPinned = [...metalsRowsAll, ...equitySimRows].filter(r => {
     const sym = String(r?.symbol || '').toUpperCase();
     return r && r.ok && PINNED_SYMBOLS.has(sym) && !trimmedSymbolsSet.has(sym);
   });
-  const allDeepEligible = [...deepEligibleRows, ...extraPinned].slice(0, maxRows);
+  const allDeepEligible = [...deepEligibleRows, ...extraPinned].slice(0, Math.min(maxRows, TOP_DEEP_TREND_LIMIT));
   const deepMeta = { enabled: typeof deepFor === 'function' && allDeepEligible.length > 0, rows: allDeepEligible.length, stamped: 0, warming: 0 };
   if (typeof deepFor === 'function' && allDeepEligible.length > 0) {
     for (const r of allDeepEligible) {
@@ -2169,10 +2215,24 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   // CONFIGURED floor (default 75) + every blocker would allow a trade. Stamp
   // an additive, deduped readiness view on each visible row. Execution still
   // uses mtfProEntryGate — this only stops 65–74 rows from looking "ready".
+  const autoPoolSeen = new Set([
+    ...trimmed.map(r => String(r?.symbol || '').toUpperCase()),
+    ...metalsRows.map(r => String(r?.symbol || '').toUpperCase()),
+    ...equitySimRows.map(r => String(r?.symbol || '').toUpperCase()),
+  ]);
+  const autoPoolRows = candidateRows
+    .filter(r => {
+      const sym = String(r?.symbol || '').toUpperCase();
+      if (!r?.ok || !sym || autoPoolSeen.has(sym) || !SIDEABLE.has(r.side)) return false;
+      const tier = String(r.tier || '').toUpperCase();
+      return tier === 'ELITE' || tier === 'STRONG' || Number(r.superScore) >= Math.min(minBar, 75);
+    })
+    .slice(0, 24)
+    .map(r => ({ ...r, checklist: undefined }));
   const entryFloorN = Number(entryFloor) > 0
     ? Number(entryFloor)
     : (Number(minScore) > 0 ? Number(minScore) : 75);
-  for (const r of [...trimmed, ...metalsRows, ...equitySimRows]) {
+  for (const r of [...trimmed, ...autoPoolRows, ...metalsRows, ...equitySimRows]) {
     if (r && typeof r === 'object') r.entryReadiness = computeEntryReadiness(r, entryFloorN);
   }
 
@@ -2397,6 +2457,7 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     // v21.36.9: unfiltered XAU/XAG rows (auto engine's metals-only lane).
     metalsRowsAll,
     equitySimRows,
+    autoPoolRows,
     earlyRadar,
     scanRows,
     counts: {
@@ -2455,11 +2516,25 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
  * Used by the "Crypto Universal" button on the MTF Dual Board.
  */
 export async function getCryptoUniversalBoard(opts = {}) {
-  const fullBoard = await getDualMtfBoard({ market: 'CRYPTO', mode: opts.mode || 'PRIMARY_5M', holdMin: opts.holdMin, minScore: opts.minScore || 65, limit: 50, fresh: opts.fresh });
+  const fullBoard = await getDualMtfBoard({
+    market: 'CRYPTO',
+    mode: opts.mode || 'PRIMARY_5M',
+    holdMin: opts.holdMin,
+    minScore: opts.minScore || 65,
+    limit: 50,
+    includeExtended: true,
+    fresh: opts.fresh,
+  });
   const EXCLUDE = new Set(['BTC', 'ETH', 'XAU', 'XAG']);
-  const midcaps = (fullBoard.rows || []).filter(r => r.ok && !EXCLUDE.has(String(r.symbol || '').toUpperCase()));
-  const longs = midcaps.filter(r => r.side === 'LONG').sort((a, b) => (b.superScore ?? 0) - (a.superScore ?? 0)).slice(0, 4);
-  const shorts = midcaps.filter(r => r.side === 'SHORT').sort((a, b) => (b.superScore ?? 0) - (a.superScore ?? 0)).slice(0, 4);
+  const seenU = new Set();
+  const combined = [...(fullBoard.rows || []), ...(fullBoard.autoPoolRows || [])].filter(r => {
+    const sym = String(r?.symbol || '').toUpperCase();
+    if (!r?.ok || !sym || EXCLUDE.has(sym) || seenU.has(sym)) return false;
+    seenU.add(sym);
+    return true;
+  });
+  const longs = combined.filter(r => r.side === 'LONG').sort((a, b) => (b.superScore ?? 0) - (a.superScore ?? 0)).slice(0, 4);
+  const shorts = combined.filter(r => r.side === 'SHORT').sort((a, b) => (b.superScore ?? 0) - (a.superScore ?? 0)).slice(0, 4);
   return {
     ok: true,
     market: 'CRYPTO',
@@ -2467,7 +2542,7 @@ export async function getCryptoUniversalBoard(opts = {}) {
     view: 'UNIVERSAL',
     longs,
     shorts,
-    totalScanned: midcaps.length,
+    totalScanned: combined.length,
     asOf: Date.now(),
   };
 }
@@ -2613,6 +2688,9 @@ export function mtfProEntryGate(row, {
     push(`real-time trend-follow conflict: ${row.trendFollow?.verdict || 'opposite'} vs ${side}`);
   }
   if (row.trendFollow?.isChop) push('sideways chop regime (low ER/ADX) — wait for breakout');
+  if (row.trendFollow?.counterAnchor || row.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') {
+    push('anchor SuperTrend still opposite — wait for 5m+15m alignment');
+  }
   if (row.trendFollow?.entryTiming?.isLateOrExhausted) {
     push(`late/exhausted trend entry blocked — ${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'}`);
   } else if (row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {
@@ -2754,6 +2832,9 @@ export function dualAutoCandidates(rows, cfg = {}, ctx = {}) {
       reasons.push(`real-time trend-follow conflict (${row.trendFollow?.verdict || 'opposite'} vs ${row.side})`);
     }
     if (row?.trendFollow?.isChop) reasons.push('sideways chop regime (low ER/ADX)');
+    if (row?.trendFollow?.counterAnchor || row?.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') {
+      reasons.push('anchor SuperTrend opposite — wait alignment');
+    }
     if (row?.trendFollow?.entryTiming?.isLateOrExhausted) {
       reasons.push(`late/exhausted entry blocked — ${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'}`);
     } else if (row?.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') {

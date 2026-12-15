@@ -516,6 +516,7 @@ export function evaluateAdverseProtectiveExit({
   boardFlipped = false,
   tp2Hit = false,
   adverseThresholdR = -0.35, // cut only once clearly in the red (below the "AGAINST" band)
+  neverGreenThresholdR = null, // optional early bounded cut when peakR<=0.12 && boardFlipped===true (e.g. -0.20R)
   adverseFloorR = -1.0,      // never cut beyond full risk — the exchange stop is the backstop
   peakRMax = 1.0,            // only the no-real-peak band (winners are owned by the no-loss trail)
 } = {}) {
@@ -524,6 +525,14 @@ export function evaluateAdverseProtectiveExit({
   const peak = Number(peakR);
   const tier = Number(contraTier) || 0;
   const contraSignal = tier >= 1 || boardFlipped === true;
+  const effectiveThresholdR = (
+    neverGreenThresholdR != null
+    && Number.isFinite(Number(neverGreenThresholdR))
+    && Number.isFinite(peak) && peak <= 0.12
+    && boardFlipped === true
+  )
+    ? Math.max(adverseThresholdR, Number(neverGreenThresholdR))
+    : adverseThresholdR;
 
   const base = {
     filter: 'adverseProtectiveExit', mode: m, active: m !== 'off',
@@ -531,14 +540,14 @@ export function evaluateAdverseProtectiveExit({
     currentR: +cur.toFixed(2), peakR: +peak.toFixed(2),
     contraTier: tier, contraSignal, contraReason: contraReason || null,
     boardFlipped: boardFlipped === true,
-    adverseThresholdR, adverseFloorR, peakRMax,
+    adverseThresholdR: effectiveThresholdR, adverseFloorR, peakRMax,
   };
   if (m === 'off') return { ...base, wouldExit: false, shouldExit: false, reason: 'off' };
 
   // The exact gap: red (below entry) + no meaningful peak (peakR < 1.0 → the
   // no-loss trail can't help) + a CONFIRMED contra-signal + not past the loss
   // floor (the exchange stop is still the backstop; we only ever cut earlier).
-  const isAdverse = Number.isFinite(cur) && cur <= adverseThresholdR;
+  const isAdverse = Number.isFinite(cur) && cur <= effectiveThresholdR;
   const noRealPeak = Number.isFinite(peak) && peak < peakRMax;
   const withinFloor = !Number.isFinite(cur) || cur >= adverseFloorR;
   const eligible = contraSignal && isAdverse && noRealPeak && withinFloor && tp2Hit !== true;
@@ -667,7 +676,7 @@ export function classifyPullbackVsReversal({
   const s = normalizeSide(side);
   const out = {
     filter: 'pullbackReversal', side: s, confirmed: false, verdict: 'UNKNOWN',
-    htfAgainst: false, pakkaOppScore: false, dualTfAgainst: false,
+    htfAgainst: false, pakkaOppScore: false, dualTfAgainst: false, trendFollowAgainst: false,
     boardPointsAgainst: false, evidence: [], reason: null,
   };
   if (!s) { out.reason = 'no open side to classify'; return out; }
@@ -676,6 +685,7 @@ export function classifyPullbackVsReversal({
   const ctxDir = contextDir !== undefined ? contextDir : (row.context?.dir ?? row.contextDir);
   const trgDir = triggerDir !== undefined ? triggerDir : row.triggerDir;
   const oSide = oppSide || (s === 'LONG' ? 'SHORT' : 'LONG');
+  const oDirNum = oSide === 'LONG' ? 1 : oSide === 'SHORT' ? -1 : 0;
   const score = oppScore !== undefined ? Number(oppScore) : Number(row.superScore) || 0;
 
   // "against the open side": LONG is against when direction is negative.
@@ -684,17 +694,29 @@ export function classifyPullbackVsReversal({
   out.htfAgainst = against(_dirOfHtfBias(htf)) === true;
   out.pakkaOppScore = normalizeSide(row.side) === oSide && score >= minPakkaScore;
   out.dualTfAgainst = against(ctxDir) && against(trgDir); // SUPPORTING only, not a confirmer
+  const tfDir = Number(row?.trendFollow?.dir || 0);
+  const tfNet = Number(row?.trendFollow?.netScore || 0);
+  out.trendFollowAgainst = Boolean(
+    oDirNum !== 0
+    && row?.trendFollow?.available
+    && !row?.trendFollow?.isChop
+    && tfDir === oDirNum
+    && Math.abs(tfNet) >= 35
+    && row?.trendFollow?.levels?.stTrigDir === oDirNum,
+  );
   out.boardPointsAgainst =
-    normalizeSide(row.side) === oSide || against(ctxDir) || against(trgDir);
+    normalizeSide(row.side) === oSide || against(ctxDir) || against(trgDir) || out.trendFollowAgainst;
 
-  // CONFIRMED = one of the two GENUINELY-HIGHER structures agrees with the
-  // opposing move: the 1d+4h HTF itself turned against, OR the fused board
-  // reached a pakka opposing score (>= minPakkaScore). A PULLBACK, by
-  // definition, keeps the HTF still ALIGNED with the open trade and only the
-  // short TFs dipped — so dual-TF alone can NEVER confirm (that's exactly
-  // the churn this gate exists to stop). dualTfAgainst is reported as
-  // supporting evidence only.
-  const confirmed = out.boardPointsAgainst && (out.htfAgainst || out.pakkaOppScore);
+  // CONFIRMED = 1d+4h HTF against, OR fused opposing score >= minPakkaScore, OR
+  // real-time 10-indicator + SuperTrend Trend-Follow confirms strong opposing reversal
+  // alongside dual-TF / opposing board side (prevents holding a losing wrong-way trade
+  // solely because counter-HTF capped superScore at 58).
+  const confirmed = out.boardPointsAgainst && (
+    out.htfAgainst
+    || out.pakkaOppScore
+    || (out.dualTfAgainst && out.trendFollowAgainst)
+    || (normalizeSide(row.side) === oSide && out.trendFollowAgainst)
+  );
   out.confirmed = confirmed;
   if (!out.boardPointsAgainst) {
     out.verdict = 'NO_OPPOSE';
@@ -704,6 +726,7 @@ export function classifyPullbackVsReversal({
     out.evidence = [
       out.htfAgainst ? 'htf-against(1d+4h)' : null,
       out.pakkaOppScore ? `pakka-opp-score-${Math.round(score)}` : null,
+      out.trendFollowAgainst ? `trend-follow(${tfNet >= 0 ? `+${tfNet}` : tfNet})` : null,
       out.dualTfAgainst ? 'dual-tf-against(supporting)' : null,
     ].filter(Boolean);
     out.reason = `confirmed reversal of ${s} (${out.evidence.join(' + ')})`;

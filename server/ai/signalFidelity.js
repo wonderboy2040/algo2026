@@ -228,6 +228,7 @@ export function evaluateSignalFidelity({
     hardReasons.push('trend-follow conflict');
   }
   if (row?.trendFollow?.isChop === true) hardReasons.push('trend-follow sideways chop');
+  if (row?.trendFollow?.counterAnchor === true || row?.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') hardReasons.push('anchor SuperTrend opposite');
   if (row?.trendFollow?.entryTiming?.isLateOrExhausted === true) hardReasons.push('late/exhausted trend entry');
   if (row?.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') hardReasons.push('wait for pullback retest');
 

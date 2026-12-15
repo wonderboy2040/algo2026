@@ -243,7 +243,8 @@ import {
 import { dhanConnect, dhanDisconnect, dhanConnected, dhanProfile, scripMasterStatus } from './dhan.js';
 import { isNseOpen, fetchYahooQuotes, fetchTVIndiaBatch } from './data.js';
 // v21.16.0 + v21.20.0 MTF SIGNALS BOARD (Dual-Timeframe) + AUTO-LINK engine
-import { getDualMtfBoard, buildDualRow, dualAutoCandidates, mtfProEntryGate, peekDualMtfBoards, TOP_DEEP_TREND_LIMIT } from './mtfDualBoard.js';
+import { getDualMtfBoard, buildDualRow, dualAutoCandidates, mtfProEntryGate, peekDualMtfBoards, TOP_DEEP_TREND_LIMIT, DEFAULT_DUAL_SYMBOLS } from './mtfDualBoard.js';
+import { futBookSnapshot } from './cxBookState.js';
 // v21.16.0 MTF DUAL-TF SIGNALS BOARD (confluence) — /api/ai/mtf-board
 // (MTFSignalsBoardPanel.tsx frontend caller; mtfBoard.js server engine)
 import { getMtfBoard } from './mtfBoard.js';
@@ -1038,23 +1039,40 @@ export function registerAITradingRoutes(app, deps) {
     try {
       // v21.23.9: `./metals.js` dead-import fix — fetchMetalsPrices ab
       // futures.js se aata hai (wahi 3-leg metals chain).
-      const [{ fetchFuturesPrices, fetchMetalsPrices }] = await Promise.all([
+      const [{ fetchFuturesPrices, fetchMetalsPrices, fetchBinanceFutQuotesFor, baseOfFuturesPair }] = await Promise.all([
         import('./futures.js'),
       ]);
+      const m = new Map();
+      try {
+        const wsBook = futBookSnapshot(60_000);
+        for (const [pair, bRow] of wsBook.entries()) {
+          const base = String(bRow?.base || (typeof baseOfFuturesPair === 'function' ? baseOfFuturesPair(pair) : pair)).toUpperCase();
+          const px = Number(bRow?.last ?? bRow?.mark);
+          if (base && px > 0) m.set(base, px);
+        }
+      } catch { /* non-fatal */ }
       const [rows, metalRows] = await Promise.all([
         fetchFuturesPrices({ maxAgeMs: 15000 }).catch(() => null),
         typeof fetchMetalsPrices === 'function' ? fetchMetalsPrices({ maxAgeMs: 15000 }).catch(() => null) : Promise.resolve(null),
       ]);
-      const m = new Map();
       for (const r of (Array.isArray(rows) ? rows : [])) {
         const base = String(r?.base || '').toUpperCase();
-        const px = Number(r?.last ?? r?.price);
-        if (base && px > 0) m.set(base, px);
+        const px = Number(r?.last ?? r?.price ?? r?.mark);
+        if (base && px > 0 && !m.has(base)) m.set(base, px);
       }
       for (const r of (Array.isArray(metalRows) ? metalRows : [])) {
         const base = String(r?.base || r?.symbol || '').replace(/^B-/, '').replace(/_USDT$/i, '').toUpperCase();
-        const px = Number(r?.last ?? r?.price);
+        const px = Number(r?.last ?? r?.price ?? r?.mark);
         if (base && px > 0 && !m.has(base)) m.set(base, px);
+      }
+      const missingMidcaps = (DEFAULT_DUAL_SYMBOLS?.CRYPTO || []).filter(sym => !m.has(String(sym || '').toUpperCase()));
+      if (missingMidcaps.length > 0 && typeof fetchBinanceFutQuotesFor === 'function') {
+        const extraRows = await fetchBinanceFutQuotesFor(missingMidcaps, { maxAgeMs: 15000 }).catch(() => null);
+        for (const r of (Array.isArray(extraRows) ? extraRows : [])) {
+          const base = String(r?.base || '').toUpperCase();
+          const px = Number(r?.last ?? r?.price ?? r?.mark);
+          if (base && px > 0 && !m.has(base)) m.set(base, px);
+        }
       }
       return m.size ? m : null;
     } catch { return null; }
@@ -1591,6 +1609,7 @@ export function registerAITradingRoutes(app, deps) {
       if (Number(row.superScore) < 65) dirGateHits.push(`score ${row.superScore} < ACTION floor 65`);
       if (row.trendFollowConflict) dirGateHits.push(`real-time trend-follow opposite (${row.trendFollow?.verdict || 'conflict'} vs ${side})`);
       if (row.trendFollow?.isChop) dirGateHits.push('sideways chop regime (low ER/ADX)');
+      if (row.trendFollow?.counterAnchor || row.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') dirGateHits.push('anchor SuperTrend opposite — wait for 5m+15m alignment');
       if (row.trendFollow?.entryTiming?.isLateOrExhausted) dirGateHits.push(`late/exhausted trend move (${row.trendFollow.entryTiming.exhaustionReasons?.[0] || 'reversal risk'})`);
       else if (row.trendFollow?.entryTiming?.action === 'WAIT_PULLBACK') dirGateHits.push('extended — wait for pullback retest');
       if (dirGateHits.length) {
@@ -4726,6 +4745,9 @@ export function registerAITradingRoutes(app, deps) {
         const feLane = fastExitLaneMode();
         if (feLane !== 'off' && Array.isArray(deepMon?.trades) && deepMon.trades.length > 0) {
           const apxMode = adverseProtectiveExitMode();
+          const feAutoCfg = loadMtfAutoConfig();
+          const apxThreshR = Number(feAutoCfg?.adverseProtectiveThresholdR ?? -0.35);
+          const apxNeverGreenR = Number(feAutoCfg?.adverseProtectiveNeverGreenR ?? -0.20);
           let anyTrip = false;
           let tripReasons = [];
           for (const tr of deepMon.trades) {
@@ -4736,8 +4758,12 @@ export function registerAITradingRoutes(app, deps) {
               peakR: tr.peakR ?? 0,
               contraTier: tr.reversalGuardV2?.tier ?? 0,
               contraReason: tr.reversalGuardV2?.reason ?? null,
-              boardFlipped: tr.reversalDetected === true,
+              boardFlipped: tr.flipConfirmed ?? (tr.reversalDetected === true),
               tp2Hit: tr.tp2Hit === true,
+              adverseThresholdR: apxThreshR,
+              neverGreenThresholdR: apxNeverGreenR,
+              adverseFloorR: Number(feAutoCfg?.adverseProtectiveFloorR ?? -1.0),
+              peakRMax: Number(feAutoCfg?.adverseProtectivePeakRMax ?? 1.0),
             });
             const tw = evaluateFastExitTripwire({
               mode: feLane,
@@ -4847,7 +4873,12 @@ export function registerAITradingRoutes(app, deps) {
   // me hoist kiya — 15s recheck ke alawa 10s opportunistic fast-entry probe
   // (neeche) bhi isi full evaluation path ko chalata hai. Trigger fire →
   // entry latency worst-case ~15-21s se ghatakar ~10s (warm board se).
+  let _deepTickInFlight = null;
+  let _lastDeepTickDoneAt = 0;
   const onAutoTradeDeepTick = async () => {
+      if (_deepTickInFlight) return _deepTickInFlight;
+      if (Date.now() - _lastDeepTickDoneAt < 3_000) return;
+      _deepTickInFlight = (async () => {
       try {
         const cfg = loadMtfAutoConfig();
         const liveCtx = await mtfAutoLiveCtx(cfg);
@@ -4894,7 +4925,12 @@ export function registerAITradingRoutes(app, deps) {
         // v21.35.0 [F-5 SILENT-LANE CURE]: 15s deep tick ka swallowed catch —
         // deep-monitor/SL/TP lanes silently mur sakte the. Ab logged.
         console.error('[mtf-auto] 15s deep tick failed:', e?.message || e);
+      } finally {
+        _lastDeepTickDoneAt = Date.now();
+        _deepTickInFlight = null;
       }
+      })();
+      return _deepTickInFlight;
     };
 
   startSignalRecheckLoop({
@@ -4959,6 +4995,9 @@ export function registerAITradingRoutes(app, deps) {
         const metalsCap = Math.max(1, Number(cfg.metalsMaxConcurrent) || 2);
         if (!openRows.every(b => metalsSymbolOf(b.symbol, b.market))) return;
         if (openCount >= metalsCap) return;
+      } else if (cfg.multiTradeMode === true) {
+        const probeCap = Math.max(1, Number(cfg.maxConcurrentTrades) || 3);
+        if (openCount >= probeCap) return;
       } else {
         // 1-session-1-trade lock (LIVE) / max positions (paper) — full tick
         // inhe re-check karta hai; ye sirf FREE zero-cost bail-out hai.
@@ -4980,6 +5019,7 @@ export function registerAITradingRoutes(app, deps) {
         ? (Array.isArray(bd?.metalsRowsAll) ? bd.metalsRowsAll : (Array.isArray(bd?.metalsRows) ? bd.metalsRows : []))
         : [
             ...(Array.isArray(bd?.rows) ? bd.rows : []),
+            ...(Array.isArray(bd?.autoPoolRows) ? bd.autoPoolRows : []),
             ...(Array.isArray(bd?.metalsRows) ? bd.metalsRows : []),
             ...(Array.isArray(bd?.equitySimRows) ? bd.equitySimRows : []),
           ];

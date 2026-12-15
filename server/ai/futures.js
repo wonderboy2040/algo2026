@@ -682,6 +682,34 @@ async function _binanceFutRows(bases) {
   return null;
 }
 
+const _extraFutQuoteCache = new Map();
+/** Cached per-symbol Binance/Bybit fallback quotes for mid-caps outside the 12-coin FUTURES_UNIVERSE. */
+export async function fetchBinanceFutQuotesFor(bases = [], { maxAgeMs = 15_000 } = {}) {
+  const wanted = [...new Set((Array.isArray(bases) ? bases : []).map(b => String(b || '').toUpperCase()).filter(Boolean))];
+  if (!wanted.length) return [];
+  const now = Date.now();
+  const out = [];
+  const missing = [];
+  for (const base of wanted) {
+    const hit = _extraFutQuoteCache.get(base);
+    if (hit && now - hit.at < maxAgeMs) out.push(hit.row);
+    else missing.push(base);
+  }
+  if (missing.length > 0 && now >= _synthDownUntil) {
+    const rows = await _binanceFutRows(missing).catch(() => null);
+    if (Array.isArray(rows) && rows.length > 0) {
+      const ts = Date.now();
+      for (const r of rows) {
+        const base = String(r?.base || '').toUpperCase();
+        if (!base) continue;
+        _extraFutQuoteCache.set(base, { at: ts, row: r });
+        if (wanted.includes(base) && !out.some(x => x.base === base)) out.push(r);
+      }
+    }
+  }
+  return out;
+}
+
 function _rowsFromBinanceFut(raw, source) {
   const rows = [];
   const now = Date.now();
