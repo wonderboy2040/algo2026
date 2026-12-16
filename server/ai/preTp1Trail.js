@@ -162,18 +162,22 @@ function _round2(v) {
   return +Number(v).toFixed(2);
 }
 
-function _profile(volClass, momentumState) {
+function _profile(volClass, momentumState, input = {}) {
   const key = String(volClass || 'NORMAL').toUpperCase();
   const base = PRE_TP1_VOL_PROFILE[key] || PRE_TP1_VOL_PROFILE.NORMAL;
   const factor = MOMENTUM_FACTOR[String(momentumState || 'STEADY').toUpperCase()]
     ?? MOMENTUM_FACTOR.STEADY;
+  const volStepOffset = key === 'HIGH' ? 0.10 : key === 'EXTREME' ? 0.20 : key === 'NORMAL' ? 0.04 : 0;
+  const minArmFloor = _num(input.minArmR, 0);
+  const armFloor = minArmFloor > 0 ? (minArmFloor + volStepOffset) : 0;
+  const minBufferFloor = _num(input.minBufferR, 0);
   return {
     volClass: PRE_TP1_VOL_PROFILE[key] ? key : 'NORMAL',
     momentumState: String(momentumState || 'STEADY').toUpperCase(),
     momentumFactor: factor,
-    armR: _round2(base.armR),
+    armR: _round2(Math.max(base.armR, armFloor)),
     givebackR: _round2(base.givebackR * factor),
-    bufferR: _round2(base.bufferR * factor),
+    bufferR: _round2(Math.max(base.bufferR * factor, minBufferFloor)),
   };
 }
 
@@ -210,7 +214,7 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   const ltp = _num(input.ltp);
   const risk = _num(input.risk, Math.abs(entry - initialSl));
   const feeFloor = _num(input.feeFloor);
-  const profile = _profile(input.volClass, input.momentumState);
+  const profile = _profile(input.volClass, input.momentumState, input);
   const trendPct = input.tickTrendPct == null ? null : _num(input.tickTrendPct);
   const trendAdverse = input.tickTrendAdverse === true
     || (trendPct != null && trendPct <= STRONG_ADVERSE_TREND_PCT);
@@ -259,15 +263,24 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   const currentR = currentMove / risk;
   const feeDistance = Math.abs(feeFloor - entry);
   const feeR = feeDistance / risk;
+  const minAgeMs = Math.max(0, _num(input.minAgeMs, 0));
+  const openedAt = _num(input.openedAt, 0);
+  const nowTs = _num(input.now, 0);
+  const ageMs = (openedAt > 0 && nowTs > 0) ? Math.max(0, nowTs - openedAt) : null;
+  const minArmFloor = _num(input.minArmR, 0);
   // Arm only when the favourable excursion can pay the round-trip fee AND
-  // leave the volatility buffer untouched. Defensive arm is allowed earlier
-  // (fee covered) when the live trend has already turned adverse.
-  const armR = _round2(Math.max(profile.armR, feeR + 0.10));
-  const defensiveArmR = _round2(Math.max(feeR + 0.04, 0.20));
+  // leave the volatility buffer untouched. When minArmR is configured, raise
+  // defensiveArmR proportionally so single-tick volatility flicks cannot lock
+  // an ultra-tight breakeven stop in seconds.
+  const feePadR = minArmFloor > 0 ? 0.20 : 0.10;
+  const armR = _round2(Math.max(profile.armR, feeR + feePadR));
+  const defensiveArmR = _round2(Math.max(feeR + 0.04, minArmFloor > 0 ? Math.max(armR * 0.85, 0.45) : 0.20));
   const peakCoveredFee = isLong ? peak > feeFloor : peak < feeFloor;
   const armedNormal = peakCoveredFee && peakR >= armR;
   const armedDefensive = peakCoveredFee && trendAdverse && peakR >= defensiveArmR;
-  const armed = armedNormal || armedDefensive;
+  const armedRaw = armedNormal || armedDefensive;
+  const ageBlocked = Boolean(minAgeMs > 0 && ageMs != null && ageMs < minAgeMs && peakR < Math.max(0.85, armR + 0.15));
+  const armed = armedRaw && !ageBlocked;
 
   const noLossSl = isLong
     ? feeFloor + profile.bufferR * risk
@@ -327,16 +340,18 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   if (!armed) {
     return {
       ...out,
-      reason: peakCoveredFee ? 'below_arm_threshold' : 'fee_not_covered',
+      reason: ageBlocked ? 'age_hold_guard' : (peakCoveredFee ? 'below_arm_threshold' : 'fee_not_covered'),
     };
   }
 
   // Never propose a stop at/through the live price: that is an instant fill,
-  // not protection. Keep a small honest gap (>= 2% of R and >= 5 bps of LTP).
-  const gap = Math.max(risk * 0.02, ltp * 0.0005);
+  // not protection. Keep an honest gap (>= 2% of R and >= 5 bps of LTP, plus
+  // optional minCushionR so micro-spread bounces do not self-stop a trade).
+  const minCushionR = peakR < 1.0 ? Math.max(0, _num(input.minCushionR, 0)) : 0;
+  const gap = Math.max(risk * 0.02, ltp * 0.0005, risk * minCushionR);
   const crossesLtp = isLong ? candidate >= (ltp - gap) : candidate <= (ltp + gap);
   if (crossesLtp) {
-    return { ...out, reason: 'would_cross_ltp' };
+    return { ...out, reason: minCushionR > 0 && Math.abs(ltp - candidate) >= Math.max(risk * 0.02, ltp * 0.0005) ? 'cushion_too_tight' : 'would_cross_ltp' };
   }
   if (!(candidate > 0)) return { ...out, reason: 'invalid_candidate' };
 

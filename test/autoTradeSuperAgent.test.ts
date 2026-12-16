@@ -144,7 +144,7 @@ function flippedShortRow(over: Record<string, any> = {}) {
 
 function seed(over: Record<string, any> = {}) {
   __resetMtfAutoForTests({
-    config: { enabled: true, executionMode: 'paper', minScore: 75, desks: { india: false, crypto: true } },
+    config: { enabled: true, executionMode: 'paper', minScore: 75, closeAtTp1: false, desks: { india: false, crypto: true } },
     state: { book: [autoRow(over)] },
   });
 }

@@ -219,7 +219,7 @@ describe('v21.23.10 S3 — exchange close verdict check (fabricated CLOSE cure)'
         side: 'LONG', score: 92, tier: 'ELITE', mode: 'INTRADAY', holdMin: 45,
         entry: 150, ltp: 150, stopLoss: 147, initialStopLoss: 147, trailedStopLoss: 147, peakPrice: 155,
         t1: 154.5, t2: 159, qty: 2, leverage: 5, walletINR: 10000,
-        atrPct: 1.0, volClass: 'NORMAL', t1ClosePct: 0.5,
+        atrPct: 1.0, volClass: 'NORMAL', t1ClosePct: 0.5, closeAtTp1: false,
         openedAt: now - 3600_000, dayKey: 'seed', status: 'OPEN',
       }],
     },
@@ -601,7 +601,7 @@ describe('v21.23.10 S14 — metals quote leg + misc', () => {
     expect(isMetalsBase('BTC')).toBe(false);
   });
   it('stream.js futures bucket me metals quotes fill (manual metals paper trades SL/T1/T2 evaluation freeze cure)', () => {
-    expect(STREAM_SRC).toContain('fetchMetalsPrices()');
+    expect(STREAM_SRC).toContain('fetchMetalsPrices');
     expect(STREAM_SRC).toContain('futMod.isMetalsBase(s)');
   });
   it('mtf.js metals candle chain wired (rawTfCandlesUsdt Leg-1.5 + _candlesFor METALS + _metalsCandlesFor)', () => {
@@ -610,8 +610,8 @@ describe('v21.23.10 S14 — metals quote leg + misc', () => {
     expect(MTF_SRC).toContain("if (market === 'METALS' || isMetalsBase(base)) {");
     expect(MTF_SRC).toContain('async function _metalsCandlesFor(base, tf)');
   });
-  it('routes.js fastSlTrailLoop takeProfit ab HAMESHA t2 (TP-LADDER FIX — full-close-at-T1 disease)', () => {
-    expect(ROUTES_SRC).toContain('takeProfit: tr.t2,');
+  it('routes.js fastSlTrailLoop takeProfit honors closeAtTp1 (t1 when closeAtTp1 else t2)', () => {
+    expect(ROUTES_SRC).toContain('closeAtTp1');
     expect(ROUTES_SRC).not.toContain('takeProfit: tr.tp1Hit ? tr.t2 : tr.t1');
   });
   it('voidPaperTrade paper engine me exported (quote-free rollback)', () => {

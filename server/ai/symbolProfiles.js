@@ -37,16 +37,15 @@ import { defaultRoundTripFeePct, feeBreakevenFloor } from '../exec/sizing.js';
 //   holdSuggestMin: suggested hold window (metals = swing carry)
 //   scoring       : how the ultraClean5m boost is earned (bounded, ≤ +2)
 const _PROFILES = {
-  // XAU/XAG — low-vol swing instruments: tighter ATR multipliers + longer hold
-  XAU: { class: 'METALS', t1Mult: 0.9, t2Mult: 2.4, atrSlMult: 1.1, holdSuggestMin: 240,
+  // XAU/XAG — low-vol swing instruments: positive T1 R:R >= 1.05 + extended runner
+  XAU: { class: 'METALS', t1Mult: 1.05, t2Mult: 2.5, atrSlMult: 1.3, holdSuggestMin: 240,
          scoring: { kind: 'confluence', minW8: 6, minW8Hi: 7, base: 1, strong: 2 } },
-  XAG: { class: 'METALS', t1Mult: 0.85, t2Mult: 2.6, atrSlMult: 1.1, holdSuggestMin: 240,
+  XAG: { class: 'METALS', t1Mult: 1.05, t2Mult: 2.6, atrSlMult: 1.3, holdSuggestMin: 240,
          scoring: { kind: 'confluence', minW8: 6, minW8Hi: 7, base: 1, strong: 2 } },
-  // BTC/ETH — momentum-weighted early ignition: trend-ignition + live
-  // trigger momentum (volRatio / roc / body) se boost, 8-ind confluence se.
-  BTC: { class: 'CRYPTO', t1Mult: 0.95, t2Mult: 2.2, atrSlMult: 1.3, holdSuggestMin: 120,
+  // BTC/ETH — momentum-weighted early ignition + positive T1 R:R
+  BTC: { class: 'CRYPTO', t1Mult: 1.1, t2Mult: 2.3, atrSlMult: 1.5, holdSuggestMin: 120,
          scoring: { kind: 'momentum', minW8: 5, base: 1, strong: 2, volRatio: 1.3, rocMin: 0.05 } },
-  ETH: { class: 'CRYPTO', t1Mult: 0.95, t2Mult: 2.2, atrSlMult: 1.3, holdSuggestMin: 120,
+  ETH: { class: 'CRYPTO', t1Mult: 1.1, t2Mult: 2.3, atrSlMult: 1.5, holdSuggestMin: 120,
          scoring: { kind: 'momentum', minW8: 5, base: 1, strong: 2, volRatio: 1.3, rocMin: 0.05 } },
 };
 

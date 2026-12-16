@@ -1,26 +1,36 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { fuseDualTf } from '../server/ai/mtfDualBoard.js';
-import {
+import { describe, it, expect, afterAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const TMP_ISO = fs.mkdtempSync(path.join(os.tmpdir(), 'dir-conflict-'));
+const PREV_MTF_DIR = process.env.MTF_AUTO_DATA_DIR;
+const PREV_SMART_DIR = process.env.SMARTAI_DATA_DIR;
+process.env.MTF_AUTO_DATA_DIR = TMP_ISO;
+process.env.SMARTAI_DATA_DIR = TMP_ISO;
+
+const { fuseDualTf } = await import('../server/ai/mtfDualBoard.js');
+const {
   acquireDirectionLock,
   releaseDirectionLock,
   checkDirectionLock,
   resolveDirection,
   __resetDirectionLocksForTests,
-} from '../server/ai/directionLock.js';
-import {
+} = await import('../server/ai/directionLock.js');
+const {
   mtfAutoTick,
   setMtfAutoEnabled,
   updateMtfAutoConfig,
   __resetMtfAutoForTests,
-} from '../server/ai/mtfAutoLink.js';
-import { proTraderGate, PROTRADER_DEFAULTS } from '../server/ai/proTraderAuto.js';
-import { evaluateMtfRowWithAiGuard } from '../server/ai/llmSentinel.js';
-import {
+} = await import('../server/ai/mtfAutoLink.js');
+const { proTraderGate, PROTRADER_DEFAULTS } = await import('../server/ai/proTraderAuto.js');
+const { evaluateMtfRowWithAiGuard } = await import('../server/ai/llmSentinel.js');
+const {
   recordMtfBoardScanRow,
   resolveMtfBoardScanOutcomes,
   computeMtfDirectionScorecard,
   __resetMtfLedgerForTests,
-} from '../server/ai/signalLedger.js';
+} = await import('../server/ai/signalLedger.js');
 
 function cleanLongPlan() {
   return {
@@ -357,4 +367,12 @@ describe('P0 direction conflict guards (fuseDualTf + Phase 0–3 Direction Accur
     expect(card.conflictBucket.n).toBe(1);
     expect(card.conflictBucket.slFirstPct).toBe(100);
   });
+});
+
+afterAll(() => {
+  if (PREV_MTF_DIR === undefined) delete process.env.MTF_AUTO_DATA_DIR;
+  else process.env.MTF_AUTO_DATA_DIR = PREV_MTF_DIR;
+  if (PREV_SMART_DIR === undefined) delete process.env.SMARTAI_DATA_DIR;
+  else process.env.SMARTAI_DATA_DIR = PREV_SMART_DIR;
+  try { fs.rmSync(TMP_ISO, { recursive: true, force: true }); } catch { /* best-effort */ }
 });

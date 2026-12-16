@@ -107,6 +107,7 @@ export const CandleChart = memo(function CandleChart({
   const svgWrapRef = useRef<SVGSVGElement | null>(null);
   const [vision, setVision] = useState<VisionVerdict | null>(null);
   const [visionBusy, setVisionBusy] = useState(false);
+  const [showLux, setShowLux] = useState(true);
   const [loading, setLoading] = useState(true);
   const aliveRef = useRef(true);
   // v20.3 RACE + TICK-LOOP FIX:
@@ -189,6 +190,47 @@ export const CandleChart = memo(function CandleChart({
     min -= pad; max += pad;
     return { candles: liveCandles, levels, min, max };
   }, [liveCandles, plan, ltp]);
+
+  // LuxAlgo lightweight visual overlay: 25-bar Linear Regression Channel + newest unmitigated FVG box
+  const luxOverlay = useMemo(() => {
+    if (!showLux || !view || view.candles.length < 25) return null;
+    const cs = view.candles;
+    const n = cs.length;
+    const winN = Math.min(25, n);
+    const start = n - winN;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let i = 0; i < winN; i++) {
+      const c = cs[start + i].close;
+      sx += i; sy += c; sxx += i * i; sxy += i * c;
+    }
+    const den = winN * sxx - sx * sx;
+    const slope = den !== 0 ? (winN * sxy - sx * sy) / den : 0;
+    const intercept = (sy - slope * sx) / winN;
+    let ssRes = 0;
+    for (let i = 0; i < winN; i++) {
+      const pred = intercept + slope * i;
+      ssRes += (cs[start + i].close - pred) ** 2;
+    }
+    const sd = Math.sqrt(ssRes / Math.max(1, winN - 2));
+    const yStartMid = intercept;
+    const yEndMid = intercept + slope * (winN - 1);
+
+    // Latest unmitigated FVG inside visible bars
+    let fvg: { dir: 1 | -1; startIdx: number; top: number; bottom: number } | null = null;
+    for (let i = Math.max(0, n - 40); i <= n - 3; i++) {
+      const a = cs[i], c = cs[i + 2];
+      if (c.low > a.high) {
+        let mit = false;
+        for (let k = i + 3; k < n; k++) if (cs[k].low <= a.high) { mit = true; break; }
+        if (!mit) fvg = { dir: 1, startIdx: i, top: c.low, bottom: a.high };
+      } else if (c.high < a.low) {
+        let mit = false;
+        for (let k = i + 3; k < n; k++) if (cs[k].high >= a.low) { mit = true; break; }
+        if (!mit) fvg = { dir: -1, startIdx: i, top: a.low, bottom: c.high };
+      }
+    }
+    return { start, end: n - 1, yStartMid, yEndMid, sd, fvg };
+  }, [showLux, view]);
 
   const lvlColor = (name: string) => name === 'SL' ? '#f87171' : name === 'ENTRY' ? '#e2e8f0'
     : name === 'LTP' ? '#fbbf24' : '#34d399';
@@ -273,6 +315,11 @@ export const CandleChart = memo(function CandleChart({
             {liveCandles?.length ?? candles.length} bars · {tf} · {Number(ltp) > 0 ? 'live tick' : 'refresh 60s'}
           </span>
         )}
+        <button onClick={() => setShowLux(s => !s)}
+          title="LuxAlgo On-Chart Overlays (Regression Channel ±2σ + Unmitigated FVG Equilibrium)"
+          className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${showLux ? 'bg-indigo-500/20 text-indigo-200 border-indigo-400/40' : 'bg-slate-800/40 text-slate-400 border-slate-700/40'}`}>
+          📐 Lux
+        </button>
         <button onClick={runVisionCheck} disabled={visionBusy || !view}
           title="👁 Vision AI — chart screenshot ko FreeLLMAPI ke pinned multimodal model (qwen2.5-vl-72b) se analyze karo"
           className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${visionBusy ? 'bg-slate-800/40 text-slate-500 border-slate-700/40' : 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-400/40 hover:bg-fuchsia-500/25'}`}>
@@ -288,6 +335,25 @@ export const CandleChart = memo(function CandleChart({
             const cw = (W - 2) / n;
             const bodyW = Math.max(cw * 0.6, 0.45);
             const out = [];
+            if (luxOverlay) {
+              const x1 = 1 + luxOverlay.start * cw + cw / 2;
+              const x2 = 1 + luxOverlay.end * cw + cw / 2;
+              const yM1 = y(luxOverlay.yStartMid), yM2 = y(luxOverlay.yEndMid);
+              const off = 2 * luxOverlay.sd;
+              const yU1 = y(luxOverlay.yStartMid + off), yU2 = y(luxOverlay.yEndMid + off);
+              const yL1 = y(luxOverlay.yStartMid - off), yL2 = y(luxOverlay.yEndMid - off);
+              out.push(<line key="lux-mid" x1={x1} y1={yM1} x2={x2} y2={yM2} stroke="#818cf8" strokeWidth={0.28} strokeDasharray="1.2 1" opacity={0.65} />);
+              out.push(<line key="lux-up" x1={x1} y1={yU1} x2={x2} y2={yU2} stroke="#818cf8" strokeWidth={0.22} opacity={0.4} />);
+              out.push(<line key="lux-lo" x1={x1} y1={yL1} x2={x2} y2={yL2} stroke="#818cf8" strokeWidth={0.22} opacity={0.4} />);
+              if (luxOverlay.fvg) {
+                const fx = 1 + luxOverlay.fvg.startIdx * cw;
+                const yTop = y(luxOverlay.fvg.top);
+                const yBot = y(luxOverlay.fvg.bottom);
+                const fCol = luxOverlay.fvg.dir === 1 ? '#34d399' : '#f87171';
+                out.push(<rect key="lux-fvg" x={fx} y={Math.min(yTop, yBot)} width={Math.max(1, W - 1 - fx)} height={Math.max(0.8, Math.abs(yBot - yTop))} fill={fCol} opacity={0.12} />);
+                out.push(<line key="lux-fvg-mid" x1={fx} y1={(yTop + yBot) / 2} x2={W - 1} y2={(yTop + yBot) / 2} stroke={fCol} strokeWidth={0.2} strokeDasharray="0.8 0.8" opacity={0.55} />);
+              }
+            }
             for (let i = 0; i < n; i++) {
               const c = cs[i];
               const x = 1 + i * cw + cw / 2;

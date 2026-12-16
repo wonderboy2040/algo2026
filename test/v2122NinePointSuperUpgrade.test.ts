@@ -463,7 +463,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
     expect(fusedTrap.autoBlockers.some((b: string) => b.includes('trap veto') || b.includes('pakka verified'))).toBe(true);
 
     // Verify recordLiveMtfBoardTrade registers direct live orders into Deep Monitor and mtfAutoTick manages them even when disarmed for new entries
-    __resetMtfAutoForTests({ config: { enabled: false, walletAmountINR: 1163.93 } });
+    __resetMtfAutoForTests({ config: { enabled: false, walletAmountINR: 1163.93, closeAtTp1: false } });
     const rec = recordLiveMtfBoardTrade({
       orderId: 'cdx-live-999',
       positionId: 'pos-live-999',
@@ -616,18 +616,18 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
     expect(mtfAutoStatus().deepMonitor.activeCount).toBe(0);
   });
 
-  it('10) Full ₹3,000 Wallet Deployment @ 1 USDT = ₹102 + Premature Auto-Close Firewall + Permanent Removal of 4 Legacy Sections from Both Tabs', async () => {
+  it('10) Full ₹3,000 Wallet Deployment @ 1 USDT = ₹106 + Premature Auto-Close Firewall + Permanent Removal of 4 Legacy Sections from Both Tabs', async () => {
     const futMod = await import('../server/ai/futures.js');
-    expect(futMod.COINDCX_INR_PER_USDT).toBe(102);
+    expect(futMod.COINDCX_INR_PER_USDT).toBe(106);
 
-    // 1. Verify computeWallet100Deployment defaults to 1 USDT = ₹102 and deploys 100% of ₹3,000 wallet at 10x leverage
+    // 1. Verify computeWallet100Deployment defaults to 1 USDT = ₹106 and deploys 100% of ₹3,000 wallet at 10x leverage
     const w3000 = computeWallet100Deployment({ walletINR: 3000 });
-    expect(w3000.fxRate).toBe(102);
+    expect(w3000.fxRate).toBe(106);
     expect(w3000.walletDeployPct).toBe(100);
     expect(w3000.deployedWalletINR).toBe(3000);
     expect(w3000.leverage).toBe(10);
     expect(w3000.buyingPowerINR).toBe(30000);
-    expect(w3000.deployedWalletUSDT).toBeCloseTo(3000 / 102, 2);
+    expect(w3000.deployedWalletUSDT).toBeCloseTo(3000 / 106, 2);
 
     // 2. Concrete Premature Auto-Close Firewall:
     //    - A newly opened trade that wobbles +0.01R and back to entry (+0.00R) must NOT trigger peakGivebackRatio SL tighten

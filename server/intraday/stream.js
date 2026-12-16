@@ -28,6 +28,7 @@ import { trackSseWrite } from '../ai/bandwidth.js';
 import { evaluatePaper, paperSymbolsByMarket, injectOptionPaperQuotes, optionUnderlyingsForWatcher, paperCircuitWatch } from './paperTrading.js';
 import { getMarketRegime, getCryptoRegime } from './regime.js';
 import { growwApiLtp, growwApiArmed } from '../ai/growwApi.js';
+import { futBookSnapshot } from '../ai/cxBookState.js';
 
 // v21.6 ULTRAFAST: 5s → 3s — quotes ride the SHARED micro-caches
 // (growwQuote 1.5s public / growwApi 1s official / CoinDCX 2s ticker),
@@ -185,6 +186,43 @@ export function __fetchQuotesForTests(symMarket) {
   return _fetchQuotes(symMarket);
 }
 
+async function _buildFutQuoteMap(targetSyms) {
+  const futMod = await import('../ai/futures.js');
+  const rows = await futMod.fetchFuturesPrices({ maxAgeMs: 1300 }).catch(() => null);
+  const byBase = new Map((Array.isArray(rows) ? rows : []).map(x => [String(x.base).toUpperCase(), x]));
+  // Overlay sub-second CoinDCX WS + Binance WS ticks when fresher than REST snapshot
+  try {
+    const wsBook = futBookSnapshot(30_000);
+    for (const [pair, bRow] of wsBook.entries()) {
+      if (!String(pair).endsWith('_USDT')) continue;
+      const base = String(bRow?.base || (typeof futMod.baseOfFuturesPair === 'function' ? futMod.baseOfFuturesPair(pair) : pair)).toUpperCase();
+      const px = parseFloat(bRow?.last ?? bRow?.mark);
+      const wsTs = Number(bRow?.ts) || 0;
+      const cur = byBase.get(base);
+      if (base && px > 0 && (!cur || wsTs > Number(cur.ts || 0))) {
+        byBase.set(base, { base, last: px, price: px, changePct: bRow?.changePct ?? cur?.changePct ?? 0, ts: wsTs || Date.now() });
+      }
+    }
+  } catch { /* WS book best-effort */ }
+  const missingMetals = targetSyms.filter(s => !byBase.has(s) && futMod.isMetalsBase(s));
+  if (missingMetals.length > 0) {
+    const mrows = await futMod.fetchMetalsPrices({ maxAgeMs: 1300 }).catch(() => null);
+    for (const m of (Array.isArray(mrows) ? mrows : [])) {
+      const mb = String(m?.base || m?.symbol || '').toUpperCase();
+      if (missingMetals.includes(mb)) byBase.set(mb, m);
+    }
+  }
+  const missingPerps = targetSyms.filter(s => !byBase.has(s));
+  if (missingPerps.length > 0 && typeof futMod.fetchBinanceFutQuotesFor === 'function') {
+    const brows = await futMod.fetchBinanceFutQuotesFor(missingPerps, { maxAgeMs: 5000 }).catch(() => null);
+    for (const b of (Array.isArray(brows) ? brows : [])) {
+      const bb = String(b?.base || '').toUpperCase();
+      if (bb && !byBase.has(bb)) byBase.set(bb, b);
+    }
+  }
+  return byBase;
+}
+
 async function _fetchQuotes(symMarket) {
   const out = {};
   // v21.4.1 [C1]: market-qualified quote keys — har desk ki apni entry
@@ -293,23 +331,7 @@ async function _fetchQuotes(symMarket) {
   // serve 3min tak ho sakta hai) Date.now() se replace karke fresh dikhana jhooth tha.
   if (futures.length > 0) {
     try {
-      const futMod = await import('../ai/futures.js');
-      const rows = await futMod.fetchFuturesPrices({ maxAgeMs: 5000 }).catch(() => null);
-      const byBase = new Map((Array.isArray(rows) ? rows : []).map(x => [String(x.base).toUpperCase(), x]));
-      // v21.23.10 [METALS-QUOTES]: fetchFuturesPrices ki universe me XAU/XAG
-      // NAHI hain (FUTURES_UNIVERSE perps only; leg-3 Binance synth bhi wahi
-      // universe scan karta hai) → CoinDCX RT dark hote hi metals (Gold &
-      // Silver desk) ke manual paper trades ki SL/T1/T2 evaluation SILENT
-      // freeze hoti thi ("profit kabhi book nahi hota" symptom). Rows missing
-      // → fetchMetalsPrices se fill (same row shape: base/last/changePct/ts).
-      const missingMetals = futures.filter(s => !byBase.has(s) && futMod.isMetalsBase(s));
-      if (missingMetals.length > 0) {
-        const mrows = await futMod.fetchMetalsPrices().catch(() => null);
-        for (const m of (Array.isArray(mrows) ? mrows : [])) {
-          const mb = String(m?.base || m?.symbol || '').toUpperCase();
-          if (missingMetals.includes(mb)) byBase.set(mb, m);
-        }
-      }
+      const byBase = await _buildFutQuoteMap(futures);
       for (const sym of futures) {
         const r = byBase.get(sym);
         const price = parseFloat(r?.last ?? r?.price);
@@ -320,28 +342,15 @@ async function _fetchQuotes(symMarket) {
       }
     } catch { /* futures feed transient — rows stay unevaluated this tick */ }
   }
-  // v21.4.1 [C1] COLLISION REPAIR — ek base symbol CRYPTO bucket me bhi ho
-  // sakta hai (paper/tracked-crypto INR first-write-wins) AUR FUTURES desk
-  // pe bhi tracked (BTC/ETH/SOL…). Upar wali futures leg use miss kar degi
-  // (bucket classification). Tracked futures symbols jo kisi aur bucket me
-  // gaye, unke liye USDT quote SIRF qualified key pe — plain `out` me INR
-  // quote paper/UI ko milti rehti hai, FUTURES row ko apna USDT truth outM
-  // se milta hai. Wahi single-flight round share hota hai — koi extra
-  // upstream cost nahi.
+  // v21.4.1 [C1] COLLISION REPAIR
   try {
     const trackedNow = watcherSymbolsByMarket();
-    // v21.17.0: PAPER futures rows bhi is coverage list me — agar BTC ka
-    // CRYPTO (INR) paper row pehle mark ho chuka hai, to FUTURES paper row
-    // ka USDT quote SIRF is qualified leg se aata hai (warna cross-domain
-    // INR quote se false SL_HIT).
     const paperFut = (paperSymbolsByMarket().futures || []).map(s => String(s).toUpperCase());
     const extraFut = [...new Set([...(trackedNow.futures || []), ...paperFut])]
       .map(s => String(s).toUpperCase())
       .filter(s => symMarket.get(s) !== 'FUTURES');
     if (extraFut.length > 0) {
-      const { fetchFuturesPrices } = await import('../ai/futures.js');
-      const rows = await fetchFuturesPrices({ maxAgeMs: 5000 }).catch(() => null);
-      const byBase = new Map((Array.isArray(rows) ? rows : []).map(x => [String(x.base).toUpperCase(), x]));
+      const byBase = await _buildFutQuoteMap(extraFut);
       for (const sym of extraFut) {
         const r = byBase.get(sym);
         const price = parseFloat(r?.last ?? r?.price);
@@ -490,7 +499,8 @@ async function _tick() {
       for (const [sym, q] of Object.entries({ ...quotes, ...byMarket })) {
         const prev = _lastSentQuotes[sym];
         const price = Number(q?.price);
-        if (!prev || !Number.isFinite(prev.price) || (Number.isFinite(price) && Math.abs(price - prev.price) / (prev.price || 1) >= 0.0005)) {
+        const minDelta = sym.startsWith('FUTURES|') || sym.startsWith('GLOBALFUTURES|') ? 0.0001 : 0.0005;
+        if (!prev || !Number.isFinite(prev.price) || (Number.isFinite(price) && Math.abs(price - prev.price) / (prev.price || 1) >= minDelta)) {
           changed[sym] = q;
           _lastSentQuotes[sym] = { price, ts: Date.now() };
         }

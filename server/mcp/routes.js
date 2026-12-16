@@ -49,6 +49,8 @@ import { getSettings, setSetting } from './settings.js';
 import { durableStatus } from './durable.js';
 import { getOutboundIPv4 } from '../lib/outboundIp.js';
 import * as tapetide from './tapetide.js';
+import * as luxalgo from './luxalgo.js';
+import { evaluatePineFormula } from '../ai/luxalgoQuant.js';
 
 const router = Router();
 
@@ -529,6 +531,84 @@ router.post('/api/mcp/tapetide/call', async (req, res) => {
     const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
     const result = await tapetide.callTool(tool, safeArgs);
     return res.json({ ok: true, tool, payload: tapetide.extractToolPayload(result) ?? result });
+  } catch (err) { return fail(res, err); }
+});
+
+// ------------------------------------------------------------
+// LuxAlgo MCP + Local Quant Engine (Edge Stats, Monte Carlo, Pine, MFE/MAE)
+// ------------------------------------------------------------
+router.get('/api/mcp/luxalgo/status', (_req, res) => {
+  try {
+    return res.json(luxalgo.luxalgoStatus());
+  } catch (err) { return fail(res, err); }
+});
+
+router.get('/api/mcp/luxalgo/tools', async (req, res) => {
+  try {
+    if (rateLimited('luxalgo-tools')) throw new IndmError('Too many requests — try again shortly', 429, 'RATE_LIMITED');
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const out = await luxalgo.listLuxalgoTools({ force });
+    return res.json({
+      ...out,
+      conceptsMatched: q ? luxalgo.searchLuxalgoConcepts(q) : out.localConcepts,
+    });
+  } catch (err) { return fail(res, err); }
+});
+
+router.post('/api/mcp/luxalgo/call', async (req, res) => {
+  try {
+    if (rateLimited('luxalgo-call')) throw new IndmError('Too many requests — try again shortly', 429, 'RATE_LIMITED');
+    const { tool, args } = req.body || {};
+    if (!tool || typeof tool !== 'string') {
+      throw new IndmError('`tool` (string) is required', 400, 'BAD_REQUEST');
+    }
+    const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
+    const out = await luxalgo.callLuxalgoTool(tool, safeArgs);
+    return res.json(out);
+  } catch (err) { return fail(res, err); }
+});
+
+router.get('/api/mcp/luxalgo/analytics', async (_req, res) => {
+  try {
+    const [{ loadMtfAutoConfig, mtfAutoStatus }, { getPaperSummary }, { getMtfLedgerSnapshot }] = await Promise.all([
+      import('../ai/mtfAutoLink.js'),
+      import('../intraday/paperTrading.js'),
+      import('../ai/mtfRowLedgerStore.js'),
+    ]);
+    const cfg = loadMtfAutoConfig();
+    const mtfState = mtfAutoStatus();
+    const paper = getPaperSummary();
+    const allPaper = [...(paper?.open || []), ...(paper?.closedToday || []), ...(paper?.history || [])];
+    const ledger = getMtfLedgerSnapshot();
+    const snap = luxalgo.computeLuxalgoAnalyticsSnapshot({
+      mtfBook: mtfState?.book || [],
+      paperTrades: allPaper,
+      ledgerRows: ledger?.rows || [],
+      riskPerTradePct: Number(cfg?.riskPerTradePct) || 1,
+    });
+    return res.json({ ...snap, mcp: luxalgo.luxalgoStatus() });
+  } catch (err) { return fail(res, err); }
+});
+
+router.post('/api/mcp/luxalgo/pine-eval', async (req, res) => {
+  try {
+    const { formula, symbol = 'BTC', market = 'CRYPTO', tf = '5m', candles } = req.body || {};
+    let bars = Array.isArray(candles) ? candles : null;
+    if (!bars) {
+      const mkt = String(market || 'CRYPTO').toUpperCase();
+      if (mkt === 'INDIA' || mkt === 'NSE_FNO') {
+        const { fetchYahoo5mCandles, fetchYahooIntradayCandles } = await import('../ai/signals.js');
+        bars = String(tf).startsWith('15')
+          ? await fetchYahooIntradayCandles(symbol, 'INDIA')
+          : await fetchYahoo5mCandles(symbol);
+      } else {
+        const { fetchCoinDcxCandles } = await import('../ai/data.js');
+        bars = await fetchCoinDcxCandles(symbol, tf);
+      }
+    }
+    const result = evaluatePineFormula(bars || [], formula);
+    return res.json({ symbol: String(symbol).toUpperCase(), market, tf, ...result });
   } catch (err) { return fail(res, err); }
 });
 

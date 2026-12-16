@@ -127,20 +127,61 @@ const pnlColor = (v: number) => (v > 0 ? 'text-emerald-400' : v < 0 ? 'text-red-
 const isUsdTrade = (t?: { market?: string; ccy?: string } | null) =>
   t?.ccy === 'USDT' || t?.ccy === 'USDC' || t?.market === 'FUTURES' || t?.market === 'GLOBALFUTURES';
 const ccySym = (t?: { market?: string; ccy?: string } | null) => (isUsdTrade(t) ? '$' : '₹');
+const COINDCX_FX_DEFAULT = 106;
 
-// v21.37.2 [P&L CURRENCY HONESTY]: P&L is ALWAYS shown in INR (₹). USD-desk
-// (FUTURES/GLOBALFUTURES) P&L arrives in USDT/USDC; convert to INR with the
-// shared last-known-good USDINR rate (stats.usdInr) so every P&L figure is the
-// same currency the user reads. Prices (entry/LTP/SL) keep their native units.
-const toInr = (v: number | null | undefined, t?: { market?: string; ccy?: string } | null, usdInr?: number) => {
+const effFxFor = (
+  t?: { market?: string; ccy?: string; fxRate?: number | null } | null,
+  coindcxFx?: number,
+  usdInr?: number,
+) => {
+  if (!isUsdTrade(t)) return 1;
+  if (t?.fxRate != null && Number(t.fxRate) > 40) return Number(t.fxRate);
+  if (t?.market === 'FUTURES' || t?.ccy === 'USDT') {
+    if (coindcxFx != null && Number(coindcxFx) > 40) return Number(coindcxFx);
+    if (usdInr != null && Number(usdInr) > 40) return Number(usdInr);
+    return COINDCX_FX_DEFAULT;
+  }
+  if (coindcxFx != null && Number(coindcxFx) > 40) return Number(coindcxFx);
+  if (usdInr != null && Number(usdInr) > 40) return Number(usdInr);
+  return COINDCX_FX_DEFAULT;
+};
+
+// v21.37.2 [P&L CURRENCY HONESTY] + CRYPTO INR DISPLAY (`1 USDT = ₹106`):
+// P&L and (on Crypto desk) prices/position values convert via CoinDCX ₹106 rate.
+const toInr = (
+  v: number | null | undefined,
+  t?: { market?: string; ccy?: string; fxRate?: number | null } | null,
+  usdInr?: number,
+  coindcxFx?: number,
+) => {
   if (v == null || !Number.isFinite(v)) return 0;
-  return isUsdTrade(t) ? v * (usdInr ?? 1) : v;
+  return isUsdTrade(t) ? v * effFxFor(t, coindcxFx, usdInr) : v;
 };
 const fmtInr = (v: number) => `${v >= 0 ? '+' : '−'}₹${Math.abs(v).toFixed(2)}`;
+const fmtInrMag = (v: number): string => {
+  if (!Number.isFinite(v)) return '—';
+  const clean = Number(v.toFixed(6));
+  const a = Math.abs(clean);
+  if (a >= 1000) return `₹${clean.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  if (a >= 100) return `₹${clean.toFixed(2)}`;
+  const s = String(clean);
+  const dot = s.indexOf('.');
+  const actualDp = dot >= 0 ? s.length - dot - 1 : 0;
+  const minDp = a === 0 ? 2 : a >= 1 ? 2 : a >= 0.01 ? 4 : 6;
+  const dp = Math.min(6, Math.max(minDp, actualDp));
+  return `₹${clean.toFixed(dp)}`;
+};
+const liveQuoteForTrade = (livePrices: Record<string, LiveQuote>, t: PaperTrade): LiveQuote | undefined => {
+  const mkt = String(t.market || 'INDIA').toUpperCase();
+  const q = livePrices[`${mkt}|${t.symbol}`] || livePrices[t.symbol];
+  if (!q) return undefined;
+  if (isUsdTrade(t) && q.src && /inr/i.test(String(q.src))) return undefined;
+  return q;
+};
 
 /** v9.2 adaptive price format — DOGE/SHIB-class crypto paper trades
  *  must not render as ₹0.0 (0.0848 → ₹0.0848, 4-8 decimals below ₹1).
- *  v21.17.0: USDT/USDC paper trades render with `$` instead of `₹`. */
+ *  v21.17.0: USDT/USDC paper trades render `$` unless INR-converted on CRYPTO desk. */
 const px = (v: number | null | undefined, t?: { market?: string; ccy?: string } | null): string => {
   if (v == null || !Number.isFinite(v)) return '—';
   const clean = Number(v.toFixed(8));
@@ -153,6 +194,19 @@ const px = (v: number | null | undefined, t?: { market?: string; ccy?: string } 
   return `${ccySym(t)}${clean.toFixed(dp)}`;
 };
 
+const pxDisp = (
+  v: number | null | undefined,
+  t: { market?: string; ccy?: string; fxRate?: number | null } | null | undefined,
+  _desk?: 'INDIA' | 'CRYPTO' | null,
+  _usdInr?: number,
+  _coindcxFx?: number,
+): string => {
+  if (v == null || !Number.isFinite(v)) return '—';
+  // Keep actual exchange symbol prices verbatim (e.g. B-EIGEN_USDT $0.06491 / $0.06485),
+  // while P&L and position margin/notional convert to INR at 1 USDT = ₹106.
+  return px(v, t);
+};
+
 function dayLabel(dayKey: string): string {
   try {
     const d = new Date(`${dayKey}T12:00:00`);
@@ -160,28 +214,36 @@ function dayLabel(dayKey: string): string {
   } catch { return dayKey; }
 }
 
-function TradeRow({ t, live, onClose, closing, usdInr }: {
-  t: PaperTrade; live?: LiveQuote; onClose: (id: number) => void; closing: boolean; usdInr?: number;
+function TradeRow({ t, live, onClose, closing, usdInr, coindcxFx, desk }: {
+  t: PaperTrade; live?: LiveQuote; onClose: (id: number) => void; closing: boolean;
+  usdInr?: number; coindcxFx?: number; desk?: 'INDIA' | 'CRYPTO' | null;
 }) {
   const sign = t.direction === 'LONG' ? 1 : -1;
   const lotMult = t.assetKind === 'OPTION' ? (t.lotSize || 1) : 1; // v9.5 F&O lots
   // v21.17.0 QUOTE DOMAIN GUARD (browser): USDT/USDC paper trades ignore
-  // INR-denominated live quotes (`coindcx-inr`) so cross-desk base symbols
-  // (BTC) never render a mixed-currency P&L in the table.
+  // INR-denominated live quotes (`coindcx-inr`).
   const safeLive = (isUsdTrade(t) && live?.src && /inr/i.test(String(live.src))) ? undefined : live;
-  // v21.37.2 [P&L CURRENCY HONESTY]: live P&L is computed in the trade's
-  // native price currency, then shown in INR (USD desks × usdInr).
+  const effFx = effFxFor(t, coindcxFx, usdInr);
   const nativePnl = safeLive?.price != null
     ? t.remainingQty * (safeLive.price - t.entry) * sign * lotMult + t.realizedPnl
     : t.realizedPnl + t.unrealizedPnl;
-  const livePnl = toInr(nativePnl, t, usdInr);
+  const livePnl = toInr(nativePnl, t, usdInr, coindcxFx);
   const livePrice = safeLive?.price ?? t.lastPrice;
   const isClosed = t.status === 'CLOSED';
   const isOption = t.assetKind === 'OPTION';
-  // v11.1 GAP 3: entry-side costs already locked in (brokerage buy order +
-  // stamp/txn/SEBI/GST) ride as an honest small chip under the gross number.
+  const lev = t.leverage != null && Number(t.leverage) > 1 ? Number(t.leverage) : null;
+  const entryNotionalInr = Number.isFinite(t.entry)
+    ? t.qty * t.entry * lotMult * (isUsdTrade(t) ? effFx : 1)
+    : null;
+  const posValueInr = Number.isFinite(livePrice)
+    ? t.remainingQty * livePrice * lotMult * (isUsdTrade(t) ? effFx : 1)
+    : null;
+  const marginInr = entryNotionalInr != null && lev
+    ? entryNotionalInr / lev
+    : (posValueInr != null && lev ? posValueInr / lev : null);
+  const showInrPrices = desk === 'CRYPTO' && isUsdTrade(t);
   const openCosts = !isClosed && t.costs != null && t.costs > 0 ? t.costs : null;
-  const openCostsInr = openCosts != null ? toInr(openCosts, t, usdInr) : null;
+  const openCostsInr = openCosts != null ? toInr(openCosts, t, usdInr, coindcxFx) : null;
   return (
     <tr className="border-b border-white/5 hover:bg-white/[0.03]">
       <td className="px-2 py-1.5">
@@ -195,7 +257,12 @@ function TradeRow({ t, live, onClose, closing, usdInr }: {
           <span className="ml-1 px-1 py-0.5 rounded text-[8px] font-black font-mono bg-amber-500/15 text-amber-300 border border-amber-500/25" title="Crypto market · CoinDCX INR · 24/7">₿</span>
         )}
         {(t.market === 'FUTURES' || t.market === 'GLOBALFUTURES' || t.ccy === 'USDT' || t.ccy === 'USDC') && (
-          <span className="ml-1 px-1 py-0.5 rounded text-[8px] font-black font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/25" title="Perp paper · USDT/USDC domain · 24/7">{t.ccy || 'USDT'}</span>
+          <span className="ml-1 px-1 py-0.5 rounded text-[8px] font-black font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/25" title={`Perp paper · ${t.ccy || 'USDT'} @ 1 USDT = ₹${effFx}`}>INR@{effFx}</span>
+        )}
+        {lev != null && (
+          <span className="ml-1 px-1 py-0.5 rounded text-[8px] font-black font-mono bg-violet-500/20 text-violet-200 border border-violet-500/35" title={`Leverage ${lev}x`}>
+            {lev}x
+          </span>
         )}
         {t.source && t.source !== 'ui' && (
           <span className={`ml-1 px-1 rounded text-[8px] font-black ${t.source === 'mtf-auto' ? 'bg-emerald-500/15 text-emerald-300' : t.source === 'mtf-board-ui' ? 'bg-cyan-500/15 text-cyan-300' : 'bg-slate-500/15 text-slate-400'}`}
@@ -207,12 +274,23 @@ function TradeRow({ t, live, onClose, closing, usdInr }: {
           {t.direction === 'LONG' ? 'L' : 'S'}
         </span>
       </td>
-      <td className="px-2 py-1.5 text-center text-cyan-200">{px(t.entry, t)}</td>
-      <td className="px-2 py-1.5 text-center text-slate-300">
-        {px(livePrice, t)}{safeLive && <span className="ml-0.5 text-[7px] text-cyan-500 animate-pulse">●</span>}
+      <td className="px-2 py-1.5 text-center text-cyan-200" title={showInrPrices ? `CoinDCX market price ${px(t.entry, t)} (≈ ${fmtInrMag(t.entry * effFx)} @ 1 USDT = ₹${effFx})` : undefined}>
+        {pxDisp(t.entry, t, desk, usdInr, coindcxFx)}
       </td>
-      <td className="px-2 py-1.5 text-center text-slate-400">{t.remainingQty}/{t.qty}</td>
-      <td className={`px-2 py-1.5 text-center font-bold ${pnlColor(livePnl)}`} title={openCostsInr != null ? `gross ${fmtInr(livePnl)} — entry-side costs ${fmtInr(openCostsInr)} abhi tak lage hain (₹)` : 'P&L (₹)'}>
+      <td className="px-2 py-1.5 text-center text-slate-300" title={showInrPrices ? `Realtime LTP ${px(livePrice, t)} (≈ ${fmtInrMag((livePrice ?? 0) * effFx)} @ ₹${effFx})${safeLive?.src ? ` · ${safeLive.src}` : ''}` : safeLive?.src}>
+        {pxDisp(livePrice, t, desk, usdInr, coindcxFx)}{safeLive && <span className="ml-0.5 text-[7px] text-cyan-400 animate-pulse">●</span>}
+      </td>
+      <td className="px-2 py-1.5 text-center text-slate-300">
+        <div>{t.remainingQty === t.qty ? t.qty : `${t.remainingQty}/${t.qty}`}</div>
+        {posValueInr != null && (desk === 'CRYPTO' || lev != null) && (
+          <div className="text-[9px] text-amber-300/90" title={`Wallet Margin = ₹${marginInr != null ? marginInr.toFixed(2) : '—'}${lev ? ` × ${lev}x` : ''} · Pos Value = ${fmtInrMag(posValueInr)}`}>
+            {marginInr != null && lev != null
+              ? `M ₹${Math.round(marginInr).toLocaleString('en-IN')} × ${lev}x (${fmtInrMag(posValueInr)})`
+              : fmtInrMag(posValueInr)}
+          </div>
+        )}
+      </td>
+      <td className={`px-2 py-1.5 text-center font-bold ${pnlColor(livePnl)}`} title={`${isUsdTrade(t) ? `${nativePnl >= 0 ? '+' : '−'}$${Math.abs(nativePnl).toFixed(4)} USDT × ₹${effFx} · ` : ''}${openCostsInr != null ? `gross ${fmtInr(livePnl)} — costs ₹${Math.abs(openCostsInr).toFixed(2)}` : 'Realtime P&L (₹)'}`}>
         {fmtInr(livePnl)}
         {openCostsInr != null && <span className="ml-1 text-[8px] font-black text-amber-500/80" title="costs so far (entry side, ₹)">−₹{Math.abs(openCostsInr).toFixed(2)}c</span>}
       </td>
@@ -331,7 +409,7 @@ function HistorySection({ history }: { history: PaperHistory }) {
   );
 }
 
-export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSymbolsChange }: {
+export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSymbolsChange, onOpenTradesChange }: {
   /** v21.23.13: 'INDIA' → sirf NSE paper rows (Intraday tab); 'CRYPTO' →
    *  crypto family rows — CoinDCX tab ka Paper Desk (MTF board PAPER
    *  clicks ab wahin dikhenge, Intraday tab me nahi). null = all desks. */
@@ -341,6 +419,8 @@ export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSym
    *  Board cards can badge "PAPER OPEN" (the old IntradayTab kept this
    *  in a never-populated ref — the badge never lit up; fixed by design). */
   onOpenSymbolsChange?: (symbols: Set<string>) => void;
+  /** Lift full open PaperTrade rows so CRYPTO desk can subscribe domain-correct ultrafast ticks. */
+  onOpenTradesChange?: (trades: PaperTrade[]) => void;
 }) {
   const [summary, setSummary] = useState<PaperSummary | null>(null);
   const [history, setHistory] = useState<PaperHistory | null>(null);
@@ -354,14 +434,23 @@ export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSym
   // v9.1: report the open-symbol set upward (dedup'd via a ref so the
   // 15s/60s pollers don't spam the parent with fresh-but-equal Sets).
   const lastSymbolsRef = useRef<Set<string> | null>(null);
+  const lastTradesSigRef = useRef<string | null>(null);
   const reportSymbols = useCallback((s: PaperSummary | null) => {
+    const openList = s?.open || [];
+    if (onOpenTradesChange) {
+      const sig = openList.map(t => `${t.id}:${String(t.market || '').toUpperCase()}:${String(t.symbol).toUpperCase()}`).join('|');
+      if (sig !== lastTradesSigRef.current) {
+        lastTradesSigRef.current = sig;
+        onOpenTradesChange(openList);
+      }
+    }
     if (!onOpenSymbolsChange) return;
-    const next = new Set((s?.open || []).map(t => String(t.symbol).toUpperCase()));
+    const next = new Set(openList.map(t => String(t.symbol).toUpperCase()));
     const prev = lastSymbolsRef.current;
     if (prev && prev.size === next.size && [...next].every(x => prev.has(x))) return;
     lastSymbolsRef.current = next;
     onOpenSymbolsChange(next);
-  }, [onOpenSymbolsChange]);
+  }, [onOpenSymbolsChange, onOpenTradesChange]);
 
   const load = useCallback(async () => {
     const s = await fetchSummary(desk ?? undefined);
@@ -432,13 +521,15 @@ export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSym
     return () => window.removeEventListener(PAPER_MIRROR_RESTORED_EVENT, onRestored);
   }, [load, loadHistory]);
 
-  // Periodic refresh (open trades' server-side auto-management).
+  // Periodic refresh: CRYPTO desk with open trades syncs every 3s for ultrafast open-position / trail sync; idle stays 15s.
+  const openCountNow = summary?.open.length ?? 0;
   useEffect(() => {
+    const cadence = desk === 'CRYPTO' && openCountNow > 0 ? 3000 : 15000;
     const t = window.setInterval(() => {
       if (document.visibilityState === 'visible') load();
-    }, 15000);
+    }, cadence);
     return () => clearInterval(t);
-  }, [load]);
+  }, [load, desk, openCountNow]);
 
   // History + mirror re-sync every 60s (cheap: server renders from RAM).
   useEffect(() => {
@@ -457,6 +548,16 @@ export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSym
 
   if (!summary) return null;
   const { stats } = summary;
+  const coindcxFx = stats.coindcxInrPerUsdt ?? (desk === 'CRYPTO' ? COINDCX_FX_DEFAULT : undefined);
+  const liveDayUnrealizedInr = summary.open.reduce((acc, t) => {
+    const lq = liveQuoteForTrade(livePrices, t);
+    const sign = t.direction === 'LONG' ? 1 : -1;
+    const lotMult = t.assetKind === 'OPTION' ? (t.lotSize || 1) : 1;
+    const nat = lq?.price != null
+      ? t.remainingQty * (lq.price - t.entry) * sign * lotMult + t.realizedPnl
+      : t.realizedPnl + t.unrealizedPnl;
+    return acc + toInr(nat, t, stats.usdInr, coindcxFx);
+  }, 0);
   if (summary.open.length === 0 && summary.closedToday.length === 0 && stats.totalRealizedPnl === 0
     && (history?.overall.totalTrades || 0) === 0) {
     return (
@@ -485,9 +586,9 @@ export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSym
           </span>
           <span className="text-[10px] font-mono text-slate-400">
             {/* v21.37.2 [P&L CURRENCY HONESTY]: all P&L figures render in INR
-                (₹) — USD desks are converted via stats.usdInr. Prices stay native. */}
-            Open {stats.openCount} • Day P&L <b className={pnlColor((stats.dayNetPnlINR ?? stats.dayRealizedPnlINR ?? 0) + (stats.dayUnrealizedPnlINR ?? 0))}>
-              {fmtInr((stats.dayNetPnlINR ?? stats.dayRealizedPnlINR ?? 0) + (stats.dayUnrealizedPnlINR ?? 0))}
+                (₹) — CRYPTO desk converted via 1 USDT = ₹106. */}
+            Open {stats.openCount} • Day P&L <b className={pnlColor((stats.dayNetPnlINR ?? stats.dayRealizedPnlINR ?? 0) + (summary.open.length > 0 ? liveDayUnrealizedInr : (stats.dayUnrealizedPnlINR ?? 0)))}>
+              {fmtInr((stats.dayNetPnlINR ?? stats.dayRealizedPnlINR ?? 0) + (summary.open.length > 0 ? liveDayUnrealizedInr : (stats.dayUnrealizedPnlINR ?? 0)))}
             </b> • Total <b className={pnlColor(stats.totalNetPnlINR ?? stats.totalRealizedPnlINR ?? 0)}>{fmtInr(stats.totalNetPnlINR ?? stats.totalRealizedPnlINR ?? 0)}</b>
             {(stats.totalCostsINR ?? stats.totalCosts ?? 0) > 0 && (
               <span className="text-amber-500/70" title="brokerage + STT + exchange txn + SEBI + GST + stamp (₹) — env-tunable (AI_TC_*) to match your broker"> · costs ₹{Math.abs(stats.totalCostsINR ?? stats.totalCosts ?? 0).toFixed(2)}</span>
@@ -498,8 +599,8 @@ export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSym
             {(stats.openRiskINR ?? stats.openRisk ?? 0) > 0 && (
               <span className="text-slate-500" title="Open positions ka total SL-risk (₹) — poora book ek saath kitna max kho sakta hai"> · open risk ₹{Math.abs(stats.openRiskINR ?? stats.openRisk ?? 0).toFixed(2)}</span>
             )}
-            {stats.usdInr != null && (
-              <span className="text-slate-600" title="USD-desk P&L (USDT/USDC) ko INR me is rate se convert kiya gaya (last-known-good USDINR)">· @{stats.usdInr}</span>
+            {(coindcxFx ?? stats.usdInr) != null && (
+              <span className="text-slate-500" title="USDT to INR conversion rate used by Paper Desk — CRYPTO">· 1 USDT = ₹{desk === 'CRYPTO' ? (coindcxFx ?? stats.usdInr ?? COINDCX_FX_DEFAULT) : stats.usdInr}</span>
             )}
           </span>
         </div>
@@ -568,7 +669,7 @@ export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSym
                 </thead>
                 <tbody>
                   {summary.open.map(t => (
-                    <TradeRow key={t.id} t={t} live={livePrices[`${t.market || 'INDIA'}|${t.symbol}`] || livePrices[t.symbol]} onClose={onClose} closing={closingId === t.id} usdInr={stats.usdInr} />
+                    <TradeRow key={t.id} t={t} live={liveQuoteForTrade(livePrices, t)} onClose={onClose} closing={closingId === t.id} usdInr={stats.usdInr} coindcxFx={coindcxFx} desk={desk} />
                   ))}
                 </tbody>
               </table>
@@ -592,21 +693,30 @@ export function PaperTradePanel({ desk = null, livePrices, refreshKey, onOpenSym
                 <tbody>
                   {summary.closedToday.map(t => {
                     const exit = t.parts.length ? t.parts[t.parts.length - 1].exitPrice : t.entry;
+                    const cFx = effFxFor(t, coindcxFx, stats.usdInr);
+                    const cLev = t.leverage != null && Number(t.leverage) > 1 ? Number(t.leverage) : null;
+                    const closedValInr = t.qty * (exit || t.entry) * (t.assetKind === 'OPTION' ? (t.lotSize || 1) : 1) * (isUsdTrade(t) ? cFx : 1);
                     return (
                       <tr key={t.id} className="border-b border-white/5">
                         <td className="px-2 py-1.5">
                           <span className="font-black text-slate-200" title={t.assetKind === 'OPTION' ? `${t.label || t.symbol} · lot ${t.lotSize}` : undefined}>
                             {t.assetKind === 'OPTION' ? (t.label || t.symbol) : t.symbol}
                           </span>
+                          {cLev != null && (
+                            <span className="ml-1 px-1 py-0.5 rounded text-[8px] font-black font-mono bg-violet-500/20 text-violet-200 border border-violet-500/35">{cLev}x</span>
+                          )}
                           <span className={`ml-1 text-[9px] font-black ${t.direction === 'LONG' ? 'text-emerald-400' : 'text-red-400'}`}>
                             {t.direction === 'LONG' ? 'L' : 'S'}
                           </span>
                         </td>
-                        <td className="px-2 py-1.5 text-center text-cyan-200">{px(t.entry, t)}</td>
-                        <td className="px-2 py-1.5 text-center text-slate-300">{px(exit, t)}</td>
-                        <td className="px-2 py-1.5 text-center text-slate-400">{t.qty}</td>
-                        <td className={`px-2 py-1.5 text-center font-bold ${pnlColor((t.netPnlINR ?? toInr(t.netPnl ?? t.realizedPnl, t, stats.usdInr)))}`} title={`gross ${fmtInr(t.realizedPnlINR ?? toInr(t.realizedPnl, t, stats.usdInr))} − costs ₹${Math.abs(t.costsINR ?? toInr(t.costs ?? 0, t, stats.usdInr)).toFixed(2)} (₹)`}>
-                          {fmtInr(t.netPnlINR ?? toInr(t.netPnl ?? t.realizedPnl, t, stats.usdInr))}
+                        <td className="px-2 py-1.5 text-center text-cyan-200" title={desk === 'CRYPTO' && isUsdTrade(t) ? `${px(t.entry, t)} (≈ ${fmtInrMag(t.entry * cFx)} @ ₹${cFx})` : undefined}>{pxDisp(t.entry, t, desk, stats.usdInr, coindcxFx)}</td>
+                        <td className="px-2 py-1.5 text-center text-slate-300" title={desk === 'CRYPTO' && isUsdTrade(t) ? `${px(exit, t)} (≈ ${fmtInrMag((exit || t.entry) * cFx)} @ ₹${cFx})` : undefined}>{pxDisp(exit, t, desk, stats.usdInr, coindcxFx)}</td>
+                        <td className="px-2 py-1.5 text-center text-slate-400">
+                          <div>{t.qty}</div>
+                          {desk === 'CRYPTO' && <div className="text-[9px] text-amber-300/80">{cLev ? `M ₹${Math.round(closedValInr / cLev).toLocaleString('en-IN')} × ${cLev}x` : fmtInrMag(closedValInr)}</div>}
+                        </td>
+                        <td className={`px-2 py-1.5 text-center font-bold ${pnlColor((t.netPnlINR ?? toInr(t.netPnl ?? t.realizedPnl, t, stats.usdInr, coindcxFx)))}`} title={`gross ${fmtInr(t.realizedPnlINR ?? toInr(t.realizedPnl, t, stats.usdInr, coindcxFx))} − costs ₹${Math.abs(t.costsINR ?? toInr(t.costs ?? 0, t, stats.usdInr, coindcxFx)).toFixed(2)} (₹)`}>
+                          {fmtInr(t.netPnlINR ?? toInr(t.netPnl ?? t.realizedPnl, t, stats.usdInr, coindcxFx))}
                           {(t.costs ?? 0) > 0 && <span className="ml-0.5 text-[8px] font-black text-amber-500/70">net</span>}
                         </td>
                         <td className="px-2 py-1.5 text-center text-cyan-300/80" title={`MFE ${t.mfeR ?? '—'}R · MAE ${t.maeR ?? '—'}R`}>{t.mfeR != null ? `${t.mfeR}R` : '—'}</td>

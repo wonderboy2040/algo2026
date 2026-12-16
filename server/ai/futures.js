@@ -54,8 +54,8 @@ const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 const num = (v) => { const n = typeof v === 'number' ? v : parseFloat(String(v ?? '')); return Number.isFinite(n) ? n : null; };
 const ok = (r) => r && r.ok;
 
-/** v21.22.0 USER SPEC: CoinDCX official site USDT/INR conversion rate (`1 USDT = Rs 102`). */
-export const COINDCX_INR_PER_USDT = 102;
+/** CoinDCX official site USDT/INR conversion rate (`1 USDT = Rs 106`, sourced from usdinr.js). */
+export { COINDCX_INR_PER_USDT };
 
 // ---------------- constants ----------------
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36';
@@ -469,7 +469,7 @@ export async function fetchMetalsPrices() {
 // v20.2: the last-known rate is recorded into ai/lib/usdinr (disk-backed)
 // — a cold boot + Yahoo FX outage now re-hydrates yesterday's rate instead
 // of falling to the flat 84 (~5% error at USDINR ~88).
-import { usdInrRecord, usdInrFallback } from './lib/usdinr.js';
+import { usdInrRecord, usdInrFallback, COINDCX_INR_PER_USDT } from './lib/usdinr.js';
 let _usdInr = null, _usdInrAt = 0;
 export async function fetchUsdInr() {
   if (_usdInr && Date.now() - _usdInrAt < 10 * 60_000) return _usdInr;
@@ -2763,6 +2763,8 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
     // every existing caller keeps the static leverage cap + 1-trade lock.
     allowMetalsLeverage = false,
     allowConcurrentGroup = null,
+    // v21.56.x [TP1 FULL CLOSE]: arm CoinDCX native TP at TP1 (100% close at TP1).
+    tp1FullClose = true,
   } = opts || {};
 
   const ordersMod = await import('./coindcxOrders.js');
@@ -2938,7 +2940,7 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
     : null;
 
   // v21.22.0: 100% CoinDCX Wallet Deployment as per Wallet amount & Leverage (< ₹10,000 → 10x, ≥ ₹10,000 → 5x)
-  // Using CoinDCX official USDT/INR rate (`1 USDT = Rs 102`)
+  // Using CoinDCX official USDT/INR rate (`1 USDT = Rs 106`)
   const coinDcxFx = marginCurrency === 'INR' ? Math.max(usdInr, COINDCX_INR_PER_USDT) : usdInr;
   const walletDeployPct = Math.min(100, Math.max(10, Number(opts?.walletDeployPct) || 100));
   const deployedWalletINR = Math.round(walletINR * (walletDeployPct / 100) * 100) / 100;
@@ -2971,7 +2973,7 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
     } catch { /* proceed with available freeUsdt */ }
   }
 
-  // v21.22.0 FULL 100% WALLET SIZING (`1 USDT = Rs 102` on CoinDCX):
+  // FULL 100% WALLET SIZING (`1 USDT = Rs 106` on CoinDCX):
   // Previously, dividing Rung 1 by `(1/lev + safetyPct/100 + 0.003)` shrank a ₹3,000 wallet at 10x
   // down to ₹2,435 (81.2%). Now Rung 1 sizes directly at 98.5% of the full CoinDCX Wallet
   // (~₹2,955 on ₹3,000 at 10x, leaving only 1.5% for CoinDCX's entry taker fee), and the 7-rung
@@ -3266,11 +3268,12 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
 
       let tpslArmed = false;
       let tpslNote = null;
+      const nativeTpTarget = (tp1FullClose !== false && Number(tp1) > 0) ? tp1 : tp2;
       if (exchangePositionId) {
-        const tpsl = await createFuturesTpsl({ positionId: exchangePositionId, stopLoss: sl, takeProfit: tp2 }).catch(e => ({ ok: false, error: String(e?.message || e) }));
+        const tpsl = await createFuturesTpsl({ positionId: exchangePositionId, stopLoss: sl, takeProfit: nativeTpTarget }).catch(e => ({ ok: false, error: String(e?.message || e) }));
         if (tpsl?.ok) {
           tpslArmed = true;
-          tpslNote = `native TP/SL armed (SL ${sl} · TP ${tp2})`;
+          tpslNote = `native TP/SL armed (SL ${sl} · TP ${nativeTpTarget}${tp1FullClose !== false ? ' · TP1 Full Close' : ''})`;
         } else {
           tpslNote = `native TP/SL pending (${String(tpsl?.error || 'watcher will re-arm').slice(0, 60)})`;
         }

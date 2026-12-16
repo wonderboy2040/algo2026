@@ -47,7 +47,7 @@ import { dualAutoCandidates, closedCandlesFor } from './mtfDualBoard.js';
 import { SUPER_TIERS } from './superIntel.js';
 // v21.41.0 [ENTRY QUOTE FRESHNESS] — shared liveFeed ingest-age probe.
 import { quoteFreshness, entryFeedKeys } from '../liveFeed.js';
-import { walletLeverageForEquityINR, feeBreakevenFloor, evaluateFeeAwareReversalExit } from '../exec/sizing.js';
+import { walletLeverageForEquityINR, feeBreakevenFloor, defaultRoundTripFeePct, evaluateFeeAwareReversalExit } from '../exec/sizing.js';
 // v21.23.15 [PHASE-3 PERSISTENCE]: config + state ab encrypted durable
 // mirror par bhi jaate hain — Render spin-down se auto-config (enabled /
 // desk scope / live mode) aur day counters reset nahi hote.
@@ -76,6 +76,7 @@ import {
 // and ratchet-only giveback, armed before TP1. Pure module; this file owns the
 // wiring into the PRO ladder. Trend is used only to tighten, never to loosen.
 import { evaluatePreTp1NoLossTrail } from './preTp1Trail.js';
+import { simulateMonteCarloRisk } from './luxalgoQuant.js';
 import { evaluateLimits } from './drawdownBreaker.js';
 import { detectRegime } from './macroRegime.js';
 // v21.24.0 SMART TRAIL v2: noise-aware ratchet + rolling TP2 (shadow default; SMART_TRAIL_V2=enforce to act).
@@ -263,9 +264,8 @@ export const MTF_AUTO_DEFAULTS = {
   desks: { india: true, crypto: true },
   timeStopEnabled: true,
   // v21.17.0: crypto rows ab USDT domain me hain (MTF board fix) — risk ₹
-  // budget ko USDT qty me convert karne ke liye USDINR rate. Caller
-  // (routes loop) live CoinDCX rate (102) deta hai; ye paper fallback/clamp hai.
-  inrPerUsdt: 84,
+  // budget ko USDT qty me convert karne ke liye CoinDCX USDT/INR rate (₹106).
+  inrPerUsdt: 106,
   // v21.18.0 LIVE MODE + WALLET-TIER LEVERAGE + FEE-AWARE REVERSAL EXIT:
   //   • executionMode: 'paper' (default) | 'live' (ELITE/STRONG auto-order)
   //   • walletAmountINR < ₹10,000 → 10x leverage · ≥ ₹10,000 → 5x leverage
@@ -285,6 +285,8 @@ export const MTF_AUTO_DEFAULTS = {
   // no-loss scratch." true = pro ladder; false = legacy v1/v2 stage trail
   // (kept only as an explicit diagnostic escape hatch).
   proExitPolicy: true,
+  closeAtTp1: true,
+  paperWalletLeverageSizing: true,
   // v21.31.0 PRE-TP1 NO-LOSS SMART TRAIL (user spec: "TP1 tak wait nahi kar
   // sakte — SL no loss only profit ke hisaab se smartly trail ho"). This
   // supersedes the old "no trail before TP1" lock while KEEPING the PRO
@@ -492,8 +494,20 @@ export const MTF_AUTO_DEFAULTS = {
   // stop is still the backstop; it only ever cuts EARLIER, never loosens.
   adverseProtectiveExit: 'shadow',
   adverseProtectiveThresholdR: -0.35,
+  adverseProtectiveNeverGreenR: -0.20,
   adverseProtectiveFloorR: -1.0,
   adverseProtectivePeakRMax: 1.0,
+  // v21.52.0 [SUPERINTEL PROFITABILITY TUNING]: opt-in pre-TP1 arm/buffer/
+  // age/cushion overrides + runner time-stop shield + entry fee-cost cap.
+  // Neutral defaults keep pure unit-test baselines untouched; runtime config
+  // engages these safeguards to prevent 4s–5m premature stop-outs and 0-pnl
+  // fee-loss whipsaws.
+  preTp1ArmRFloor: 0,
+  preTp1BufferRFloor: 0,
+  preTp1MinAgeMs: 0,
+  preTp1MinCushionR: 0,
+  timeStopSkipAfterT1: false,
+  maxEntryCostR: 0,
   // v21.46.x [FAST-EXIT TRIPWIRE] — closes the 3s-vs-30s desync: on the 3s
   // SL-trail lane, DETECT an already-approved exit condition (reversal-guard-
   // close / reversal profit-book / APX) on the fresh LTP and kick the existing
@@ -581,6 +595,13 @@ const CLAMPS = {
   aboveTenKLeverage: [1, 20],
   postSuccessCooldownMin: [0, 120],   // v21.23.6: 0 = cooldown OFF; max 2h
   superAgentMinLossR: [-0.90, -0.10], // v21.26.0: confirmed adverse par minimal-loss line
+  adverseProtectiveThresholdR: [-0.90, -0.10],
+  adverseProtectiveNeverGreenR: [-0.85, -0.05],
+  preTp1ArmRFloor: [0, 1.5],
+  preTp1BufferRFloor: [0, 0.6],
+  preTp1MinAgeMs: [0, 600_000],
+  preTp1MinCushionR: [0, 0.8],
+  maxEntryCostR: [0, 1.0],
   consecutiveLossPauseAfter: [0, 20],   // v21.29.0 R2: 0 = pause OFF
   consecutiveLossPauseMin: [0, 1440],   // max 24h
   // v21.29.0 R3–R9 numeric thresholds
@@ -814,6 +835,8 @@ function _sanitizeCfg(cfg) {
   out.deepMonitorEnabled = cfg.deepMonitorEnabled !== false;
   // v21.26.1 PRO TRADER EXIT POLICY - default ON; explicit opt-out only.
   out.proExitPolicy = cfg.proExitPolicy !== false;
+  out.closeAtTp1 = cfg.closeAtTp1 !== false;
+  out.paperWalletLeverageSizing = cfg.paperWalletLeverageSizing !== false;
   // v21.31.0: pre-TP1 no-loss trail. Unknown values fail into the
   // documented default. v21.45.1: that default is ENFORCE (LIVE-SMALL
   // #1–#2 proof passed; v21.32.0 G10 shadow default is now the operator
@@ -912,6 +935,7 @@ function _sanitizeCfg(cfg) {
   out.signalFidelityScope = String(cfg.signalFidelityScope || 'live').trim().toLowerCase() === 'all' ? 'all' : 'live';
   out.lossChurnLock = normalizeGuardMode(cfg.lossChurnLock, 'enforce');
   out.lossChurnScope = String(cfg.lossChurnScope || 'live').trim().toLowerCase() === 'all' ? 'all' : 'live';
+  out.timeStopSkipAfterT1 = cfg.timeStopSkipAfterT1 === true;
   // v21.37.0 [ENTRY SNIPER]: tick-triggered entry — default OFF.
   out.sniperMode = cfg.sniperMode === true;
   // A crossed RSI band would veto every entry; repair it to the documented
@@ -1559,12 +1583,12 @@ export function computeWallet95Deployment({
   walletINR = 10000,
   freeUsdt = null,
   leverage = null,
-  fxRate = 102,
+  fxRate = 106,
   safetyPct = 2.0,
   deployPct = null,
   cfg = MTF_AUTO_DEFAULTS,
 } = {}) {
-  const fx = clampN(fxRate, 40, 150, 102);
+  const fx = clampN(fxRate, 40, 150, 106);
   const wINR = Number(walletINR) > 0
     ? Number(walletINR)
     : (Number(freeUsdt) > 0 ? Number(freeUsdt) * fx : (Number(cfg?.walletAmountINR) || 10000));
@@ -2357,6 +2381,7 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
   let stageLabel = 'Stage 0 · Initial SL Guard';
   let candidateSl = currentSl;
   let preTp1Telemetry = null;
+  const _guardCfg = liveCtx.preTp1Cfg || loadMtfAutoConfig();
   const preTp1Mode = preTp1TrailMode(liveCtx.preTp1Trail);
 
   const priceAtR = (rMult) => +(isLong ? entry + rMult * risk : entry - rMult * risk).toFixed(6);
@@ -2366,7 +2391,16 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
     return isLong ? Math.max(current, proposed) : Math.min(current, proposed);
   };
 
-  if (tp2Touched) {
+  const closeAtTp1 = liveCtx.closeAtTp1 != null
+    ? liveCtx.closeAtTp1 === true
+    : (trade.closeAtTp1 != null ? trade.closeAtTp1 === true : false);
+  const effectiveTp1Close = Boolean(closeAtTp1 && tp1Touched);
+
+  if (effectiveTp1Close) {
+    stageCode = 'STAGE_4_TP1_HIT_CLOSE';
+    stageLabel = '🎯 TP1 Target Hit — 100% Profit Book & Close';
+    candidateSl = tightenSl(candidateSl, feeFloor > 0 ? feeFloor : entry);
+  } else if (tp2Touched) {
     stageCode = 'STAGE_5_TP2_HIT';
     stageLabel = 'Stage 5 · TP2 Target Hit (Full Profit Book)';
     candidateSl = tightenSl(candidateSl, t1 > 0 ? t1 : priceAtR(1.2));
@@ -2405,6 +2439,12 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
         tickTrendPct: liveCtx.tickTrendPct,
         tickTrendAdverse: liveCtx.tickTrendAdverse === true || _hint0,
         allowMove: liveCtx.allowSlMove !== false,
+        openedAt: Number(trade.openedAt ?? trade.openedAtMs) || 0,
+        now: Number(liveCtx.now) > 0 ? Number(liveCtx.now) : Date.now(),
+        minArmR: liveCtx.minArmR ?? _guardCfg?.preTp1ArmRFloor ?? 0,
+        minBufferR: liveCtx.minBufferR ?? _guardCfg?.preTp1BufferRFloor ?? 0,
+        minAgeMs: liveCtx.minAgeMs ?? _guardCfg?.preTp1MinAgeMs ?? 0,
+        minCushionR: liveCtx.minCushionR ?? _guardCfg?.preTp1MinCushionR ?? 0,
       });
       const _preSl = preTp1Telemetry.proposedSl ?? preTp1Telemetry.wouldApplySl;
       if (preTp1Mode === 'enforce' && preTp1Telemetry.applied && preTp1Telemetry.proposedSl > 0) {
@@ -2569,7 +2609,6 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
   // ---------- v21.29.0 [R3 REVERSAL GUARD V2] ----------
   // Tiered, closed-bar-aware. Shadow (default) = telemetry only; enforce on
   // PAPER tightens/exits; LIVE enforce additionally requires liveEnabled.
-  const _guardCfg = loadMtfAutoConfig();
   const reversalGuardV2 = evaluateReversalGuardV2({
     side, entry, stopLoss: initialSl, ltp, peakPrice, risk,
     tp1Hit: tp1Touched, tp2Hit: tp2Touched,
@@ -2644,7 +2683,8 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
   // of claiming the untouched initial SL was hit.
   const preTp1TrailFeeGapExit = Boolean(preTp1Telemetry?.armed && trailedSlHit && !feeCovered);
   const shouldBookProfitNow = Boolean(
-    effectiveTp2Close
+    effectiveTp1Close
+    || effectiveTp2Close
     || shouldRunnerExit
     || shouldReversalGuardClose
     || shouldStallExit
@@ -2661,8 +2701,10 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
       ? 'REVERSAL_GUARD_V2_EXIT'
       : shouldStallExit
         ? 'STALL_EXIT_NO_PROGRESS'
-        : effectiveTp2Close
-          ? 'TP2_TARGET_HIT_FULL_PROFIT'
+        : effectiveTp1Close
+          ? 'TP1_TARGET_HIT_FULL_PROFIT'
+          : effectiveTp2Close
+            ? 'TP2_TARGET_HIT_FULL_PROFIT'
           : proPreTp1Scratch
             ? 'PRE_T1_REVERSAL_FEE_SAFE_SCRATCH'
             : proPostTp1Reversal
@@ -2721,6 +2763,8 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
     tp1ConfirmSource,
     tp1ConfirmedAt: _v3ConfirmAt,
     tp1LadderActive: Boolean(tp1Ladder),
+    closeAtTp1,
+    tp1FullClose: effectiveTp1Close,
     // v21.29.0 [R0b] missing-candle fallback telemetry (UI + shadow-diff).
     closedCandlesMissing,
     tp1FallbackMode,
@@ -3305,7 +3349,7 @@ export function syncCoinDcxActivePositionsToDeepMonitor(activePositions = [], op
   purgeUntradedBookEntries();
   const st = _loadState();
   const now = Number(opts.now) || Date.now();
-  const fxRate = clampN(opts.fx ?? cfg.inrPerUsdt, 40, 150, 94.95);
+  const fxRate = clampN(opts.fx ?? cfg.inrPerUsdt, 40, 150, 106);
   // v21.36.11 [SYMBOL-FORM CANONICALISATION]: book rows, observed exchange
   // symbols and flat proof must all use ONE spelling. `B-XAG_USDT`,
   // `XAGUSDT` and `XAG` are the same position; a mismatch here could either
@@ -3545,6 +3589,7 @@ export function syncCoinDcxActivePositionsToDeepMonitor(activePositions = [], op
       peakPrice: isLong ? Math.max(entry, ltp) : Math.min(entry, ltp),
       t1,
       t2,
+      closeAtTp1: cfg.closeAtTp1 !== false,
       lastExchangeTp: null,   // adopted position: exchange TP not verified
       tpSyncPending: false,
       // v21.28.0 [F9]: no exchange SL read-back = unverified → arm via retry.
@@ -3855,7 +3900,7 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
       return null;
     }
 
-    const fxRate = clampN(p.fx ?? cfg.inrPerUsdt, 40, 150, 84);
+    const fxRate = clampN(p.fx ?? cfg.inrPerUsdt, 40, 150, 106);
     const isUsd = execMarket === 'FUTURES' || execMarket === 'GLOBALFUTURES' || execMarket === 'CRYPTO';
     const entry = ticket.entry;
     const riskPerUnit = ticket.riskUnit;
@@ -3906,6 +3951,7 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
       symbol: sym, direction: side,
       entry, qty, stopLoss: ticket.stopLoss, target1: ticket.t1, target2: ticket.t2,
       market: execMarket, leverage,
+      fxRate: isUsd ? fxRate : null,
       feeBreakevenPrice: feeBePrice,
       t1ClosePct: entryT1ClosePct,
       atrPct: entryAtrPct,
@@ -4309,6 +4355,8 @@ export async function mtfAutoTick(p = {}) {
       })();
 
       // Run Deep Monitor (5-stage dynamic SL trail + TP1/TP2 tracker + peak-giveback & trend-flip reversal guard)
+      const rowCloseAtTp1 = b.closeAtTp1 != null ? b.closeAtTp1 === true : cfg.closeAtTp1 !== false;
+      const syncTargetTp = (rowCloseAtTp1 && Number(b.t1) > 0) ? b.t1 : b.t2;
       const deepCandles = closedCandlesFor(b.symbol, b.execMarket || b.market, { now });
       const deepEval = evaluateActiveTradeDeepMonitor({
         ...b,
@@ -4321,6 +4369,7 @@ export async function mtfAutoTick(p = {}) {
         closedCandles: deepCandles,
         reversalConfirmed: revByRow,
         proExitPolicy: cfg.proExitPolicy !== false,
+        closeAtTp1: rowCloseAtTp1,
         // v21.31.0: this sweep may evaluate a ≤120s board snapshot. It still
         // reports pre-TP1 trail telemetry, but only the realtime tick agent
         // and the fresh-quote 3s loop may ratchet the stop.
@@ -4349,10 +4398,10 @@ export async function mtfAutoTick(p = {}) {
       b.atrPct = deepEval.atrPct ?? b.atrPct ?? null;
       b.volClass = deepEval.volClass || b.volClass || null;
       b.momentumState = deepEval.momentumState || b.momentumState || null;
-      b.t1ClosePct = deepEval.t1ClosePct || b.t1ClosePct || 0.5;
+      b.t1ClosePct = rowCloseAtTp1 ? 1.0 : (deepEval.t1ClosePct || b.t1ClosePct || 0.5);
       // TP1 se PEHLE vol-class shift hui ho to paper engine ka TP1 partial %
       // live-update karo (HIGH vol me runner bada — user spec item 6).
-      if (deepEval.tp1Hit !== true && livePaper?.id != null
+      if (!rowCloseAtTp1 && deepEval.tp1Hit !== true && livePaper?.id != null
         && Math.abs((livePaper.t1ClosePct ?? 0.5) - deepEval.t1ClosePct) > 1e-6
         && typeof paper.updatePaperTradeT1ClosePct === 'function') {
         try {
@@ -4362,8 +4411,10 @@ export async function mtfAutoTick(p = {}) {
       }
       const isLiveTpRow = b.executionMode === 'LIVE' && !(b.market === 'INDIA' || b.execMarket === 'INDIA');
       // v21.28.0 [F2]: book the LIVE TP1 fraction BEFORE the SL moves to BE.
-      // Flag-gated (default off); failure never unbooks or fabricates an exit.
-      const liveTp1Partial = await _tryLiveTp1Partial({ b, deepEval, cfg, p, livePaper, paper, now });
+      // When closeAtTp1 is active, reaching TP1 closes 100% cleanly instead of reducing partial.
+      const liveTp1Partial = (rowCloseAtTp1 && deepEval.tp1Hit)
+        ? { booked: false, attempted: false }
+        : await _tryLiveTp1Partial({ b, deepEval, cfg, p, livePaper, paper, now });
       if (liveTp1Partial.booked) {
         _logEvent('live-tp1', `💰 LIVE TP1 PARTIAL ${b.symbol} (${b.side}): ${liveTp1Partial.res?.requestedQty ?? b.t1PartialQty} qty reduced @ ${rawQuote} (${Math.round((deepEval.t1ClosePct || 0.5) * 100)}%) [${deepEval.stageLabel}]`);
       } else if (liveTp1Partial.attempted && liveTp1Partial.error) {
@@ -4379,26 +4430,18 @@ export async function mtfAutoTick(p = {}) {
           const slDeltaPct = lastSyncSl > 0 ? Math.abs(deepEval.trailedStopLoss - lastSyncSl) / lastSyncSl : 1;
           const slRetryAt = Number(b.slNextRetryAt) || 0;
           if (slRetryAt > now) {
-            // v21.28.0 [F5 RETRY SPACING]: last push was accepted but the
-            // read-back stayed unverified. Do not stack another create_tpsl
-            // inside the cooldown — book SL already carries the new level.
             b.slSyncPending = true;
           } else if (slDeltaPct >= 0.0005) {
             try {
-              const slRes = await p.liveUpdateSl({ ...b, stopLoss: deepEval.trailedStopLoss, takeProfit: b.t2 });
+              const slRes = await p.liveUpdateSl({ ...b, stopLoss: deepEval.trailedStopLoss, takeProfit: syncTargetTp });
               if (slRes?.ok) {
                 b.lastExchangeSl = deepEval.trailedStopLoss;
-                // This call carried takeProfit too — the target is now armed.
-                if (Number(b.t2) > 0) b.lastExchangeTp = b.t2;
+                if (Number(syncTargetTp) > 0) b.lastExchangeTp = syncTargetTp;
                 b.tpSyncPending = false;
                 b.slSyncPending = false;
                 b.slNextRetryAt = 0;
                 b.slLastSyncError = null;
               } else {
-                // v21.24.0 STOP-INTEGRITY: exchange ne SL accept nahi kiya —
-                // retry flag ON rakho. Warna next trail transition na aane par
-                // book tighter SL CLAIM karta rahega jabki exchange purane
-                // (wider) SL par khada hoga — exactly XRP divergence.
                 b.slSyncPending = true;
                 b.slNextRetryAt = now + (Number(slRes?.retryAfterMs) > 0 ? Number(slRes.retryAfterMs) : 60_000);
                 b.slLastSyncError = String(slRes?.error || slRes?.readBackError || 'exchange SL unverified').slice(0, 180);
@@ -4412,16 +4455,12 @@ export async function mtfAutoTick(p = {}) {
         }
         _logEvent('sl-trail', `🛡️ DEEP MONITOR SL TRAILED ${b.symbol} (${b.side}): SL ${prevSl} → ${deepEval.trailedStopLoss} [${deepEval.stageLabel}] @ LTP ${rawQuote} (${deepEval.currentR >= 0 ? '+' : ''}${deepEval.currentR}R)`);
       } else if (b.slSyncPending && isLiveTpRow && typeof p.liveUpdateSl === 'function') {
-        // v21.24.0 STOP-INTEGRITY RETRY: pichhla SL sync fail hua tha (ya
-        // process restart se pehle land nahi hua) — exchange confirm hone tak
-        // retry, silently stale stop kabhi nahi. v21.28.0: read-back-unverified
-        // pushes get 60s spacing so create_tpsl never stacks.
         if (!(Number(b.slNextRetryAt) > now)) {
           try {
             const slRes = await p.liveUpdateSl({
               ...b,
               stopLoss: b.trailedStopLoss ?? b.stopLoss,
-              takeProfit: b.t2,
+              takeProfit: syncTargetTp,
             });
             if (slRes?.ok) {
               const syncedSl = b.trailedStopLoss ?? b.stopLoss;
@@ -4458,27 +4497,23 @@ export async function mtfAutoTick(p = {}) {
         }
         if (isLiveTpRow && typeof p.liveUpdateSl === 'function') {
           try {
-            const tpRes = await p.liveUpdateSl({ ...b, stopLoss: b.trailedStopLoss ?? b.stopLoss, takeProfit: b.t2 });
+            const tpRes = await p.liveUpdateSl({ ...b, stopLoss: b.trailedStopLoss ?? b.stopLoss, takeProfit: syncTargetTp });
             if (tpRes?.ok) {
-              b.lastExchangeTp = b.t2;
+              b.lastExchangeTp = syncTargetTp;
               b.tpSyncPending = false;
-              // The same call also re-armed the SL — record it so the next tick
-              // does not issue a redundant SL sync.
               if (Number(b.trailedStopLoss ?? b.stopLoss) > 0) b.lastExchangeSl = b.trailedStopLoss ?? b.stopLoss;
             }
           } catch { /* non-fatal — pending retry below / 3s loop re-pushes TP */ }
         }
         _logEvent('tp-extend', `🎯 SMART TRAIL v2 ROLLING TP2 ${b.symbol} (${b.side}): T2 ${prevT2} → ${b.t2} [#${b.t2Extensions}] @ LTP ${rawQuote} (${deepEval.currentR >= 0 ? '+' : ''}${deepEval.currentR}R · SL ${b.trailedStopLoss ?? b.stopLoss} locked)`);
       } else if (b.tpSyncPending && isLiveTpRow && typeof p.liveUpdateSl === 'function') {
-        // A previous extension failed (or the 3s loop was unavailable). Retry
-        // until the exchange confirms — never leave a stale native TP armed.
         try {
-          const tpRes = await p.liveUpdateSl({ ...b, stopLoss: b.trailedStopLoss ?? b.stopLoss, takeProfit: b.t2 });
+          const tpRes = await p.liveUpdateSl({ ...b, stopLoss: b.trailedStopLoss ?? b.stopLoss, takeProfit: syncTargetTp });
           if (tpRes?.ok) {
-            b.lastExchangeTp = b.t2;
+            b.lastExchangeTp = syncTargetTp;
             b.tpSyncPending = false;
             if (Number(b.trailedStopLoss ?? b.stopLoss) > 0) b.lastExchangeSl = b.trailedStopLoss ?? b.stopLoss;
-            _logEvent('tp-sync', `🎯 SMART TRAIL v2 TP SYNC RECOVERED ${b.symbol} (${b.side}): exchange TP re-armed at ${b.t2} [#${b.t2Extensions || 0}]`);
+            _logEvent('tp-sync', `🎯 SMART TRAIL v2 TP SYNC RECOVERED ${b.symbol} (${b.side}): exchange TP re-armed at ${syncTargetTp} [#${b.t2Extensions || 0}]`);
           }
         } catch { /* non-fatal — next tick retries */ }
       }
@@ -4508,7 +4543,8 @@ export async function mtfAutoTick(p = {}) {
       const tradeAgeMs = Math.max(0, now - (Number(b.openedAt) || now));
       const isRuntimeClock = p.now == null;
       const movePctFromEntry = Number(b.entry) > 0 ? Math.abs(rawQuote - Number(b.entry)) / Number(b.entry) : 0;
-      const liveFeeSafeProfitMove = !isLivePos || movePctFromEntry >= 0.0020 || deepEval.tp2Hit;
+      const targetReachedClose = Boolean(deepEval.tp2Hit || (rowCloseAtTp1 && deepEval.tp1Hit));
+      const liveFeeSafeProfitMove = !isLivePos || movePctFromEntry >= 0.0020 || targetReachedClose;
       const hasProgressedIntoProfitStage = deepEval.peakR >= 0.35 || (b.deepMonitorStage && b.deepMonitorStage !== 'STAGE_0_INITIAL_GUARD');
       const allowDefensiveSlClose = !isLivePos
         ? deepEval.shouldExitDefensiveSl
@@ -4517,6 +4553,7 @@ export async function mtfAutoTick(p = {}) {
         || !isRuntimeClock
         || tradeAgeMs >= 90_000
         || (deepEval.feeCovered && liveFeeSafeProfitMove && hasProgressedIntoProfitStage)
+        || (rowCloseAtTp1 && deepEval.tp1Hit)
         || (deepEval.tp2Hit && movePctFromEntry >= 0.0040);
 
       const shouldExitByReversalOrTrail = Boolean(
@@ -4527,26 +4564,13 @@ export async function mtfAutoTick(p = {}) {
         )
       );
 
-      // v21.23.8 UC FLIP-AND-REVERSE (user: "UC ne LONG se SHORT pakka hone pe
-      // update karta hai status tab minimal loss ke sath vo long trade close karke
-      // IMMEDIATELY wahi trade short me lagna chahiye"): revByRow = UC-status ka
-      // PAKKA flip (board side === oppSide && triggerFired/score>=65) — wahi
-      // v21.23.6 TRUE-flip definition. Ab loss/fee-not-covered territory me
-      // fee-guard HOLD nahi — MINIMAL-LOSS protective exit + turant reverse entry.
-      // "Thoda pullback" (board same-side) kabhi flip nahi hota — pullback trades
-      // SL-trail/vol-adaptive profile ke saath SAFALTA se chalte hain (TP1/TP2 tak).
-      // v21.46.x [PULLBACK-vs-REVERSAL GATE]: the loss-side flip + APX exits
-      // now key off `flipConfirmed` (structurally-confirmed reversal), NOT the
-      // raw flick `revByRow` — so a pullback holds the trade instead of being
-      // flip-reversed / adverse-cut. revByRow still feeds revEval (profit-book)
-      // and the deep monitor's reversal telemetry.
       const ucFlipConfirmed = flipConfirmed;
       const ucFlipAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? UC_FLIP_MIN_AGE_MS_LIVE : UC_FLIP_MIN_AGE_MS_PAPER);
       const ucFlipProtectiveExit = Boolean(
         ucFlipConfirmed
         && cfg.ucFlipReverse !== false
         && ucFlipAgeOk
-        && !deepEval.tp2Hit
+        && !targetReachedClose
         && !shouldExitByReversalOrTrail
       );
       // v21.46.x [ADVERSE-PROTECTIVE EXIT] — a red trade (peakR < 1.0, so the
@@ -4613,11 +4637,13 @@ export async function mtfAutoTick(p = {}) {
           _logEvent('live-close-failed', `⚠️ LIVE close FAILED ${b.symbol} — book row OPEN (close VERIFIED nahi hua: position still active ya exchange state unknown): ${b.syncError} — next tick retry`);
           continue;
         }
-        const closeReason = ucFlipProtectiveExit
-          ? 'UC_FLIP_MINIMAL_LOSS_EXIT'
-          : adverseProtectiveExit
-            ? 'ADVERSE_PROTECTIVE_LOSS_EXIT'
-            : (revEval?.shouldExit ? revEval.stage : (deepEval.exitReason || 'DEEP_MONITOR_PROFIT_BOOK'));
+        const closeReason = (rowCloseAtTp1 && deepEval.tp1Hit)
+          ? 'TP1_TARGET_HIT_FULL_PROFIT'
+          : ucFlipProtectiveExit
+            ? 'UC_FLIP_MINIMAL_LOSS_EXIT'
+            : adverseProtectiveExit
+              ? 'ADVERSE_PROTECTIVE_LOSS_EXIT'
+              : (revEval?.shouldExit ? revEval.stage : (deepEval.exitReason || 'DEEP_MONITOR_PROFIT_BOOK'));
         const r = paper.closePaperTrade(b.paperId, {
           ...(p.quotes || {}),
           [b.symbol]: { price: rawQuote },
@@ -4700,6 +4726,11 @@ export async function mtfAutoTick(p = {}) {
     for (const b of _openLinked()) {
       // v21.22.0: Never time-stop a LIVE CoinDCX position by timer (let Deep Monitor TP1/TP2/Trail control it)
       if (b.executionMode === 'LIVE') continue;
+      // v21.52.0: Do not kill a winning runner that has already secured TP1
+      if (cfg.timeStopSkipAfterT1 === true) {
+        const lpRow = (summary?.open || []).find(t => t.id === b.paperId);
+        if (b.t1Hit === true || lpRow?.t1Hit === true) continue;
+      }
       if (!b.holdMin || !b.openedAt) continue;
       const ageMs = now - b.openedAt;
       if (ageMs < b.holdMin * 60_000 + TIME_STOP_GRACE_MS) continue;
@@ -4853,11 +4884,11 @@ export async function mtfAutoTick(p = {}) {
     if (!quotaUnlimited && dayCountAllDesks >= effectiveMaxTradesPerDay) { out.skipped.push(`${market}: daily quota ${dayCountAllDesks}/${effectiveMaxTradesPerDay} done`); continue; }
     if (!quotaUnlimited && dayCountForDesk >= effectiveMaxTradesPerDay) { out.skipped.push(`${market}: desk quota done`); continue; }
     if (openForDesk >= effectiveMaxOpenPositions || sessionOpen().length >= effectiveMaxOpenPositions) { out.skipped.push(`${market}: max open positions (${openForDesk}/${effectiveMaxOpenPositions})`); continue; }
-    if (_openNotionalINR(isLiveSession) >= cfg.maxPositionsINR) { out.skipped.push(`${market}: notional budget full (₹${Math.round(_openNotionalINR(isLiveSession))}/${cfg.maxPositionsINR})`); continue; }
-    // v21.24.0 PHASE 0 daily-loss circuit breaker — desk ke apne day key par,
-    // realized CLOSED pnl se. Cap hit → us desk ke naye entries band (existing
-    // positions ka management upar already chal chuka).
     const dayWalletINR = Number(p.walletEquityINR) > 0 ? Number(p.walletEquityINR) : Number(cfg.walletAmountINR) || 10000;
+    const effectiveMaxPositionsINR = (!isLiveExecActive && cfg.paperWalletLeverageSizing === true && dayWalletINR > 0)
+      ? Math.max(Number(cfg.maxPositionsINR) || 0, Math.ceil(dayWalletINR * 50 * Math.max(1, effectiveMaxOpenPositions)))
+      : cfg.maxPositionsINR;
+    if (_openNotionalINR(isLiveSession) >= effectiveMaxPositionsINR) { out.skipped.push(`${market}: notional budget full (₹${Math.round(_openNotionalINR(isLiveSession))}/${effectiveMaxPositionsINR})`); continue; }
     const dayCaps = computeEffectiveRiskCaps(cfg, dayWalletINR);
     if (dayCaps.dailyLossCapINR != null) {
       const realizedToday = _dailyRealizedPnlForMarket(market, isLiveSession, now);
@@ -5391,7 +5422,7 @@ export async function mtfAutoTick(p = {}) {
       const isSimRow = rowExecMarket === 'GLOBALFUTURES';
       const execMarket = rowExecMarket;
       // live fx (caller) > config; clamp safety ke liye
-      const fxRate = clampN(p.fx ?? cfg.inrPerUsdt, 40, 150, 84);
+      const fxRate = clampN(p.fx ?? cfg.inrPerUsdt, 40, 150, 106);
       if (isUsd && !isSimRow && p.usdtQuotes) {
         const q = p.usdtQuotes instanceof Map ? p.usdtQuotes.get(sym) : p.usdtQuotes[sym];
         if (!(Number(q) > 0)) { out.skipped.push(`${sym}: no live USDT perp quote (feed coverage)`); continue; }
@@ -5426,17 +5457,23 @@ export async function mtfAutoTick(p = {}) {
         const t1_0 = Number(row.plan?.t1) || 0;
         const t2_0 = Number(row.plan?.t2) || 0;
         if (!(px > 0) || !(sl0 > 0) || !(t1_0 > 0) || !(t2_0 > 0)) return null;
+        const _decs = (v) => {
+          const s = String(Number(Number(v).toFixed(8)));
+          const idx = s.indexOf('.');
+          return idx >= 0 ? s.length - idx - 1 : 0;
+        };
+        const _dynDp = Math.min(8, Math.max(2, _decs(entry), _decs(sl0), entry < 1 ? 6 : 4));
         const risk = Math.abs(entry - sl0);
         const isLong = row.side === 'LONG';
         const pb = isLong
           ? Math.max(entry - risk * 0.1, entry + 0.3 * Math.max(0, px - entry))
           : Math.min(entry + risk * 0.1, entry - 0.3 * Math.max(0, entry - px));
-        const pbE = +pb.toFixed(4);
+        const pbE = +pb.toFixed(_dynDp);
         const pbSl = isLong ? Math.min(sl0, pbE - risk) : Math.max(sl0, pbE + risk);
         const pbT1 = isLong ? pbE + (t1_0 - entry) : pbE - (entry - t1_0);
         const pbT2 = isLong ? pbE + (t2_0 - entry) : pbE - (entry - t2_0);
         const pbRisk = Math.abs(pbE - pbSl);
-        return { entry: pbE, sl: +pbSl.toFixed(4), t1: +pbT1.toFixed(4), t2: +pbT2.toFixed(4), risk: pbRisk };
+        return { entry: pbE, sl: +pbSl.toFixed(_dynDp), t1: +pbT1.toFixed(_dynDp), t2: +pbT2.toFixed(_dynDp), risk: pbRisk };
       })();
       const dyn = dynRecalc?.risk > 0 ? dynRecalc : null;
 
@@ -5496,38 +5533,66 @@ export async function mtfAutoTick(p = {}) {
       // v21.35.6 [UNIVERSAL MULTI-TRADE]: batch me har trade ko wallet ka
       // (1/plannedCount) hissa — total margin budget ek single full-size
       // trade ke barabar rehta hai, na ki N×. Legacy mode: plannedCount=1.
-      const riskBudget = (isUsd ? riskCaps.effectiveRiskINR / fxRate : riskCaps.effectiveRiskINR)
-        / (plannedCount > 1 ? plannedCount : 1); // USDT | INR
-      const rawQty = riskBudget / _risk;
-      let qty = isUsd ? Math.floor(rawQty * 10000) / 10000 : Math.floor(rawQty);
-      // v21.35.6: the per-trade notional headroom is also split across the
-      // planned batch (each trade gets ≤ (total-notional-budget)/N), so a
-      // batch of N full-size trades can't exceed the wallet's notional cap.
-      const notionalCapINR = Math.min(
-        cfg.maxNotionalPerTradeINR,
-        (cfg.maxPositionsINR - _openNotionalINR(isLiveSession)) / (plannedCount > 1 ? plannedCount : 1),
-      );
-      const capQty = isUsd ? (notionalCapINR / fxRate) / _entry : notionalCapINR / _entry;
-      if (qty > capQty) qty = isUsd ? Math.floor(capQty * 10000) / 10000 : Math.floor(capQty);
+      // v21.55.0 [LUXALGO PROP-FIRM MC DYNAMIC RISK SCALING]: when the closed
+      // auto book shows negative rolling expectancy / elevated ruin probability,
+      // throttle per-trade risk budget strictly downward (0.60x..1.00x).
+      const symLev = symbolLeverageFor(cfg, sym);
+      const leverage = symLev != null ? symLev : riskCaps.effectiveLeverage;
+      const w95 = computeWallet95Deployment({
+        walletINR: effectiveWalletINR,
+        leverage,
+        fxRate,
+        deployPct: metalsMode
+          ? Math.min(Number(cfg.metalsWalletDeployPct) || 45, Number(riskCaps.effectiveWalletDeployPct) || 100)
+          : riskCaps.effectiveWalletDeployPct,
+        cfg,
+      });
+      const splitDenom = plannedCount > 1 ? plannedCount : 1;
+      const mcRiskScale = (() => {
+        if (cfg.mcDynamicRiskScale === false) return 1.0;
+        const closedBook = (_loadState().book || []).filter(b => b && b.status === 'CLOSED' && b.closeReason !== 'MANUAL').slice(-40);
+        const rArr = closedBook.map(b => {
+          const riskU = Math.abs(Number(b.entry || 0) - Number(b.initialStopLoss ?? b.stopLoss ?? 0));
+          if (Number.isFinite(Number(b.currentR)) && b.exitPrice == null) return Number(b.currentR);
+          if (riskU > 0 && Number(b.exitPrice) > 0) {
+            return (String(b.side).toUpperCase() === 'SHORT' ? (Number(b.entry) - Number(b.exitPrice)) : (Number(b.exitPrice) - Number(b.entry))) / riskU;
+          }
+          return Number(b.pnl) > 0 ? 0.5 : Number(b.pnl) < 0 ? -0.5 : 0;
+        });
+        const mc = simulateMonteCarloRisk(rArr, { riskPerTradePct: Number(cfg.riskPerTradePct) || 1 });
+        return (mc.ok && mc.recommendedRiskScale < 1.0) ? Math.max(0.6, mc.recommendedRiskScale) : 1.0;
+      })();
+      const pLiveFloor = lane.leanFloor != null ? lane.leanFloor : effectiveLiveFloor(cfg, cfg.executionMode === 'live');
+      const isEliteOrStrong = strongOnly
+        ? isStrongSignal(row)
+        : (row.tier === 'ELITE' || row.tier === 'STRONG' || Number(row.superScore) >= pLiveFloor);
+      const wantLiveOrder = cfg.liveEntryPaused !== true && !isSimRow &&
+        Boolean(siteLiveForDesk(p, row.market)) &&
+        (cfg.executionMode === 'live' || cfg.autoSyncSiteLive !== false) &&
+        isEliteOrStrong;
+      let qty;
+      let notionalCapINR;
+      if (!wantLiveOrder && cfg.paperWalletLeverageSizing === true && effectiveWalletINR > 0) {
+        // Paper wallet × leverage (10x/20x/25x/50x) quantity sizing using configured CoinDCX INR rate.
+        const bpNative = (isUsd ? w95.buyingPowerUSDT : w95.buyingPowerINR) / splitDenom;
+        const rawWalletQty = bpNative / _entry;
+        qty = isUsd ? Math.floor(rawWalletQty * 10000) / 10000 : Math.floor(rawWalletQty);
+        notionalCapINR = Math.max(Number(cfg.maxNotionalPerTradeINR) || 0, Math.ceil(w95.buyingPowerINR / splitDenom));
+      } else {
+        const riskBudget = ((isUsd ? riskCaps.effectiveRiskINR / fxRate : riskCaps.effectiveRiskINR)
+          / splitDenom) * mcRiskScale; // USDT | INR
+        const rawQty = riskBudget / _risk;
+        qty = isUsd ? Math.floor(rawQty * 10000) / 10000 : Math.floor(rawQty);
+        notionalCapINR = Math.min(
+          cfg.maxNotionalPerTradeINR,
+          (cfg.maxPositionsINR - _openNotionalINR(isLiveSession)) / splitDenom,
+        );
+        const capQty = isUsd ? (notionalCapINR / fxRate) / _entry : notionalCapINR / _entry;
+        if (qty > capQty) qty = isUsd ? Math.floor(capQty * 10000) / 10000 : Math.floor(capQty);
+      }
       const minQty = isUsd ? 0.0001 : 1;
       if (!(qty >= minQty)) { out.skipped.push(`${sym}: qty too small after caps (SL ${_risk.toFixed(4)})`); continue; }
 
-      // v21.36.9 [METALS-ONLY XAU/XAG]: per-symbol leverage override —
-      // XAU 50x / XAG 25x. The generic wallet-tier leverage (10x) is bypassed
-      // ONLY for these two symbols; every other desk keeps riskCaps leverage.
-      // The executor independently re-validates against CoinDCX's dynamic
-      // ceiling and reports the exact exchange rejection instead of clamping.
-      // v21.46.x [CORE-4 SYMBOL LEVERAGE]: user spec — BTC/ETH 20x +
-      // XAU 50x / XAG 25x on EVERY session (live + paper, metals-only and
-      // mixed) with full wallet deploy. metalsLeverageFor used to gate this
-      // to metalsMode only, so a mixed session gave metals the 10x tier.
-      // Non-core-4 symbols keep the wallet-tier leverage. The executor still
-      // re-validates against CoinDCX's per-symbol dynamic ceiling (exchange
-      // rejection reported verbatim, never a silent clamp).
-      const symLev = symbolLeverageFor(cfg, sym);
-      const leverage = symLev != null ? symLev : riskCaps.effectiveLeverage;
-      // v21.29.0 [R2 RISK-SIZING LABELS] — explain WHY this size. Does not
-      // change the legacy qty math above; the labels are the audit surface.
       const riskSizing = computeRiskBasedSizing({
         walletINR: effectiveWalletINR,
         riskPerTradeINR: riskCaps.effectiveRiskINR,
@@ -5538,45 +5603,7 @@ export async function mtfAutoTick(p = {}) {
         leverage,
         fxRate: isUsd ? fxRate : 1,
       });
-      const w95 = computeWallet95Deployment({
-        walletINR: effectiveWalletINR,
-        leverage,
-        fxRate,
-        // v21.36.9 [METALS-ONLY SPLIT]: ~45% wallet per metals trade so XAU
-        // and XAG can BOTH hold within the small futures wallet. Other desks
-        // keep the configured deploy cap untouched.
-        deployPct: metalsMode
-          ? Math.min(Number(cfg.metalsWalletDeployPct) || 45, Number(riskCaps.effectiveWalletDeployPct) || 100)
-          : riskCaps.effectiveWalletDeployPct,
-        cfg,
-      });
       const feeBePrice = feeBreakevenFloor({ entry: _entry, side: row.side, market: execMarket });
-      // P2.1: strict live-only mode (executionMode==='live') enforces the
-      // ACTION floor (65); paper/notify keep the stored universalLiveFloor so
-      // backtests stay byte-identical.
-      // v21.44.2 [LEAN ENTRY LANE]: lean widens the live-order eligibility
-      // floor to leanFloor (75) — an ACTION-tier (75-79) row may take a live
-      // order in lean mode, gated only by the hard-safety checks. Legacy
-      // keeps the stored effectiveLiveFloor byte-identically (leanFloor is
-      // null there).
-      const pLiveFloor = lane.leanFloor != null ? lane.leanFloor : effectiveLiveFloor(cfg, cfg.executionMode === 'live');
-      // v21.41.0: strict tier policy first (STRONG/ELITE or score ≥ 80); the
-      // legacy `row.tier === 'ACTION'` shortcut is REMOVED — it let an ACTION
-      // row bypass the live floor entirely. With autoStrongOnly:false the
-      // stored floor semantics (ACTION 65+) remain available for backtests.
-      // (In lean mode `strongOnly` already folds in `!lean`, so this falls
-      // through to the widened pLiveFloor above — the 75 bar, not the tier gate.)
-      const isEliteOrStrong = strongOnly
-        ? isStrongSignal(row)
-        : (row.tier === 'ELITE' || row.tier === 'STRONG' || Number(row.superScore) >= pLiveFloor);
-      // v21.23.8: EQUITY SIM (GLOBALFUTURES) rows KABHI live order nahi lagati
-      // — CoinDCX par US equities listed nahi, SIM/paper-only desk hai.
-      // v21.24.0: liveEntryPaused ek DEFENCE-IN-DEPTH guard hai (primary pause
-      // upar section 2 se pehle return karta hai).
-      const wantLiveOrder = cfg.liveEntryPaused !== true && !isSimRow &&
-        Boolean(siteLiveForDesk(p, row.market)) &&
-        (cfg.executionMode === 'live' || cfg.autoSyncSiteLive !== false) &&
-        isEliteOrStrong;
 
       // In strict live-only mode, only rows at/above the live floor auto-place
       if (cfg.executionMode === 'live' && !isEliteOrStrong) {
@@ -5798,6 +5825,19 @@ export async function mtfAutoTick(p = {}) {
           if (softQuality.length > 0) {
             addQualityVeto('entryQuality', softQuality.join(' | '));
             _logEvent('entry-quality-veto', `${sym}: ${laneLbl} quality veto — ${softQuality.join(' | ')} (sl ${liveQuality.slDistPct ?? '—'}% · ATR ${liveQuality.atrPct ?? '—'}% · momentum ${liveQuality.momentumState})`);
+          }
+        }
+        // v21.52.0 [COST-TO-RISK GUARD]: reject micro-tick stops where exchange
+        // round-trip fees consume an excessive fraction of 1R risk (e.g. KAS
+        // 1-tick stop where 0.13% fee > 25% of SL distance).
+        if (Number(cfg.maxEntryCostR) > 0 && isUsd && _entry > 0 && _risk > 0) {
+          const slDistPct = (_risk / _entry) * 100;
+          const rtCostPct = Number(defaultRoundTripFeePct(execMarket)) || 0.10;
+          const entryCostR = slDistPct > 0 ? rtCostPct / slDistPct : 99;
+          if (entryCostR > Number(cfg.maxEntryCostR)) {
+            out.skipped.push(`${sym}: ${laneLbl} cost-trap veto — round-trip cost ${entryCostR.toFixed(2)}R > max ${cfg.maxEntryCostR}R (SL ${slDistPct.toFixed(2)}% too narrow)`);
+            _logEvent('cost-trap-veto', `${sym}: ${laneLbl} cost ${entryCostR.toFixed(2)}R > ${cfg.maxEntryCostR}R (SL ${slDistPct.toFixed(2)}%)`);
+            continue;
           }
         }
       }
@@ -6067,8 +6107,9 @@ export async function mtfAutoTick(p = {}) {
         entry: _entry, qty, stopLoss: _sl, target1: _t1, target2: _t2,
         market: execMarket,
         leverage,
+        fxRate: isUsd ? fxRate : null,
         feeBreakevenPrice: feeBePrice,
-        t1ClosePct: entryT1ClosePct,
+        t1ClosePct: cfg.closeAtTp1 !== false ? 1.0 : entryT1ClosePct,
         atrPct: entryAtrPct,
         // v21.17.0 / v21.22.0 AUDIT: kis board row / score / mode / leverage / 100% wallet se link hua
         source: 'mtf-auto',
@@ -6197,9 +6238,9 @@ export async function mtfAutoTick(p = {}) {
         score: row.superScore, tier: row.tier, mode: row.mode, holdMin: row.holdMin,
         entry: finalEntry, stopLoss: finalSl, initialStopLoss: finalSl, trailedStopLoss: finalSl, peakPrice: finalEntry,
         t1: finalT1, t2: finalT2, qty: finalQty, originalQty: finalQty,
-        // Entry-armed exchange TP (createFuturesTpsl gets target2). Kept as the
-        // "last confirmed" marker so rolling-TP2 retries can compare against it.
-        lastExchangeTp: liveOrderResult?.ok ? finalT2 : null,
+        closeAtTp1: cfg.closeAtTp1 !== false,
+        // Entry-armed exchange TP (TP1 when closeAtTp1 enabled, else TP2).
+        lastExchangeTp: liveOrderResult?.ok ? ((cfg.closeAtTp1 !== false && finalT1 > 0) ? finalT1 : finalT2) : null,
         // v21.24.0 STOP-INTEGRITY anchor (entry-arming armed yahi SL).
         lastExchangeSl: liveOrderResult?.ok ? finalSl : null,
         slSyncPending: false,
@@ -6226,7 +6267,7 @@ export async function mtfAutoTick(p = {}) {
         momentumState: entryMomentumState,
         directionVerified: row.directionVerified === true,
         directionVerdict: row.directionVerdict ?? null,
-        t1ClosePct: entryT1ClosePct,
+        t1ClosePct: cfg.closeAtTp1 !== false ? 1.0 : entryT1ClosePct,
         trendStatus: `📡 ${row.side === 'SHORT' ? 'BEARISH' : 'BULLISH'} LIVE WATCH (+0.00R)`,
         marginINR: +(finalQty * finalEntry * (isUsd ? fxRate : 1) / leverage).toFixed(2),
         marginUsdt: isUsd ? +(finalQty * finalEntry / leverage).toFixed(4) : null,
@@ -6566,6 +6607,7 @@ export function getActiveAutoTradesDeepMonitor(liveQuotes = {}, opts = {}) {
       // reported (shadow telemetry) but cannot move the carried SL.
       allowSlMove: hasFreshQuote,
       proExitPolicy: cfg.proExitPolicy !== false,
+      closeAtTp1: b.closeAtTp1 != null ? b.closeAtTp1 === true : cfg.closeAtTp1 !== false,
       now: hbNow,
     });
     stampTp1ConfirmHold(b, mon, { now: hbNow, closedCandles: hbCandles });
@@ -6642,8 +6684,9 @@ export function getActiveAutoTradesDeepMonitor(liveQuotes = {}, opts = {}) {
       mode: b.mode,
       holdMin: b.holdMin,
       openedAt: b.openedAt,
-      // Rolling-TP2 sync state: routes' 3s loop retries the exchange update
+      // Rolling-TP sync state: routes' 3s loop retries the exchange update
       // until this clears (never trusts a failed call).
+      closeAtTp1: mon.closeAtTp1 === true,
       tpSyncPending: b.tpSyncPending === true,
       lastExchangeTp: b.lastExchangeTp ?? null,
       // v21.24.0 STOP-INTEGRITY: boot/restart ke baad bhi routes ka 3s loop
@@ -6789,6 +6832,8 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
       XAG: symbolLeverageFor(cfg, 'XAG'),
     },
     proExitPolicy: cfg.proExitPolicy !== false,
+    closeAtTp1: cfg.closeAtTp1 !== false,
+    paperWalletLeverageSizing: cfg.paperWalletLeverageSizing !== false,
     preTp1Trail: preTp1TrailMode(),
     // v21.47.3 [MANUAL EXIT LEVERS] — surface the two loss-side exit guards so
     // the UI's ON/OFF toggles can read + flip them (adverse-protective cut +
@@ -7071,6 +7116,8 @@ export async function mtfAutoSuperAgentManage(input = {}) {
 
   const tickAgeMs = Number(input.tickAgeMs);
   const tickFresh = !(Number.isFinite(tickAgeMs) && tickAgeMs > 5_000);
+  const rowCloseAtTp1 = b.closeAtTp1 != null ? b.closeAtTp1 === true : cfg.closeAtTp1 !== false;
+  const syncTargetTpSA = (rowCloseAtTp1 && Number(b.t1) > 0) ? Number(b.t1) : (Number(b.t2) || 0);
   const saCandles = closedCandlesFor(b.symbol, b.execMarket || b.market, { now });
   const deepEval = evaluateActiveTradeDeepMonitor({
     ...b,
@@ -7084,6 +7131,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     closedCandles: saCandles,
     reversalConfirmed: revByRow,
     proExitPolicy: cfg.proExitPolicy !== false,
+    closeAtTp1: rowCloseAtTp1,
     // v21.31.0: signed tick trend (from this agent's rolling WS samples) is
     // used only to TIGHTEN the pre-TP1 no-loss trail. A stale fallback tick
     // may report telemetry but must not ratchet the stop.
@@ -7127,7 +7175,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   b.atrPct = deepEval.atrPct ?? b.atrPct ?? null;
   b.volClass = deepEval.volClass || b.volClass || null;
   b.momentumState = deepEval.momentumState || b.momentumState || null;
-  b.t1ClosePct = deepEval.t1ClosePct || b.t1ClosePct || 0.5;
+  b.t1ClosePct = rowCloseAtTp1 ? 1.0 : (deepEval.t1ClosePct || b.t1ClosePct || 0.5);
   b.smartTrail = deepEval.smartTrail || null;
   // [PRE-TP1 AUDIT] Preserve the last pre-TP1 shadow snapshot (see above).
   if (deepEval.preTp1Trail) b.preTp1Trail = deepEval.preTp1Trail;
@@ -7141,12 +7189,11 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   b.superAgentAdverseConfirmed = Boolean(flipConfirmed || input.velocityAdverse);
   b.superAgentMinLossR = clampN(cfg.superAgentMinLossR, -0.90, -0.10, -0.35);
 
-  // ---- TP1 partial: book it on THIS tick (no 3s sweep wait) ----
+  // ---- TP1 partial (skipped when closeAtTp1 closes 100% cleanly at TP1) ----
   let tp1Booked = false;
-  // v21.28.0 [F2 LIVE TP1 PARTIAL] — reduce the REAL CoinDCX position first;
-  // the paper mirror books only after the exchange accepts. Live India rows
-  // (and flag-off) keep the legacy paper-only mirror path below.
-  const liveTp1Attempt = await _tryLiveTp1Partial({ b, deepEval, cfg, p: pp, livePaper, paper, now });
+  const liveTp1Attempt = (rowCloseAtTp1 && deepEval.tp1Hit)
+    ? { booked: false, attempted: false }
+    : await _tryLiveTp1Partial({ b, deepEval, cfg, p: pp, livePaper, paper, now });
   const liveTp1FlagOn = cfg.liveTp1Partial === true && isLivePos;
   if (liveTp1Attempt.booked) {
     tp1Booked = true;
@@ -7165,11 +7212,9 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     }
     livePaper = _superAgentMirror(typeof paper.getPaperSummary === 'function' ? paper.getPaperSummary() : summary, b.paperId) || livePaper;
   }
-  // Mirror booking is allowed unless a LIVE partial was actually attempted and
-  // failed (requirement: reduce fail ⇒ no paper-mirror book).
   const allowLegacyTp1Mirror = !liveTp1FlagOn || !liveTp1Attempt.attempted
     || liveTp1Attempt.reason === 'already-booked';
-  if (deepEval.tp1Hit && livePaper && livePaper.t1Hit !== true && allowLegacyTp1Mirror) {
+  if (!rowCloseAtTp1 && deepEval.tp1Hit && livePaper && livePaper.t1Hit !== true && allowLegacyTp1Mirror) {
     // Volatility can shift between entry and TP1. Refresh the paper mirror's
     // vol-aware partial % first so this tick books the SAME size the deep
     // monitor would (HIGH 40% / EXTREME 35% keep the runner bigger).
@@ -7227,8 +7272,9 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     reversalReasons: [`board flipped ${oppSide} (${effRow?.superScore ?? '—'}${effRow?.__snapshot ? ' · snap' : ''})`],
   }) : null;
 
+  const targetReachedCloseSA = Boolean(deepEval.tp2Hit || (rowCloseAtTp1 && deepEval.tp1Hit));
   const movePctFromEntry = entry > 0 ? Math.abs(ltp - entry) / entry : 0;
-  const liveFeeSafeProfitMove = !isLivePos || movePctFromEntry >= 0.0020 || deepEval.tp2Hit;
+  const liveFeeSafeProfitMove = !isLivePos || movePctFromEntry >= 0.0020 || targetReachedCloseSA;
   const hasProgressedIntoProfitStage = deepEval.peakR >= 0.35 || (b.deepMonitorStage && b.deepMonitorStage !== 'STAGE_0_INITIAL_GUARD');
   const allowDefensiveSlClose = !isLivePos
     ? deepEval.shouldExitDefensiveSl
@@ -7237,6 +7283,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     || !isRuntimeClock
     || tradeAgeMs >= 90_000
     || (deepEval.feeCovered && liveFeeSafeProfitMove && hasProgressedIntoProfitStage)
+    || (rowCloseAtTp1 && deepEval.tp1Hit)
     || (deepEval.tp2Hit && movePctFromEntry >= 0.0040);
 
   const shouldExitByReversalOrTrail = Boolean(
@@ -7248,40 +7295,27 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   );
 
   const ucFlipAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? UC_FLIP_MIN_AGE_MS_LIVE : UC_FLIP_MIN_AGE_MS_PAPER);
-  // v21.46.x [PULLBACK-vs-REVERSAL GATE]: loss-side flip/minimal-loss keys off
-  // `flipConfirmed` (structurally-confirmed reversal), not the raw flick.
   const ucFlipConfirmed = flipConfirmed;
   const ucFlipProtectiveExit = Boolean(
     ucFlipConfirmed
     && cfg.ucFlipReverse !== false
     && ucFlipAgeOk
-    && !deepEval.tp2Hit
+    && !targetReachedCloseSA
     && !shouldExitByReversalOrTrail
   );
 
-  // MINIMAL-LOSS PROTECTION: only on CONFIRMED adverse direction (board flip
-  // or the agent's tick-velocity confirmation) AND after the age guard. A
-  // normal pullback never qualifies — that is the whipsaw firewall.
   const minLossR = clampN(cfg.superAgentMinLossR, -0.90, -0.10, -0.35);
   const neverGreenMinLossR = clampN(cfg.superAgentNeverGreenMinLossR, -0.50, -0.10, -0.20);
   const effectiveMinLossR = (ucFlipConfirmed && deepEval.peakR <= 0.12)
     ? Math.max(minLossR, neverGreenMinLossR)
     : minLossR;
   const superAgentAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? Math.max(UC_FLIP_MIN_AGE_MS_LIVE, 60_000) : UC_FLIP_MIN_AGE_MS_PAPER);
-  // v21.50.0 [FIX #4 — MINIMAL-LOSS ONLY ON 15m STRUCTURE BREAK]: a raw WS
-  // tick-velocity flick (velocityAdverse) used to confirm the minimal-loss exit
-  // on its own and cut 36 trades at ~-0.3R while 15m structure was still intact
-  // (many still held 0.2–0.6R MFE, recoverable). The flick now only confirms
-  // when the BOARD structure has actually broken against us (revByRow: fused
-  // board row flipped the side / context dir reversed + trigger). A pullback
-  // with an intact 15m HTF no longer triggers the exit. The confirmed-flip
-  // path (ucFlipConfirmed — structurally-confirmed reversal) is unchanged.
   const velocityFlickConfirmed = Boolean(input.velocityAdverse === true && tickFresh && revByRow === true);
   const adverseConfirmed = Boolean(ucFlipConfirmed || velocityFlickConfirmed);
   const superAgentMinimalLossExit = Boolean(
     cfg.superAgentEnabled !== false
     && cfg.superAgentMinimalLossExit !== false
-    && !deepEval.tp2Hit
+    && !targetReachedCloseSA
     && superAgentAgeOk
     && adverseConfirmed
     && deepEval.currentR <= effectiveMinLossR
@@ -7289,7 +7323,10 @@ export async function mtfAutoSuperAgentManage(input = {}) {
 
   let exitReason = null;
   let flipWanted = false;
-  if (deepEval.tp2Hit) {
+  if (rowCloseAtTp1 && deepEval.tp1Hit) {
+    exitReason = 'TP1_TARGET_HIT_FULL_PROFIT';
+    flipWanted = false;
+  } else if (deepEval.tp2Hit) {
     exitReason = 'TP2_TARGET_HIT_FULL_PROFIT';
     flipWanted = false;
   } else if (ucFlipProtectiveExit) {
@@ -7300,7 +7337,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     flipWanted = Boolean(ucFlipConfirmed);
   } else if (shouldExitByReversalOrTrail) {
     exitReason = revEval?.shouldExit ? revEval.stage : (deepEval.exitReason || 'DEEP_MONITOR_PROFIT_BOOK');
-    flipWanted = Boolean(ucFlipConfirmed && cfg.ucFlipReverse !== false && !deepEval.tp2Hit);
+    flipWanted = Boolean(ucFlipConfirmed && cfg.ucFlipReverse !== false && !targetReachedCloseSA);
   }
 
   // ---- LIVE context is expensive (wallet snapshot); only fetch when an
@@ -7396,11 +7433,13 @@ export async function mtfAutoSuperAgentManage(input = {}) {
           // Fire-and-forget: the exit is already committed; a slow Telegram
           // send must not hold the per-trade handler/lock.
           try {
-            const msg = exitReason === 'TP2_TARGET_HIT_FULL_PROFIT'
-              ? `✅ SUPER AGENT TP2: ${b.symbol} ${b.side} @ ${ltp} — full profit booked, agent IDLE`
-              : reverseRec
-                ? `🔁 SUPER AGENT FLIP: ${b.symbol} ${b.side}→${reverseRec.side} @ ${ltp} — minimal loss close + immediate reverse entry`
-                : `🛡️ SUPER AGENT ${exitReason}: ${b.symbol} ${b.side} @ ${ltp} (${deepEval.currentR}R) — agent IDLE`;
+            const msg = exitReason === 'TP1_TARGET_HIT_FULL_PROFIT'
+              ? `✅ SUPER AGENT TP1: ${b.symbol} ${b.side} @ ${ltp} — 100% profit booked, agent IDLE`
+              : exitReason === 'TP2_TARGET_HIT_FULL_PROFIT'
+                ? `✅ SUPER AGENT TP2: ${b.symbol} ${b.side} @ ${ltp} — full profit booked, agent IDLE`
+                : reverseRec
+                  ? `🔁 SUPER AGENT FLIP: ${b.symbol} ${b.side}→${reverseRec.side} @ ${ltp} — minimal loss close + immediate reverse entry`
+                  : `🛡️ SUPER AGENT ${exitReason}: ${b.symbol} ${b.side} @ ${ltp} (${deepEval.currentR}R) — agent IDLE`;
             Promise.resolve(pp.notify(msg)).catch(() => { /* non-fatal */ });
           } catch { /* non-fatal */ }
         }
@@ -7481,11 +7520,11 @@ export async function mtfAutoSuperAgentManage(input = {}) {
       const slRes = await pp.liveUpdateSl({
         ...b,
         stopLoss: Number(b.trailedStopLoss ?? b.stopLoss) || 0,
-        takeProfit: Number(b.t2) || 0,
+        takeProfit: syncTargetTpSA,
       });
       if (slRes?.ok) {
         if (Number(b.trailedStopLoss ?? b.stopLoss) > 0) b.lastExchangeSl = Number(b.trailedStopLoss ?? b.stopLoss);
-        if (Number(b.t2) > 0) b.lastExchangeTp = Number(b.t2);
+        if (syncTargetTpSA > 0) b.lastExchangeTp = syncTargetTpSA;
         b.slSyncPending = false;
         b.tpSyncPending = false;
         b.slNextRetryAt = 0;
@@ -7709,7 +7748,7 @@ export function recordLiveMtfBoardTrade(item = {}) {
     // bahar), aur fee-aware reversal purane entry ka fee floor use karta
     // tha. Ab har derived field naye entry/qty/SL/fx/leverage se recompute
     // hota hai — naye-row path ke SAME contract se.
-    const fxRate = clampN(item.fx ?? cfg.inrPerUsdt, 40, 150, 102);
+    const fxRate = clampN(item.fx ?? cfg.inrPerUsdt, 40, 150, 106);
     const walletINR = Number(item.walletINR) > 0
       ? Number(item.walletINR)
       : (Number(existing.walletINR) > 0 ? Number(existing.walletINR) : (Number(cfg.walletAmountINR) || 10000));
@@ -7941,7 +7980,8 @@ export function recordLiveMtfBoardTrade(item = {}) {
     peakPrice: entry,
     t1,
     t2,
-    lastExchangeTp: execMode === 'LIVE' && t2 > 0 ? t2 : null,
+    closeAtTp1: cfg.closeAtTp1 !== false,
+    lastExchangeTp: execMode === 'LIVE' ? ((cfg.closeAtTp1 !== false && t1 > 0) ? t1 : (t2 > 0 ? t2 : null)) : null,
     lastExchangeSl: execMode === 'LIVE' && sl > 0 ? sl : null,
     slSyncPending: false,
     tpSyncPending: false,

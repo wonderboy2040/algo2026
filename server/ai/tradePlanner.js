@@ -77,13 +77,12 @@ export const PLAN_MODES = {
     // 5m trigger FAST entry timing deta hai; 90-min window sirf T1 ko
     // reachable banati hai — 18 bars, abhi bhi ultra-fast (1.5h ka trade).
     defaultHoldMin: 90, minHoldMin: 30, maxHoldMin: 180,
-    atrSlMult: 1.8,
-    // v21.51.0 [F3 — TARGET/HOLD STRUCTURE]: measured MFE (mtf-accuracy-lab,
-    // 30d, 9 symbols): 54.8% trades +0.5R tak pahunchte hain, sirf 29% +1R
-    // tak. Hard-coded T1 = 1.0R isliye majority trades me unreachable tha —
-    // price 0.6R par palat jata tha aur SL hit hota tha. T1 ko measured
-    // reachable zone me rakho; T2 (2R) runner hi rehta hai.
-    t1RMultiple: 0.6,
+    atrSlMult: 1.9,
+    // v21.52.0 [SUPERINTEL R:R REBALANCE]: auto-paper ledger showed t1R=0.60
+    // with 0.13R futures fees yielded only +0.47R net reward vs -1.13R stop
+    // risk (requiring >70% winrate to break even). Restore positive T1 R:R >= 1.05
+    // with 1.9x ATR volatility stop (risk-neutral via qty sizing).
+    t1RMultiple: 1.05,
   },
   INTRADAY: {
     id: 'INTRADAY', label: '15m → 5m', tag: 'INTRADAY',
@@ -99,15 +98,15 @@ export const PLAN_MODES = {
     contextMin: 60, triggerMin: 15,
     defaultHoldMin: 150, minHoldMin: 30, maxHoldMin: 600,
     atrSlMult: 1.9,
-    t1RMultiple: 1.0,   // v21.51.0 F3 — swing me full 1R T1 (longer hold)
+    t1RMultiple: 1.15,
   },
   SCALP: {
     id: 'SCALP', label: '5m → 1m', tag: 'SCALP',
     contextTf: '5m', triggerTf: '1m',
     contextMin: 5, triggerMin: 1,
     defaultHoldMin: 20, minHoldMin: 5, maxHoldMin: 60,
-    atrSlMult: 1.3,
-    t1RMultiple: 0.5,   // v21.51.0 F3 — 1m trigger, chhota measured target
+    atrSlMult: 1.4,
+    t1RMultiple: 0.9,
   },
 };
 

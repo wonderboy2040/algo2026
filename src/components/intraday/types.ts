@@ -166,6 +166,8 @@ export interface PaperTrade {
   symbol: string;
   market?: 'INDIA' | 'CRYPTO' | 'FUTURES' | 'GLOBALFUTURES';
   direction: 'LONG' | 'SHORT';
+  leverage?: number | null;
+  fxRate?: number | null;
   entry: number;
   qty: number;
   remainingQty: number;
@@ -248,6 +250,7 @@ export interface PaperSummary {
     openRiskINR?: number;
     /** the USDINR rate used for the conversion (display basis). */
     usdInr?: number;
+    coindcxInrPerUsdt?: number;
     wins: number;
     losses: number;
     /** v11.1 GAP 3: net-of-costs variants. */
@@ -306,6 +309,7 @@ export interface PaperHistory {
     avgWinINR?: number;
     avgLossINR?: number;
     usdInr?: number;
+    coindcxInrPerUsdt?: number;
     bestDay: { dayKey: string; pnl: number; pnlINR?: number } | null;
     worstDay: { dayKey: string; pnl: number; pnlINR?: number } | null;
     /** v11.1 GAP 3: the "real-money viable or only paper-viable" view. */

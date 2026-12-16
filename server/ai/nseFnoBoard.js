@@ -50,6 +50,7 @@ import {
   swingStructure,
   premiumDiscount,
 } from './lib/smc.js';
+import { buildLuxQuantBundle } from './luxalgoQuant.js';
 import { isNseOpen } from './data.js';
 import { istDayKey, istMinutes, isNseMarketOpen } from '../intraday/time.js';
 import {
@@ -547,6 +548,43 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
     );
   }
 
+  // LuxAlgo Institutional Quant Suite (IB 60m + Volumetric OB/FVG 50% + Regression Channel/Squeeze)
+  const luxQuant = buildLuxQuantBundle({
+    candles5m: primary,
+    candles15m: b15,
+    market: 'INDIA',
+  });
+  if (luxQuant?.available && luxQuant.channel?.available) {
+    const ch = luxQuant.channel;
+    const d = (ch.state === 'RELEASE_BULL' || ch.state === 'EXPANSION_BULL') ? 'BULL'
+      : (ch.state === 'RELEASE_BEAR' || ch.state === 'EXPANSION_BEAR') ? 'BEAR' : 'NEUTRAL';
+    addCheck(
+      'lux_channel_squeeze',
+      'LuxAlgo Channel & Squeeze',
+      '5m',
+      d,
+      `${ch.state} (Z=${ch.zScore ?? 0}, R²=${ch.r2Trend ?? 0})`,
+      7,
+      `Reg slope ${ch.slopePctPerBar ?? 0}%/bar · Z ${ch.zScore ?? 0}${luxQuant.session?.ibState ? ` · IB ${luxQuant.session.ibState}` : ''}`,
+    );
+  }
+  if (luxQuant?.structure?.available) {
+    const ls = luxQuant.structure;
+    const lDir = ls.swingDir !== 0 && ls.internalDir === ls.swingDir ? ls.swingDir : 0;
+    addCheck(
+      'lux_structure_ote',
+      'LuxAlgo Swing + FVG OTE',
+      '5m/15m',
+      lDir === 1 ? 'BULL' : lDir === -1 ? 'BEAR' : 'NEUTRAL',
+      `${ls.swingEvent?.type || (ls.swingDir > 0 ? 'BULL' : ls.swingDir < 0 ? 'BEAR' : 'NEUTRAL')} · ${ls.dealingRange?.zone || 'EQ'}`,
+      7,
+      [
+        ls.nearestFvg ? `${ls.nearestFvg.type} 50% @ ${ls.nearestFvg.mid}` : null,
+        luxQuant.session?.ibHigh != null ? `IB60 ${luxQuant.session.ibLow}–${luxQuant.session.ibHigh}` : null,
+      ].filter(Boolean).join(' · ') || 'Dealing range balanced',
+    );
+  }
+
   // Compute weighted Bull vs Bear score (-100 .. +100)
   let bullWeight = 0;
   let bearWeight = 0;
@@ -749,7 +787,9 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
         topDrivers: (strat15.topDrivers || []).slice(0, 5),
       } : null,
       chainFlow,
+      luxQuant,
     },
+    luxQuant,
   };
 }
 
@@ -1013,15 +1053,26 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   });
 
   const baseScore = Number(card?.aiScore) || 50;
-  let mlDelta = 0;
-  if (mlAvailable) {
-    if (mlAligned && dualTrendAligned && (orbAligned || trendAligned)) mlDelta = 6;
-    else if (mlAligned && dualTrendAligned) mlDelta = 4;
-    else if (mlAligned) mlDelta = 3;
-    else if (mlOpposed) mlDelta = -10;
-    else if (orbAligned || trendAligned || stratAligned) mlDelta = 1;
-    if (tf?.isChop) mlDelta -= 6;
-  }
+  const mlDeltaBase = (() => {
+    let d = 0;
+    if (mlAvailable) {
+      if (mlAligned && dualTrendAligned && (orbAligned || trendAligned)) d = 6;
+      else if (mlAligned && dualTrendAligned) d = 4;
+      else if (mlAligned) d = 3;
+      else if (mlOpposed) d = -10;
+      else if (orbAligned || trendAligned || stratAligned) d = 1;
+      if (tf?.isChop) d -= 6;
+      const ch = marketLab?.luxQuant?.channel;
+      if (ch?.available) {
+        if (mlAligned && (ch.r2Trend ?? 0) >= 0.40 && !ch.isStretched) d += 2;
+        if (ch.isStretched && !ch.squeezeFired && ((sideSign === 1 && (ch.zScore ?? 0) >= 1.9) || (sideSign === -1 && (ch.zScore ?? 0) <= -1.9))) {
+          d -= 4;
+        }
+      }
+    }
+    return d;
+  })();
+  const mlDelta = mlDeltaBase;
 
   let fusedScore = Math.max(10, Math.min(98, Math.round(baseScore + mlDelta)));
   if (!card?.liveChain || !card?.chainFresh) {

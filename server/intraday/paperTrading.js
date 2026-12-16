@@ -39,7 +39,7 @@ import { releaseDirectionLock, normalizeLockSymbol } from '../ai/directionLock.j
 // last-known-good, disk-persisted, live fetchers se refresh hota hai).
 // Paper P&L ka INR-domain conversion isi se — kabhi flat 84 guess nahi jab tak
 // koi last-known rate na ho.
-import { usdInrFallback } from '../ai/lib/usdinr.js';
+import { usdInrFallback, COINDCX_INR_PER_USDT } from '../ai/lib/usdinr.js';
 
 const FILE = 'paper-trades.json';
 const MAX_TRADES = 500;
@@ -377,13 +377,14 @@ export function openPaperTrade(input) {
     // entries ka poora trail (kaun-sa signal, kitna score) audit ke liye.
     source: String(input?.source || 'ui').slice(0, 20),
     leverage: Number(input?.leverage) > 0 ? Number(input.leverage) : null,
+    fxRate: (Number(input?.fxRate) > 40 && Number(input?.fxRate) < 150) ? Number(input.fxRate) : null,
     feeBreakevenPrice: Number(input?.feeBreakevenPrice) > 0 ? Number(input.feeBreakevenPrice) : null,
     // v21.23.7 VOL-AWARE TP1 PARTIAL (user: "TP1 partial book reduced in
     // volatile markets — keep runner BIGGER"): 0.50 default (LOW/NORMAL vol),
     // HIGH vol 0.40 / EXTREME 0.35 mtf-auto stamp karta hai (volTrail.js);
     // manual/UI trades 0.50 hi rehte hain. Deep monitor 15s tick LIVE vol
     // class shift pe updatePaperTradeT1ClosePct() se isse refresh karta hai.
-    t1ClosePct: (Number.isFinite(Number(input?.t1ClosePct)) && Number(input.t1ClosePct) >= 0.05 && Number(input.t1ClosePct) <= 0.90)
+    t1ClosePct: (Number.isFinite(Number(input?.t1ClosePct)) && Number(input.t1ClosePct) >= 0.05 && Number(input.t1ClosePct) <= 1.0)
       ? Number(input.t1ClosePct)
       : 0.5,
     // v21.23.7: entry-time ATR% (vol-class resolve fallback ke liye stamp)
@@ -412,6 +413,8 @@ export function openPaperTrade(input) {
         superSymbol: String(src.superSymbol || '').slice(0, 20) || null,
         leverage: Number(src.leverage) || null,
         walletINR: Number(src.walletINR) || null,
+        deployedWalletINR: Number(src.deployedWalletINR) || null,
+        buyingPowerINR: Number(src.buyingPowerINR) || null,
         feeBreakevenPrice: Number(src.feeBreakevenPrice) || null,
         // v21.39.0 audit fields — the exact reasons a ticket exists.
         directionVerified: tri(src.directionVerified),
@@ -668,13 +671,14 @@ export function evaluatePaper(quotes, events = [], byMarket = null) {
       }
       if (hitT1) {
         t.t1Hit = true;
-        // v21.23.7 VOL-AWARE PARTIAL: TP1 pe kitna book karna hai ye ab
-        // trade ka t1ClosePct decide karta hai (default 50% — v21.23.6-identical;
-        // HIGH vol trades 40% / EXTREME 35% book karke runner BADA rakhte hain
-        // kyunki volatile trends me TP1→TP2 ka travel zyada hota hai).
-        const t1Pct = Number.isFinite(Number(t.t1ClosePct)) && Number(t.t1ClosePct) >= 0.05 && Number(t.t1ClosePct) <= 0.90
+        const t1Pct = Number.isFinite(Number(t.t1ClosePct)) && Number(t.t1ClosePct) >= 0.05 && Number(t.t1ClosePct) <= 1.0
           ? Number(t.t1ClosePct)
           : 0.5;
+        if (t1Pct >= 0.999) {
+          _closePart(t, t.remainingQty, t.target1, 'T1_HIT');
+          events.push({ type: 'PAPER_CLOSE', symbol: t.symbol, direction: t.direction, price: t.target1, pnl: t.realizedPnl, pnlNet: t.netPnl ?? null, note: 'Paper: T1 hit (100% full profit booked)' });
+          changed = true; continue;
+        }
         // Fractional-safe T1 booking: t1Pct of the position (4dp for crypto).
         const partQty = _isUsdDesk(_marketOfTrade(t))
           ? +((t.qty * t1Pct).toFixed(4))
@@ -805,10 +809,16 @@ export function bookPaperT1Partial(id, price) {
   if (!(isLong ? px >= t1 : px <= t1)) return { ok: false, error: 'T1 not touched' };
 
   t.t1Hit = true;
-  // Vol-aware partial: same clamp + default as evaluatePaper.
-  const t1Pct = Number.isFinite(Number(t.t1ClosePct)) && Number(t.t1ClosePct) >= 0.05 && Number(t.t1ClosePct) <= 0.90
+  // Vol-aware partial (or 100% close when t1ClosePct === 1.0): same clamp + default as evaluatePaper.
+  const t1Pct = Number.isFinite(Number(t.t1ClosePct)) && Number(t.t1ClosePct) >= 0.05 && Number(t.t1ClosePct) <= 1.0
     ? Number(t.t1ClosePct)
     : 0.5;
+  if (t1Pct >= 0.999) {
+    const closePx = isLong ? Math.max(px, t1) : Math.min(px, t1);
+    _closePart(t, t.remainingQty, closePx, 'T1_HIT');
+    _persist();
+    return { ok: true, closed: true, trade: t, t1Pct: 1, note: 'booked 100% at T1 (full close)' };
+  }
   // Fractional-safe T1 booking: t1Pct of the position (4dp for crypto).
   const partQty = _isUsdDesk(_marketOfTrade(t))
     ? +((t.qty * t1Pct).toFixed(4))
@@ -879,10 +889,17 @@ export function updatePaperTradeStopLoss(idOrSymbol, newStopLoss, marketHint = n
   if (!t) return { ok: false, error: 'Open paper trade not found' };
   const isLong = t.direction === 'LONG';
   const curSl = Number(t.stopLoss) || 0;
-  const rounded = _roundForTrade(sl, t);
+  // Preserve sub-dollar precision on trailed SL proposals (e.g. KAS 0.021863
+  // must not flatten back to 4dp 0.0219 === entry). Bump precision up to 6dp
+  // when a sub-$10 stop arrives with finer valid fractional precision.
+  const slDp = _decPlaces(sl);
+  const baseDp = _tradePrecision(t);
+  const effDp = (sl < 10 && slDp > baseDp) ? Math.min(8, Math.max(baseDp, slDp, 6)) : baseDp;
+  const rounded = effDp > baseDp ? Number(sl.toFixed(effDp)) : _roundForTrade(sl, t);
   const improved = !(curSl > 0) || (isLong ? rounded > curSl : rounded < curSl);
   if (improved) {
     if (t.initialStopLoss == null) t.initialStopLoss = curSl;
+    if (effDp > baseDp) t.precision = effDp;
     t.stopLoss = rounded;
     t.slTrailedAt = Date.now();
     _persist();
@@ -993,10 +1010,16 @@ const _deskMatches = (t, marketFilter) => {
 // disk-persisted, live-fetched) — the same source the live engine
 // (futures.js::inrOfUsdt) converts with; the flat-84 guess applies ONLY
 // when this box has never seen a live rate.
-const _inrOf = (v, mkt) => {
+const _fxForTrade = (mkt, trade = null) => {
+  const tfx = Number(trade?.fxRate);
+  if (tfx > 40 && tfx < 150) return tfx;
+  if (mkt === 'FUTURES' || mkt === 'GLOBALFUTURES') return Number(COINDCX_INR_PER_USDT) || 106;
+  return 1;
+};
+const _inrOf = (v, mkt, trade = null) => {
   const n = Number(v);
   if (!Number.isFinite(n)) return 0;
-  return (mkt === 'FUTURES' || mkt === 'GLOBALFUTURES') ? n * usdInrFallback() : n;
+  return (mkt === 'FUTURES' || mkt === 'GLOBALFUTURES') ? n * _fxForTrade(mkt, trade) : n;
 };
 
 export function getPaperSummary(marketFilter = null) {
@@ -1040,7 +1063,7 @@ export function getPaperSummary(marketFilter = null) {
     if (t.status === 'CLOSED') {
       bySource[k].pnl = +(bySource[k].pnl + Number(t.realizedPnl || 0)).toFixed(2);
       // v21.37.2 [P&L CURRENCY HONESTY]: source-bucket pnl in INR domain
-      bySource[k].pnlINR = +(bySource[k].pnlINR + _inrOf(t.realizedPnl || 0, _marketOfTrade(t))).toFixed(2);
+      bySource[k].pnlINR = +(bySource[k].pnlINR + _inrOf(t.realizedPnl || 0, _marketOfTrade(t), t)).toFixed(2);
       if (Number(t.realizedPnl) > 0) bySource[k].wins += 1;
     }
   }
@@ -1055,17 +1078,19 @@ export function getPaperSummary(marketFilter = null) {
   // (per-trade ccy semantics + live-engine journal consistency); the *INR
   // fields are the correct single-currency view for cross-desk totals —
   // the UI headline now renders THESE.
-  const dayRealizedPnlINR = +sum(closedToday, t => _inrOf(t.realizedPnl, _marketOfTrade(t))).toFixed(2);
-  const dayUnrealizedPnlINR = +sum(open, t => _inrOf(t.unrealizedPnl, _marketOfTrade(t))).toFixed(2);
-  const totalRealizedPnlINR = +sum(allClosed, t => _inrOf(t.realizedPnl, _marketOfTrade(t))).toFixed(2);
-  const dayCostsINR = +sum(closedToday, t => _inrOf(costsOf(t), _marketOfTrade(t))).toFixed(2);
-  const dayNetPnlINR = +sum(closedToday, t => _inrOf(t.realizedPnl - costsOf(t), _marketOfTrade(t))).toFixed(2);
-  const totalCostsINR = +sum(allClosed, t => _inrOf(costsOf(t), _marketOfTrade(t))).toFixed(2);
-  const totalNetPnlINR = +sum(allClosed, t => _inrOf(t.realizedPnl - costsOf(t), _marketOfTrade(t))).toFixed(2);
+  const dayRealizedPnlINR = +sum(closedToday, t => _inrOf(t.realizedPnl, _marketOfTrade(t), t)).toFixed(2);
+  const dayUnrealizedPnlINR = +sum(open, t => _inrOf(t.unrealizedPnl, _marketOfTrade(t), t)).toFixed(2);
+  const totalRealizedPnlINR = +sum(allClosed, t => _inrOf(t.realizedPnl, _marketOfTrade(t), t)).toFixed(2);
+  const dayCostsINR = +sum(closedToday, t => _inrOf(costsOf(t), _marketOfTrade(t), t)).toFixed(2);
+  const dayNetPnlINR = +sum(closedToday, t => _inrOf(t.realizedPnl - costsOf(t), _marketOfTrade(t), t)).toFixed(2);
+  const totalCostsINR = +sum(allClosed, t => _inrOf(costsOf(t), _marketOfTrade(t), t)).toFixed(2);
+  const totalNetPnlINR = +sum(allClosed, t => _inrOf(t.realizedPnl - costsOf(t), _marketOfTrade(t), t)).toFixed(2);
   const openRiskINR = +open.reduce((a, t) => {
     const risk = Math.abs(Number(t.entry) - Number(t.stopLoss)) * (t.remainingQty ?? t.qty);
-    return a + (Number.isFinite(risk) ? _inrOf(risk, _marketOfTrade(t)) : 0);
+    return a + (Number.isFinite(risk) ? _inrOf(risk, _marketOfTrade(t), t) : 0);
   }, 0).toFixed(2);
+  const wantMkt = marketFilter ? String(marketFilter).toUpperCase() : null;
+  const coindcxInrPerUsdt = Number(COINDCX_INR_PER_USDT) || 106;
 
   return {
     open: open.map(_publicTrade),
@@ -1085,7 +1110,8 @@ export function getPaperSummary(marketFilter = null) {
       totalCostsINR,
       totalNetPnlINR,
       openRiskINR,
-      usdInr: +usdInrFallback().toFixed(4),
+      coindcxInrPerUsdt,
+      usdInr: +(wantMkt && wantMkt !== 'INDIA' ? coindcxInrPerUsdt : usdInrFallback()).toFixed(4),
       wins: allClosed.filter(t => t.realizedPnl > 0).length,
       losses: allClosed.filter(t => t.realizedPnl < 0).length,
       // v11.1 GAP 3: net-of-costs variants (costs = brokerage + STT +
@@ -1126,10 +1152,14 @@ function _publicTrade(t) {
   // converted via the shared last-known-good USDINR; INDIA/CRYPTO = as-is).
   // Legacy native-currency fields stay untouched — the *INR fields are the
   // single-currency ₹ view the UI prefers.
-  const realizedPnlINR = +_inrOf(t.realizedPnl || 0, mkt).toFixed(2);
-  const unrealizedPnlINR = +_inrOf(t.unrealizedPnl || 0, mkt).toFixed(2);
+  const realizedPnlINR = +_inrOf(t.realizedPnl || 0, mkt, t).toFixed(2);
+  const unrealizedPnlINR = +_inrOf(t.unrealizedPnl || 0, mkt, t).toFixed(2);
+  const lev = Number(t.leverage ?? t.sourceMeta?.leverage) > 0 ? Number(t.leverage ?? t.sourceMeta?.leverage) : null;
+  const effFx = _isUsdDesk(mkt) ? _fxForTrade(mkt, t) : null;
   return {
     id: t.id, symbol: t.symbol, market: mkt, direction: t.direction,
+    leverage: lev,
+    fxRate: effFx,
     entry: t.entry, qty: t.qty, remainingQty: t.remainingQty,
     stopLoss: t.stopLoss, target1: t.target1, target2: t.target2,
     status: t.status, t1Hit: t.t1Hit, dayKey: t.dayKey,
@@ -1163,8 +1193,8 @@ function _publicTrade(t) {
       costs: +(costs.total).toFixed(2),
       netPnl: +(t.realizedPnl - costs.total).toFixed(2),
       // v21.37.2: INR-domain equivalents (₹ view)
-      costsINR: +_inrOf(costs.total, mkt).toFixed(2),
-      netPnlINR: +_inrOf(t.realizedPnl - costs.total, mkt).toFixed(2),
+      costsINR: +_inrOf(costs.total, mkt, t).toFixed(2),
+      netPnlINR: +_inrOf(t.realizedPnl - costs.total, mkt, t).toFixed(2),
       costsBreakdown: {
         instrumentType: costs.instrumentType,
         brokerage: costs.brokerage ?? 0, stt: costs.stt ?? 0,
@@ -1258,11 +1288,11 @@ export function getPaperHistory(days = 90, marketFilter = null) {
     const dayGross = +list.reduce((s, t) => s + (t.realizedPnl || 0), 0).toFixed(2);
     // v21.37.2 [P&L CURRENCY HONESTY]: single-currency INR view per day
     // (a day can hold INDIA + USD-desk trades; native-currency mix → ₹).
-    const realizedPnlINR = +list.reduce((s, t) => s + _inrOf(t.realizedPnl || 0, _marketOfTrade(t)), 0).toFixed(2);
+    const realizedPnlINR = +list.reduce((s, t) => s + _inrOf(t.realizedPnl || 0, _marketOfTrade(t), t), 0).toFixed(2);
     const costsINR = +list.reduce((s, t) => {
       let c = 0;
       try { c = costsForPaperTrade(t)?.total ?? 0; } catch { c = 0; }
-      return s + _inrOf(c, _marketOfTrade(t));
+      return s + _inrOf(c, _marketOfTrade(t), t);
     }, 0).toFixed(2);
     return {
       dayKey,
@@ -1293,14 +1323,16 @@ export function getPaperHistory(days = 90, marketFilter = null) {
 
   // v21.37.2 [P&L CURRENCY HONESTY]: INR-domain overall (USD-desk trades
   // converted before summing — the single-currency ₹ view the UI renders).
-  const totalPnlINR = +closed.reduce((s, t) => s + _inrOf(t.realizedPnl || 0, _marketOfTrade(t)), 0).toFixed(2);
+  const totalPnlINR = +closed.reduce((s, t) => s + _inrOf(t.realizedPnl || 0, _marketOfTrade(t), t), 0).toFixed(2);
   const totalCostsINR = +closed.reduce((s, t) => {
     let c = 0;
     try { c = costsForPaperTrade(t)?.total ?? 0; } catch { c = 0; }
-    return s + _inrOf(c, _marketOfTrade(t));
+    return s + _inrOf(c, _marketOfTrade(t), t);
   }, 0).toFixed(2);
-  const grossWinINR = wins.reduce((s, t) => s + _inrOf(t.realizedPnl || 0, _marketOfTrade(t)), 0);
-  const grossLossINR = Math.abs(losses.reduce((s, t) => s + _inrOf(t.realizedPnl || 0, _marketOfTrade(t)), 0));
+  const grossWinINR = wins.reduce((s, t) => s + _inrOf(t.realizedPnl || 0, _marketOfTrade(t), t), 0);
+  const grossLossINR = Math.abs(losses.reduce((s, t) => s + _inrOf(t.realizedPnl || 0, _marketOfTrade(t), t), 0));
+  const wantHistMkt = marketFilter ? String(marketFilter).toUpperCase() : null;
+  const histCoindcxFx = Number(COINDCX_INR_PER_USDT) || 106;
 
   let bestDay = null, worstDay = null;
   for (const g of groups) {
@@ -1327,7 +1359,8 @@ export function getPaperHistory(days = 90, marketFilter = null) {
       totalNetPnlINR: +(totalPnlINR - totalCostsINR).toFixed(2),
       avgWinINR: wins.length ? +(grossWinINR / wins.length).toFixed(2) : 0,
       avgLossINR: losses.length ? +(-grossLossINR / losses.length).toFixed(2) : 0,
-      usdInr: +usdInrFallback().toFixed(4),
+      coindcxInrPerUsdt: histCoindcxFx,
+      usdInr: +(wantHistMkt && wantHistMkt !== 'INDIA' ? histCoindcxFx : usdInrFallback()).toFixed(4),
       // v11.1 GAP 3: net-of-costs view
       totalCosts,
       totalNetPnl: +(totalPnl - totalCosts).toFixed(2),
@@ -1420,8 +1453,8 @@ function _sanitizeRestoredTrade(raw) {
     })(), qty,
     remainingQty,
     t1Hit: !!raw.t1Hit,
-    // v21.23.7: vol-aware TP1 partial + ATR% stamp restore round-trip
-    t1ClosePct: (Number.isFinite(Number(raw.t1ClosePct)) && Number(raw.t1ClosePct) >= 0.05 && Number(raw.t1ClosePct) <= 0.90)
+    // v21.23.7: vol-aware TP1 partial (or 1.0 full close) + ATR% stamp restore round-trip
+    t1ClosePct: (Number.isFinite(Number(raw.t1ClosePct)) && Number(raw.t1ClosePct) >= 0.05 && Number(raw.t1ClosePct) <= 1.0)
       ? Number(raw.t1ClosePct)
       : 0.5,
     atrPct: Number.isFinite(Number(raw.atrPct)) && Number(raw.atrPct) > 0 ? Number(raw.atrPct) : null,
@@ -1441,6 +1474,8 @@ function _sanitizeRestoredTrade(raw) {
     mfeR: Number.isFinite(Number(raw.mfeR)) ? Number(raw.mfeR) : null,
     maeR: Number.isFinite(Number(raw.maeR)) ? Number(raw.maeR) : null,
     source: String(raw.source || 'restored').slice(0, 20),
+    leverage: Number(raw.leverage) > 0 ? Number(raw.leverage) : null,
+    fxRate: (Number(raw.fxRate) > 40 && Number(raw.fxRate) < 150) ? Number(raw.fxRate) : null,
     sourceMeta: (raw.sourceMeta && typeof raw.sourceMeta === 'object') ? raw.sourceMeta : null,
   };
   // v9.5: option fields survive the device-mirror/backup round-trip.

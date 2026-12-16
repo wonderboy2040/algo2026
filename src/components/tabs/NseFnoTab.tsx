@@ -20,6 +20,7 @@ import {
 import { apiFetch, getProxyBase, getSessionToken } from '../../utils/api';
 import { AngelOnePanel } from '../aitrading/AngelOnePanel';
 import { PaperTradePanel } from '../intraday/PaperTradePanel';
+import { LuxAlgoQuantPanel } from '../aitrading/LuxAlgoQuantPanel';
 import type {
   AngelLiveTick,
   AngelOneStatus,
@@ -1284,6 +1285,8 @@ export function NseFnoTab() {
           </div>
         </div>
       )}
+
+      <LuxAlgoQuantPanel desk="INDIA" />
 
       <PaperTradePanel desk="INDIA" livePrices={{}} refreshKey={paperRefreshKey} />
     </div>

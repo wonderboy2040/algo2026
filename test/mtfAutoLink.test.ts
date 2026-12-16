@@ -163,7 +163,7 @@ describe('mtfAutoLink — tick gates', () => {
   });
 
   it('opening is PAPER openPaperTrade with risk-based qty', async () => {
-    __resetMtfAutoForTests({ config: { enabled: true, riskPerTradeINR: 2000, desks: { india: false, crypto: true } } });
+    __resetMtfAutoForTests({ config: { enabled: true, riskPerTradeINR: 2000, paperWalletLeverageSizing: false, desks: { india: false, crypto: true } } });
     const { paper, calls } = fakePaper();
     const out = await mtfAutoTick({ boards: { CRYPTO: boardFixture() }, paper, now: Date.now() });
     expect(out.opened).toHaveLength(1);
@@ -203,7 +203,7 @@ describe('mtfAutoLink — tick gates', () => {
   });
 
   it('notional budget caps qty (never oversize)', async () => {
-    __resetMtfAutoForTests({ config: { enabled: true, riskPerTradeINR: 2000, maxNotionalPerTradeINR: 500, maxPositionsINR: 100000, desks: { india: false, crypto: true } } });
+    __resetMtfAutoForTests({ config: { enabled: true, riskPerTradeINR: 2000, maxNotionalPerTradeINR: 500, maxPositionsINR: 100000, paperWalletLeverageSizing: false, desks: { india: false, crypto: true } } });
     const { paper, calls } = fakePaper();
     await mtfAutoTick({ boards: { CRYPTO: boardFixture() }, paper });
     expect(calls.opened).toHaveLength(1);
@@ -828,7 +828,7 @@ describe('mtfAutoLink — time-stop', () => {
   it('closes a linked trade after its plan window (with grace)', async () => {
     const now = Date.now();
     __resetMtfAutoForTests({
-      config: { enabled: true, desks: { india: false, crypto: true } },
+      config: { enabled: true, closeAtTp1: false, desks: { india: false, crypto: true } },
       state: {
         dayCount: 1,
         book: [{

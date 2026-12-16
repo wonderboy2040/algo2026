@@ -17,6 +17,9 @@
 // ============================================================
 import { loadJSON, saveJSON } from '../../intraday/store.js';
 
+/** CoinDCX Futures official USDT-to-INR conversion rate (`1 USDT = Rs 106`). */
+export const COINDCX_INR_PER_USDT = 106;
+
 const FILE = 'usdinr.json';
 
 let _disk = loadJSON(FILE, { rate: null, at: 0, source: null });

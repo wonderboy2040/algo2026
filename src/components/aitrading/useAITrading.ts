@@ -1294,6 +1294,24 @@ export interface MtfDualRow {
   } | null;
   leverageRule?: { below10k: number; above10k: number; thresholdINR: number; walletDeployPct?: number } | null;
   signals?: { board?: { side?: 'LONG' | 'SHORT' | string | null; aiScore?: number | null; /** v21.26.3: main ensemble tier (same as DEEP ring) */ aiTier?: string | null; grade?: string | null; confidence?: number | null; winProb?: { verdict?: string | null; pWin?: number | null; evR?: number | null; calibrated?: boolean } | null } | null; mtf6?: { consensus?: string; agreementPct?: number; phase?: string; htfBias?: string | null; ltfTrigger?: string | null; timing?: string | null } | null } | null;
+  luxSummary?: {
+    scoreAdj: number;
+    swingDir: number;
+    mtfAligned: boolean;
+    event?: string | null;
+    zone?: string | null;
+    eqPct?: number | null;
+    inOte?: boolean;
+    r2Trend?: number | null;
+    zScore?: number | null;
+    squeezeOn?: boolean;
+    squeezeFired?: boolean;
+    sweepEvent?: string | null;
+    edgeVerdict?: string | null;
+    edgeN?: number;
+    winRatePct?: number | null;
+    reasons?: string[];
+  } | null;
   asOf?: number;
 }
 
@@ -1343,6 +1361,24 @@ export interface MtfScanRow {
   blocker?: string | null;
   ok?: boolean;
   asOf?: number | null;
+  luxSummary?: {
+    scoreAdj: number;
+    swingDir: number;
+    mtfAligned: boolean;
+    event?: string | null;
+    zone?: string | null;
+    eqPct?: number | null;
+    inOte?: boolean;
+    r2Trend?: number | null;
+    zScore?: number | null;
+    squeezeOn?: boolean;
+    squeezeFired?: boolean;
+    sweepEvent?: string | null;
+    edgeVerdict?: string | null;
+    edgeN?: number;
+    winRatePct?: number | null;
+    reasons?: string[];
+  } | null;
 }
 
 export interface MtfEarlyRadarRow {
@@ -1370,6 +1406,20 @@ export interface MtfDualBoardView {
   // v21.23.1: `avgWinRatePct` ab nullable — missing rows pe fabricated 88 nahi milta.
   worldIndicatorsInfo?: { count: number; names: string[]; targetWinRatePct: number | null; avgWinRatePct: number | null };
   aiGuard?: { reachable: boolean; base?: string | null; profile?: 'smart' | 'balanced' | 'fast'; fastModel: string; deepModel: string; sentinelModel: string; models: string[]; count: number };
+  luxalgo?: {
+    active: boolean;
+    localEngine?: string;
+    mcpEndpoint?: string | null;
+    remoteConnected?: boolean;
+    remoteToolCount?: number;
+    conceptsCount?: number;
+    alignedRows: number;
+    boostedRows: number;
+    trapGuardedRows: number;
+    squeezeBreakouts: number;
+    modeEdge?: { n: number; wins: number; winRatePct: number | null; verdict?: string } | null;
+    mfeCapturePct?: number | null;
+  };
   /**
    * v21.36.6 MTF + DEEP ENSEMBLE combined-verdict board meta.
    * `decisions` aggregates every row's finalVerdict.decision
@@ -1459,6 +1509,8 @@ export interface MtfAutoStatus {
   adverseProtectiveExit?: string;
   /** v21.47.3 [MANUAL EXIT LEVERS]: UC flip-reverse minimal-loss exit on/off. */
   ucFlipReverse?: boolean;
+  closeAtTp1?: boolean;
+  paperWalletLeverageSizing?: boolean;
   desks?: { india: boolean; crypto: boolean }; timeStopEnabled?: boolean;
   inrPerUsdt?: number; ccyMode?: string;
   executionMode?: 'paper' | 'live';

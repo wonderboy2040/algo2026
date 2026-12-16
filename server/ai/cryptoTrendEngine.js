@@ -23,6 +23,7 @@ import {
 } from './lib/indicators.js';
 import { smcVote, swingStructure } from './lib/smc.js';
 import { readPerpPositioning } from './perpIntel.js';
+import { buildLuxQuantBundle } from './luxalgoQuant.js';
 
 const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
@@ -638,6 +639,52 @@ export function computeCryptoTrendFollow({
     );
   }
 
+  // Checks #11 & #12 — LuxAlgo Market Structure Matrix (BOS/CHoCH + FVG + OTE) + Regression Channel/Squeeze
+  const ctxResampled = Array.isArray(ctxBars) && ctxBars.length >= 25 ? ctxBars : resampleOhlcBars(primary, 3);
+  const luxQuant = buildLuxQuantBundle({
+    candles5m: primary,
+    candles15m: ctxResampled,
+    market: 'CRYPTO',
+  });
+  if (luxQuant?.available && luxQuant.structure?.available) {
+    const ls = luxQuant.structure;
+    const fvgDir = ls.activeBullFvg?.distPct != null && Math.abs(ls.activeBullFvg.distPct) <= 0.8 ? 1
+      : (ls.activeBearFvg?.distPct != null && Math.abs(ls.activeBearFvg.distPct) <= 0.8 ? -1 : 0);
+    const lPts = (ls.swingDir || 0) * 1.5 + (ls.internalDir || 0) + fvgDir;
+    const d = lPts >= 1.5 ? 'BULL' : lPts <= -1.5 ? 'BEAR' : 'NEUTRAL';
+    pushCheck(
+      'lux_structure',
+      'LuxAlgo Structure & FVG',
+      `${triggerTf}+${contextTf}`,
+      d,
+      `${ls.swingEvent?.type || (ls.swingDir > 0 ? 'SWING UP' : ls.swingDir < 0 ? 'SWING DOWN' : 'FLAT')} · ${ls.dealingRange?.zone || 'EQ'}`,
+      8,
+      [
+        ls.swingEvent ? `Swing ${ls.swingEvent.type} ${ls.swingEvent.dir > 0 ? 'BULL' : 'BEAR'}` : null,
+        ls.nearestFvg ? `${ls.nearestFvg.type} 50% @ ${ls.nearestFvg.mid}` : null,
+        ls.dealingRange ? `Range ${ls.dealingRange.posPct}%` : null,
+      ].filter(Boolean).join(' · ') || 'Structure balanced',
+    );
+  }
+  if (luxQuant?.channel?.available) {
+    const ch = luxQuant.channel;
+    const slopeOk = Math.abs(ch.slopePctPerBar || 0) >= 0.02 && (ch.r2Trend ?? 0) >= 0.35;
+    const d = ch.state === 'RELEASE_BULL' || (ch.state === 'EXPANSION_BULL' && slopeOk)
+      ? 'BULL'
+      : ch.state === 'RELEASE_BEAR' || (ch.state === 'EXPANSION_BEAR' && slopeOk)
+        ? 'BEAR'
+        : 'NEUTRAL';
+    pushCheck(
+      'lux_channel_squeeze',
+      'LuxAlgo Channel & Squeeze',
+      triggerTf,
+      d,
+      `${ch.state} (Z=${ch.zScore ?? 0}, R²=${ch.r2Trend ?? 0})`,
+      7,
+      `Reg slope ${ch.slopePctPerBar ?? 0}%/bar · R² ${ch.r2Trend ?? 0} · Z ${ch.zScore ?? 0}${ch.isStretched ? ' (stretched)' : ''}`,
+    );
+  }
+
   let bullWeight = 0;
   let bearWeight = 0;
   let activeWeight = 0;
@@ -777,6 +824,7 @@ export function computeCryptoTrendFollow({
       crowdedLongs: perpRead.crowdedLongs,
       crowdedShorts: perpRead.crowdedShorts,
     } : null,
+    luxQuant,
     indicatorChecklist: checklist,
   };
 }

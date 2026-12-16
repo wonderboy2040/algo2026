@@ -73,6 +73,8 @@ import { fetchFuturesPrices } from './futures.js';
 import { futBookSnapshot } from './cxBookState.js';
 import { resolveDirection, checkDirectionLock } from './directionLock.js';
 import { classifyRowRegime } from './mtfRegime.js';
+import { buildLuxQuantBundle, computeConditionalEdgeStats } from './luxalgoQuant.js';
+import { luxalgoStatus, computeLuxalgoAnalyticsSnapshot } from '../mcp/luxalgo.js';
 // v21.25.0 DIRECTION CERTIFICATE — one strict shared contract for signal side
 // → exchange order side, SL/target geometry and activePos mismatch.
 import {
@@ -166,7 +168,7 @@ export function mainAiSnapshot(boardSig) {
   };
 }
 
-export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap = null, modeId = 'PRIMARY_5M', strategyConsensus = null, trendFollow = null }) {
+export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap = null, modeId = 'PRIMARY_5M', strategyConsensus = null, trendFollow = null, luxQuant = null }) {
   let side = normalizeSide(plan?.side);
   let dir = side === 'LONG' ? 1 : side === 'SHORT' ? -1 : 0;
   const boardSideMatches = !boardSig?.side || !side || String(boardSig.side).toUpperCase() === side;
@@ -499,6 +501,110 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     drivers.push('🎯 Institutional EMA/VWAP Pullback-Reclaim Entry (+3)');
   }
   if (plan && plan.alignedWithContext === false && !plan.counterTrend) { score -= 3; drivers.push('context flat/mixed (−3)'); }
+  // v21.52.0 [SCORE CALIBRATION]: prevent low-volume/sub-22 ADX breakouts and
+  // narrow fee-drag setups from inflating straight to score 95-99 ELITE.
+  if (plan?.ok && plan.trigger?.volRatio != null && plan.trigger.volRatio < 1.0 && !plan.trigger?.pullbackReclaim && !plan.context?.squeezeFired && (plan.context?.adx ?? 25) < 22) {
+    cap = cap == null ? 82 : Math.min(cap, 82);
+    drivers.push(`low-vol setup (${plan.trigger.volRatio}× < 1.0×) — capped ≤82 (no ELITE inflation)`);
+  }
+  if (plan?.ok && plan.plan?.netRR?.t1 != null && plan.plan.netRR.t1 < 0.70) {
+    score -= 5;
+    cap = cap == null ? 78 : Math.min(cap, 78);
+    drivers.push(`fee-dragged T1 netRR ${plan.plan.netRR.t1} < 0.70 (−5, capped ≤78)`);
+  }
+  // v21.55.0 + v21.56.x [LUXALGO QUANT & MCP LAB CONFLUENCE]: integrate all 4
+  // LuxAlgo pillars (Market Structure BOS/CHoCH + OB/FVG/OTE, Linear R² Channel &
+  // Squeeze, Session ORB/IB/PDH-PDL Sweep, Conditional Empirical Edge Wilson CI)
+  // to elevate high-win-rate setups cleanly and veto traps/squeeze-chop.
+  const lq = luxQuant || trendFollow?.luxQuant || null;
+  let luxSummary = null;
+  if (lq?.available && dir !== 0) {
+    const ch = lq.channel || {};
+    const st = lq.structure || {};
+    const sess = lq.session || {};
+    const edge = lq.edge || null;
+    const swingOpp = Boolean(st.swingDir && st.swingDir === -dir);
+    const zStretched = Boolean(ch.isStretched && ((dir === 1 && (ch.zScore ?? 0) >= 1.95) || (dir === -1 && (ch.zScore ?? 0) <= -1.95)));
+    let luxDelta = 0;
+    const luxReasons = [];
+
+    if (swingOpp && zStretched && !ch.squeezeFired) {
+      luxDelta -= 6;
+      cap = cap == null ? 74 : Math.min(cap, 74);
+      const why = `⚠ LuxAlgo stretched Z=${ch.zScore} against swing structure — anti-trap cap ≤74`;
+      gates.push(why);
+      luxReasons.push(`Anti-trap Z=${ch.zScore}`);
+    } else if (st.mtfAligned && st.swingDir === dir && !ch.isStretched) {
+      const b = (ch.r2Trend ?? 0) >= 0.45 ? 3 : 2;
+      luxDelta += b;
+      luxReasons.push(`Structure+MTF ${st.event || 'ALIGN'}${ch.r2Trend != null ? ` R²=${ch.r2Trend}` : ''}`);
+      drivers.push(`📐 LuxAlgo Structure+Channel${ch.r2Trend != null ? ` R²=${ch.r2Trend}` : ''} (+${b})`);
+    } else if (swingOpp && !st.mtfAligned) {
+      luxDelta -= 3;
+      luxReasons.push('Counter-swing BOS/CHoCH');
+      gates.push('⚠ LuxAlgo counter-swing structure mismatch (−3)');
+    }
+
+    const inFavorableZone = (dir === 1 && ((st.eqPct ?? 50) <= 45 || st.inOte))
+      || (dir === -1 && ((st.eqPct ?? 50) >= 55 || st.inOte));
+    const obFvgMatch = (dir === 1 && (st.obBull || st.fvgBull)) || (dir === -1 && (st.obBear || st.fvgBear));
+    if (inFavorableZone && obFvgMatch) {
+      luxDelta += 2;
+      luxReasons.push(st.inOte ? 'OTE + OB/FVG' : `${st.zone || 'Zone'} + OB/FVG`);
+      drivers.push(`📐 LuxAlgo ${st.inOte ? 'OTE' : st.zone} + OB/FVG (+2)`);
+    }
+
+    if ((dir === 1 && sess.sweepSide === 'BULL') || (dir === -1 && sess.sweepSide === 'BEAR')) {
+      luxDelta += 2;
+      luxReasons.push(sess.sweepEvent || 'Session Sweep');
+      drivers.push(`⚡ LuxAlgo ${sess.sweepEvent || 'ORB/PD Sweep'} (+2)`);
+    } else if ((dir === 1 && sess.sweepSide === 'BEAR') || (dir === -1 && sess.sweepSide === 'BULL')) {
+      luxDelta -= 2;
+      luxReasons.push(`Opposing ${sess.sweepEvent || 'Sweep'}`);
+      gates.push(`⚠ LuxAlgo opposing ${sess.sweepEvent || 'session sweep'} (−2)`);
+    }
+
+    if (ch.squeezeFired && st.swingDir === dir) {
+      luxDelta += 2;
+      luxReasons.push('Squeeze Breakout');
+      drivers.push('🚀 LuxAlgo Squeeze Breakout (+2)');
+    } else if (ch.squeezeOn && (ch.r2Trend ?? 0) < 0.25 && !ch.squeezeFired) {
+      luxDelta -= 4;
+      luxReasons.push('Squeeze Chop');
+      gates.push(`🫧 LuxAlgo Squeeze Chop R²=${ch.r2Trend ?? '—'} (−4)`);
+    }
+
+    if (edge?.verdict === 'POSITIVE_EDGE' && (edge.n ?? 0) >= 15) {
+      luxDelta += 2;
+      luxReasons.push(`Edge ${edge.winRatePct}%W`);
+      drivers.push(`📊 LuxAlgo MCP Edge ${edge.winRatePct}%W [n=${edge.n}] (+2)`);
+    } else if (edge?.verdict === 'NEGATIVE_EDGE' && (edge.n ?? 0) >= 20 && (edge.wilsonHighPct ?? 100) < 45) {
+      luxDelta -= 5;
+      luxReasons.push(`NegEdge ${edge.winRatePct}%W`);
+      gates.push(`📉 LuxAlgo MCP Neg-Edge ${edge.winRatePct}%W [n=${edge.n}] (−5)`);
+    }
+
+    const boundedLuxAdj = Math.max(-10, Math.min(7, luxDelta));
+    score += boundedLuxAdj;
+    luxSummary = {
+      scoreAdj: boundedLuxAdj,
+      swingDir: st.swingDir ?? 0,
+      mtfAligned: Boolean(st.mtfAligned),
+      event: st.event ?? null,
+      zone: st.zone ?? null,
+      eqPct: st.eqPct ?? null,
+      inOte: Boolean(st.inOte),
+      r2Trend: ch.r2Trend ?? null,
+      zScore: ch.zScore ?? null,
+      squeezeOn: Boolean(ch.squeezeOn),
+      squeezeFired: Boolean(ch.squeezeFired),
+      sweepEvent: sess.sweepEvent ?? null,
+      edgeVerdict: edge?.verdict ?? null,
+      edgeN: edge?.n ?? 0,
+      winRatePct: edge?.winRatePct ?? null,
+      reasons: luxReasons.slice(0, 4),
+    };
+  }
 
   // v21.47.1 [ULTRA-FAST 5M DUAL-SIDE RULE LANE]: a genuinely clean 5m
   // structure (context+trigger same side, trigger fired, tf-fit GOOD/OK, no
@@ -834,6 +940,7 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     weightSum: r2(wSum),
     autoEligible: blockers.length === 0,
     autoBlockers: blockers,
+    luxSummary,
     // v21.47.1: expose the LLM-free clean-5m rule lane so buildDualRow can
     // mark these rows ensemble-available + auto-eligible even with no boardSig.
     ultraClean5m,
@@ -1398,7 +1505,27 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
         worldIndicators: plan?.worldIndicators || null,
       })
     : null;
-  const fuse = fuseDualTf({ symbol: sym, market: mkt, boardSig, plan, snap: snapAligned, modeId: mode.id, strategyConsensus, trendFollow });
+  const ledgerSnapRows = (() => {
+    try { return getMtfLedgerSnapshot().rows || []; } catch { return []; }
+  })();
+  const rowRegime = plan?.ok
+    ? classifyRowRegime({ context: plan.context, dir: plan?.side === 'LONG' ? 1 : plan?.side === 'SHORT' ? -1 : 0, trendDir: plan?.context?.dir })
+    : null;
+  const luxQuant = trendFollow?.luxQuant
+    ? {
+        ...trendFollow.luxQuant,
+        edge: computeConditionalEdgeStats(ledgerSnapRows, { market: mkt, regime: rowRegime, mode: mode.id, side: plan?.side || null }),
+      }
+    : buildLuxQuantBundle({
+        candles5m: Array.isArray(trigCandles) && trigCandles.length >= 25 ? trigCandles : ctxCandles,
+        candles15m: Array.isArray(ctxCandles) && ctxCandles.length >= 25 ? ctxCandles : trigCandles,
+        market: mkt,
+        ledgerRows: ledgerSnapRows,
+        mode: mode.id,
+        regime: rowRegime,
+        side: plan?.side || null,
+      });
+  const fuse = fuseDualTf({ symbol: sym, market: mkt, boardSig, plan, snap: snapAligned, modeId: mode.id, strategyConsensus, trendFollow, luxQuant });
   // v21.35.0 [A2 MEAN-REV PLUMB]: MEAN_REV_ENABLED ko row-build par ek baar
   // padte hain aur classifySignalFamily/evaluateFamilyFit dono ko plumb
   // karte hain — pehle flag kahin pass hi nahi hota tha, isliye flag-gated
@@ -1516,6 +1643,7 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
         });
       } catch { return null; }
     })(),
+    luxQuant,
     trigger: plan?.ok ? {
       dir: plan.trigger.dir, score: plan.trigger.score, broke: plan.trigger.broke,
       opposingFlow: plan.trigger.opposingFlow, reversalRisk: plan.trigger.reversalRisk,
@@ -2440,6 +2568,30 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
       avgWinRatePct,
     },
     aiGuard: getAiGuardModels(),
+    luxalgo: (() => {
+      try {
+        const st = luxalgoStatus();
+        const led = getMtfLedgerSnapshot().rows || [];
+        const snap = computeLuxalgoAnalyticsSnapshot({ ledgerRows: led, riskPerTradePct: 1 });
+        const withLux = trimmed.filter(r => r?.luxSummary != null);
+        return {
+          active: true,
+          localEngine: st.localEngine,
+          mcpEndpoint: st.endpoint,
+          remoteConnected: st.remoteConnected,
+          remoteToolCount: st.remoteToolCount,
+          conceptsCount: Array.isArray(st.localConcepts) ? st.localConcepts.length : 0,
+          alignedRows: withLux.filter(r => r.luxSummary.mtfAligned && r.luxSummary.scoreAdj > 0).length,
+          boostedRows: withLux.filter(r => r.luxSummary.scoreAdj > 0).length,
+          trapGuardedRows: withLux.filter(r => r.luxSummary.scoreAdj < 0).length,
+          squeezeBreakouts: withLux.filter(r => r.luxSummary.squeezeFired).length,
+          modeEdge: snap.edgeByMode?.[modeId] || null,
+          mfeCapturePct: snap.cryptoLeakage?.avgCapturePct ?? null,
+        };
+      } catch {
+        return { active: true, localEngine: 'luxalgoQuant', alignedRows: 0, boostedRows: 0, trapGuardedRows: 0, squeezeBreakouts: 0 };
+      }
+    })(),
     // v21.36.6 MTF+DEEP ENSEMBLE COMBINED VERDICT — board-level meta so the
     // UI + callers can see the fusion state (not just the per-row stamps).
     deepEnsemble: {

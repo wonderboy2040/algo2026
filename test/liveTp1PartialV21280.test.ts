@@ -93,7 +93,7 @@ function agentP(paper: any, over: Record<string, any> = {}) {
 function seed(rowOver: Record<string, any> = {}, cfgOver: Record<string, any> = {}) {
   __resetMtfAutoForTests({
     config: {
-      enabled: true, executionMode: 'live', minScore: 75,
+      enabled: true, executionMode: 'live', minScore: 75, closeAtTp1: false,
       desks: { india: false, crypto: true },
       ...cfgOver,
     },
@@ -259,7 +259,7 @@ describe('v21.28.0 F2 live TP1 partial — market routing safety', () => {
     seed({
       symbol: 'RELIANCE', market: 'INDIA', execMarket: 'INDIA', ccy: 'INR',
       livePositionId: 'in-pos-1', liveOrderId: 'in-ord-1', pair: 'B-RELIANCE',
-    }, { liveTp1Partial: true });
+    }, { liveTp1Partial: true, closeAtTp1: false });
     const { paper, calls } = fakePaper({ id: 777, symbol: 'RELIANCE', market: 'INDIA', entry: 100 });
     const livePartial = vi.fn(async () => ({ ok: true }));
     const out = await mtfAutoSuperAgentManage({

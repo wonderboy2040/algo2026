@@ -50,6 +50,8 @@ interface Props {
   canLive?: boolean;
   walletINR?: number | null;
   onExecuteLive?: (row: MtfDualRow, leverage: number) => void;
+  /** Optional: auto book changed (open/close/TP1/trail) → refresh Paper Desk immediately. */
+  onAutoBookChange?: () => void;
   /** Optional real-time WS LTP map synced from CoinDcxTab `useCxLivePrices`. */
   livePrices?: Record<string, { price: number; src?: string; ts?: number }>;
 }
@@ -181,7 +183,7 @@ const LADDER_STYLE: Record<string, string> = {
 };
 const LADDER_ICON: Record<string, string> = { DONE: '✓', ACTIVE: '▶', WAITING: '⏳', PENDING: '·' };
 
-export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDeep, onPaperOpened, canLive = false, walletINR = null, onExecuteLive, livePrices }: Props) {
+export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDeep, onPaperOpened, onAutoBookChange, canLive = false, walletINR = null, onExecuteLive, livePrices }: Props) {
   const [mode, setMode] = useState<TradePlanModeId>(STORED_AUTO_VIEW.mode);
   const [holdMin, setHoldMin] = useState<number>(STORED_AUTO_VIEW.holdMin);
   const [minScore, setMinScore] = useState<number>(STORED_AUTO_VIEW.minScore);
@@ -313,6 +315,20 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     // first paint (partial responses fall back to the previous stored view).
     persistAutoView({ mode: s.mode, holdMin: s.holdMin, minScore: s.minScore });
   }, []);
+
+  const prevAutoBookSigRef = useRef<string | null>(null);
+  const autoBookSig = useMemo(() => {
+    if (!auto) return null;
+    const dm = (auto.deepMonitor?.trades || []).map(x => `${x.symbol}:${x.executionMode || ''}:${x.tp1Hit ? 1 : 0}`).join(',');
+    return `${auto.openCount ?? 0}|${auto.book?.length ?? 0}|${dm}`;
+  }, [auto]);
+  useEffect(() => {
+    if (autoBookSig == null) return;
+    if (prevAutoBookSigRef.current != null && prevAutoBookSigRef.current !== autoBookSig) {
+      onAutoBookChange?.();
+    }
+    prevAutoBookSigRef.current = autoBookSig;
+  }, [autoBookSig, onAutoBookChange]);
 
   useEffect(() => { void loadBoard(); }, [loadBoard]);
   useEffect(() => {
@@ -636,7 +652,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const ccyTag = board?.quoteCcy === 'USD' ? '$ · USD' : isUsdBoard ? '$ · USDT' : '₹ · INR';
   const liveFx = Number((liveWallet as unknown as { coindcxInrPerUsdt?: number })?.coindcxInrPerUsdt) > 40
     ? Number((liveWallet as unknown as { coindcxInrPerUsdt?: number })?.coindcxInrPerUsdt)
-    : (Number(board?.fx) > 40 ? Number(board?.fx) : 102);
+    : (Number(board?.fx) > 40 ? Number(board?.fx) : 106);
   const liveFutUsdt = Number(liveWallet?.deployableFuturesUSDT ?? (liveWallet?.futures?.usdt as { free?: number } | undefined)?.free ?? 0) || 0;
   const liveFutInr = Number(liveWallet?.deployableFuturesINR ?? (liveWallet?.futures?.inr as { free?: number } | undefined)?.free ?? 0) || 0;
   const liveFutWalletINR = Math.round(liveFutUsdt * liveFx + liveFutInr);
@@ -1321,6 +1337,42 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
           </div>
           <span className="text-[8px] text-slate-400">
             Har row ka signal side ↔ exchange order side certificate server se verified · invalid side = entry BLOCKED
+          </span>
+        </div>
+      )}
+
+      {/* ================= LUXALGO QUANT & MCP LAB STRIP ================= */}
+      {board?.luxalgo?.active && (
+        <div
+          data-testid="mtf-luxalgo-strip"
+          className="mt-1.5 rounded-xl border border-indigo-500/35 bg-indigo-950/25 px-3 py-1.5 flex items-center justify-between gap-2 flex-wrap text-[9px] font-mono"
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="font-black tracking-wider text-indigo-300">📐 LUXALGO QUANT &amp; MCP LAB</span>
+            <span className="px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-200 font-black">
+              +{board.luxalgo.boostedRows} BOOSTED ({board.luxalgo.alignedRows} MTF-ALIGN)
+            </span>
+            {board.luxalgo.squeezeBreakouts > 0 && (
+              <span className="px-1.5 py-0.5 rounded border border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-200 font-black">
+                🚀 {board.luxalgo.squeezeBreakouts} SQUEEZE
+              </span>
+            )}
+            {board.luxalgo.trapGuardedRows > 0 && (
+              <span className="px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 font-black">
+                🛡 {board.luxalgo.trapGuardedRows} TRAP-GUARDED
+              </span>
+            )}
+            {board.luxalgo.modeEdge?.winRatePct != null && board.luxalgo.modeEdge.n > 0 && (
+              <span className="px-1.5 py-0.5 rounded border border-cyan-500/35 bg-cyan-500/10 text-cyan-200">
+                📊 EDGE {board.luxalgo.modeEdge.winRatePct}%W (n={board.luxalgo.modeEdge.n})
+              </span>
+            )}
+          </div>
+          <span className="text-[8px] text-indigo-200/80">
+            {board.luxalgo.remoteConnected
+              ? `MCP Live · ${board.luxalgo.remoteToolCount} tools`
+              : `In-Process Quant (${board.luxalgo.conceptsCount || 8} concepts)`}
+            {' · '}TP1 Full Close {auto?.closeAtTp1 !== false ? 'ON' : 'OFF'}
           </span>
         </div>
       )}
@@ -2347,6 +2399,22 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                   <span className="px-1.5 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-200 font-black" title="Full 100% CoinDCX Wallet Auto-Deployment + wallet-tier leverage (below ₹10,000 → 10x, ₹10,000+ → 5x)">
                     ⚡ {walletDeployPct}% Wallet · {activeLeverage}x LEV
                   </span>
+                  {r.luxSummary && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded border font-black ${
+                        r.luxSummary.scoreAdj > 0
+                          ? 'border-indigo-400/50 bg-indigo-500/15 text-indigo-200'
+                          : r.luxSummary.scoreAdj < 0
+                            ? 'border-rose-500/45 bg-rose-500/15 text-rose-200'
+                            : 'border-slate-500/35 bg-slate-500/10 text-slate-300'
+                      }`}
+                      title={`LuxAlgo Quant & MCP Lab: ${(r.luxSummary.reasons || []).join(' · ') || 'Neutral'}${r.luxSummary.r2Trend != null ? ` · R² ${r.luxSummary.r2Trend}` : ''}${r.luxSummary.eqPct != null ? ` · Pos ${r.luxSummary.eqPct}% (${r.luxSummary.zone || ''})` : ''}`}
+                    >
+                      📐 LUX {r.luxSummary.scoreAdj >= 0 ? `+${r.luxSummary.scoreAdj}` : r.luxSummary.scoreAdj}
+                      {r.luxSummary.squeezeFired ? ' 🚀' : r.luxSummary.inOte ? ' OTE' : ''}
+                      {r.luxSummary.winRatePct != null && (r.luxSummary.edgeN ?? 0) > 0 ? ` · ${r.luxSummary.winRatePct}%W` : ''}
+                    </span>
+                  )}
                   {r.feeProtection?.feeBreakevenPrice != null && (
                     <span className="px-1.5 py-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-200" title="Confirmed reversal par is fee-covered floor ke upar/neeche zero-loss exit hota hai">
                       🛡️ Fee-BE {rowCcyPrefix}{fmt(r.feeProtection.feeBreakevenPrice)}

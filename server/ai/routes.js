@@ -256,7 +256,7 @@ import { buildAccuracyDashboard } from './accuracyDashboard.js';
 import { flagMatrixSnapshot, applyFlagChange } from './championChallenger.js';
 // v21.32.0 [PHASE B3]: latency P50/P95 lanes (honest upstream-feed measurement).
 import { latencyRecorder } from './lib/latencyStats.js';
-import { mtfAutoTick, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
+import { mtfAutoTick, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, symbolLeverageFor, computeWallet95Deployment, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
 import { evaluateFastExitTripwire, evaluateAdverseProtectiveExit } from './tradeGuards.js';
 import { startSniper, stopSniper, sniperStatus } from './sniperEntryEngine.js';
 // v21.29.0 [R2 RISK ARM] — arm blockers / typed override / SAFE preset.
@@ -1007,14 +1007,13 @@ export function registerAITradingRoutes(app, deps) {
     }
   });
 
-  // v21.17.0 + v21.22.0 — MTF Dual/Auto shared helpers: CoinDCX official
-  // 1 USDT = Rs 102 rate (`COINDCX_INR_PER_USDT = 102`) + full USDT perp quote
+  // CoinDCX official 1 USDT = Rs 106 rate (`COINDCX_INR_PER_USDT = 106`) + full USDT perp quote
   // coverage across Crypto + Gold/Silver Metals (`XAU`, `XAG`).
   const mtfLiveFx = async () => {
     try {
       const { COINDCX_INR_PER_USDT } = await import('./futures.js');
-      return Number(COINDCX_INR_PER_USDT) || 102;
-    } catch { return 102; }
+      return Number(COINDCX_INR_PER_USDT) || 106;
+    } catch { return 106; }
   };
   // v21.23.8 EQUITY SIM auto-trade support: GLOBALFUTURES (USDC sim) quotes
   // ko qualified `GLOBALFUTURES|SYM` keys ke saath auto-trade quote map me
@@ -1417,7 +1416,7 @@ export function registerAITradingRoutes(app, deps) {
           return jsonError(res, 409, 'NSE market closed (or past the 15:00 fresh-entry cutoff) — India paper trade abhi open karne par turant EOD square-off ho jayega; Crypto paper trades 24×7 available hain.');
         }
       }
-      const fxRate = (() => { const v = Number(fxLive ?? cfg.inrPerUsdt); return v > 40 && v < 150 ? v : 84; })();
+      const fxRate = (() => { const v = Number(fxLive ?? cfg.inrPerUsdt); return v > 40 && v < 150 ? v : 106; })();
       if (isUsd && market !== 'GLOBALFUTURES') {
         const m = await mtfUsdtQuoteMap();
         const px = m?.get(baseSym);
@@ -1425,19 +1424,43 @@ export function registerAITradingRoutes(app, deps) {
       }
       const entry = Number(row.plan.entry), sl = Number(row.plan.stopLoss), t1 = Number(row.plan.t1), t2 = Number(row.plan.t2);
       const riskPerUnit = Math.abs(entry - sl);
-      const riskBudget = isUsd ? cfg.riskPerTradeINR / fxRate : cfg.riskPerTradeINR;
-      let qty = isUsd ? Math.floor((riskBudget / riskPerUnit) * 10000) / 10000 : Math.floor(riskBudget / riskPerUnit);
-      const capQty = isUsd ? (cfg.maxNotionalPerTradeINR / fxRate) / entry : cfg.maxNotionalPerTradeINR / entry;
-      if (qty > capQty) qty = isUsd ? Math.floor(capQty * 10000) / 10000 : Math.floor(capQty);
+      const paperLev = body.leverage != null && Number(body.leverage) > 0
+        ? Number(body.leverage)
+        : (symbolLeverageFor(cfg, baseSym) ?? (Number(cfg.walletAmountINR) < 10000 ? (Number(cfg.belowTenKLeverage) || 10) : (Number(cfg.aboveTenKLeverage) || 5)));
+      const effectivePaperWalletINR = Number(cfg.walletAmountINR) > 0 ? Number(cfg.walletAmountINR) : 10000;
+      const w95Paper = computeWallet95Deployment({
+        walletINR: effectivePaperWalletINR,
+        leverage: isUsd ? paperLev : 1,
+        fxRate: isUsd ? fxRate : 1,
+        deployPct: cfg.walletDeployPct ?? 100,
+        cfg,
+      });
+      let qty;
+      if (cfg.paperWalletLeverageSizing !== false && Number(cfg.walletAmountINR) > 0 && entry > 0) {
+        const bpNative = isUsd ? w95Paper.buyingPowerUSDT : w95Paper.buyingPowerINR;
+        qty = isUsd ? Math.floor((bpNative / entry) * 10000) / 10000 : Math.floor(bpNative / entry);
+      } else {
+        const riskBudget = isUsd ? cfg.riskPerTradeINR / fxRate : cfg.riskPerTradeINR;
+        qty = isUsd ? Math.floor((riskBudget / riskPerUnit) * 10000) / 10000 : Math.floor(riskBudget / riskPerUnit);
+        const capQty = isUsd ? (cfg.maxNotionalPerTradeINR / fxRate) / entry : cfg.maxNotionalPerTradeINR / entry;
+        if (qty > capQty) qty = isUsd ? Math.floor(capQty * 10000) / 10000 : Math.floor(capQty);
+      }
       const minQty = isUsd ? 0.0001 : 1;
       if (!(qty >= minQty)) return jsonError(res, 400, `${baseSym}: qty caps ke baad chhoti pad gayi (SL ${riskPerUnit.toFixed(4)})`);
       const r0 = openPaperTradeExec({
         symbol: baseSym, direction: rowSide, entry, qty, stopLoss: sl, target1: t1, target2: t2,
         market: execMarket,
+        leverage: isUsd ? paperLev : null,
+        fxRate: isUsd ? fxRate : null,
+        t1ClosePct: cfg.closeAtTp1 !== false ? 1.0 : 0.5,
         atrPct: entryAtrPct,
         source: 'mtf-board-ui',
         sourceMeta: {
           score: row.superScore, tier: row.tier, mode: row.mode, holdMin: row.holdMin, superSymbol: row.symbol,
+          leverage: isUsd ? paperLev : null,
+          walletINR: w95Paper.walletTotalINR,
+          deployedWalletINR: w95Paper.deployedWalletINR,
+          buyingPowerINR: w95Paper.buyingPowerINR,
           directionVerified: row.directionVerified === true, triggerFired: row.triggerFired === true,
           htfBias: row.htfBias ?? null, mainSignalSide: mainSignal?.side ?? null,
           mainSignalGrade: mainSignal?.grade ?? null, mainSignalConfidence: mainSignal?.confidence ?? null,
@@ -1738,6 +1761,7 @@ export function registerAITradingRoutes(app, deps) {
           tier: row.tier,
           mode: row.mode || mode,
           source: 'mtf-board-live-ui',
+          tp1FullClose: cfg?.closeAtTp1 !== false,
         });
         if (!liveOut?.ok) {
           return res.status(liveOut?.blocked ? 400 : 422).json({
@@ -1765,6 +1789,8 @@ export function registerAITradingRoutes(app, deps) {
           target2: Number(filled.t2 ?? row.plan?.t2),
           market: 'FUTURES',
           leverage: Number(filled.leverage ?? body.leverage ?? 10),
+          fxRate: Number(filled.fxUsed ?? fxLive ?? 106),
+          t1ClosePct: cfg?.closeAtTp1 !== false ? 1.0 : 0.5,
           source: 'mtf-auto',
           label: `MTF LIVE · ${row.tier} ${row.superScore} · ${filled.leverage ?? 10}x (100% Wallet)`,
         });
@@ -2016,7 +2042,7 @@ export function registerAITradingRoutes(app, deps) {
         walletSnapshot().catch(() => null),
         new Promise(r => { const t = setTimeout(() => r(null), 2500); t.unref?.(); }),
       ]);
-      const fx = 102; // Official CoinDCX Futures conversion rate: 1 USDT = Rs 102
+      const fx = 106; // Official CoinDCX Futures conversion rate: 1 USDT = Rs 106
       const futDeployableINR = Math.round((Number(w?.deployableFuturesUSDT) || 0) * fx + (Number(w?.deployableFuturesINR) || 0));
       if (futDeployableINR > 0) walletEquityINR = futDeployableINR;
       else if (Number(w?.equityINR) > 0) walletEquityINR = Number(w.equityINR);
@@ -2084,6 +2110,7 @@ export function registerAITradingRoutes(app, deps) {
           // requested leverage. Non-metals keep the static cap unchanged.
           allowMetalsLeverage: !!metalsSym,
           allowConcurrentGroup: cfg?.metalsOnly === true ? ['XAU', 'XAG'] : null,
+          tp1FullClose: cfg?.closeAtTp1 !== false,
         });
       }
       if (order.market === 'INDIA') {
@@ -2516,7 +2543,7 @@ export function registerAITradingRoutes(app, deps) {
       const { sniperMode, enabled } = req.body || {};
       const on = typeof enabled === 'boolean' ? enabled : (typeof sniperMode === 'boolean' ? sniperMode : null);
       if (on === null) return jsonError(res, 400, 'sniper toggle requires {enabled: true|false}');
-      const cfg = updateMtfAutoConfig({ sniperMode: !!on });
+      updateMtfAutoConfig({ sniperMode: !!on });
       if (on) { try { startSniper(); } catch { /* non-fatal */ } }
       else { try { stopSniper(); } catch { /* non-fatal */ } }
       res.json({ ok: true, sniperMode: !!on, ...sniperStatus() });
@@ -4644,11 +4671,15 @@ export function registerAITradingRoutes(app, deps) {
       const paperQuotes = { ...combinedQuotes };
       const usdtMap = await mtfUsdtQuoteMap().catch(() => null);
       if (usdtMap instanceof Map) {
+        const nowUsdtTs = Date.now();
         for (const [sym, px] of usdtMap.entries()) {
           if (Number(px) > 0) {
             combinedQuotes[sym] = px;
             combinedQuotes[`FUTURES|${sym}`] = px;
             combinedQuotes[`CRYPTO|${sym}`] = px;
+            // v21.56.0: evaluatePaper gets ONLY qualified `FUTURES|SYM` USDT quote
+            // (never `CRYPTO|SYM` or plain `[sym]` which belong to INR spot).
+            paperQuotes[`FUTURES|${sym}`] = { price: px, ts: nowUsdtTs, src: 'coindcx-fut-rt' };
           }
         }
       }
@@ -4699,16 +4730,7 @@ export function registerAITradingRoutes(app, deps) {
               // early-return → 3s ultra-fast LIVE exchange SL sync SILENT
               // DEAD CODE tha (15s deep monitor hi sync kar raha tha).
               stopLoss: tr.trailedStopLoss,
-              // v21.23.10 [TP-LADDER FIX]: takeProfit ab HAMESHA t2 — pehle
-              // pre-TP1 pe exchange-native TP T1 par re-arm hota tha
-              // (`tr.tp1Hit ? tr.t2 : tr.t1`). CoinDCX create_tpsl FULL
-              // position close karta hai, isliye pehli SL-trail (Stage-1
-              // Early, +0.22R) par LIVE position POORI T1 par band ho jaati
-              // thi — TP1-partial + TP2-runner design live me kabhi chalta
-              // hi nahi tha (paper engine me partial hota hai isliye tests
-              // me dikha nahi). Entry-arming (createFuturesTpsl tp2) + 15s
-              // deep tick (b.t2) dono pehle se TP2 — ab teeno aligned.
-              takeProfit: tr.t2,
+              takeProfit: ((tr.closeAtTp1 != null ? tr.closeAtTp1 === true : loadMtfAutoConfig()?.closeAtTp1 !== false) && Number(tr.t1) > 0) ? tr.t1 : tr.t2,
             }).catch(() => null);
             // Only clear the pending flag on an explicit exchange OK. A failed
             // call must retry on the next 4.5s window, not silently leave the
@@ -4749,7 +4771,7 @@ export function registerAITradingRoutes(app, deps) {
           const apxThreshR = Number(feAutoCfg?.adverseProtectiveThresholdR ?? -0.35);
           const apxNeverGreenR = Number(feAutoCfg?.adverseProtectiveNeverGreenR ?? -0.20);
           let anyTrip = false;
-          let tripReasons = [];
+          const tripReasons = [];
           for (const tr of deepMon.trades) {
             const apx = evaluateAdverseProtectiveExit({
               mode: apxMode,

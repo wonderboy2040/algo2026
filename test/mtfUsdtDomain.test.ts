@@ -311,7 +311,7 @@ describe('mtfAutoLink — USDT sizing for crypto rows', () => {
   });
 
   it('qty = (₹risk ÷ fx) ÷ |entry−SL|, executed on the FUTURES (USDT) desk, audited', async () => {
-    __resetMtfAutoForTests({ config: { enabled: true, riskPerTradeINR: 2000, maxNotionalPerTradeINR: 500000, maxPositionsINR: 300000, desks: { india: false, crypto: true } } });
+    __resetMtfAutoForTests({ config: { enabled: true, riskPerTradeINR: 2000, maxNotionalPerTradeINR: 500000, maxPositionsINR: 300000, paperWalletLeverageSizing: false, desks: { india: false, crypto: true } } });
     const { paper, calls } = fakePaper();
     const out = await mtfAutoTick({ boards: { CRYPTO: board() }, paper, fx: 83.3, usdtQuotes: { BTC: 82000 } });
     expect(out.opened).toHaveLength(1);
@@ -338,7 +338,7 @@ describe('mtfAutoLink — USDT sizing for crypto rows', () => {
   });
 
   it('notional budget is enforced in ₹ terms (cap/qty shrink accordingly)', async () => {
-    __resetMtfAutoForTests({ config: { enabled: true, riskPerTradeINR: 2000, maxNotionalPerTradeINR: 5000, maxPositionsINR: 100000, desks: { india: false, crypto: true } } });
+    __resetMtfAutoForTests({ config: { enabled: true, riskPerTradeINR: 2000, maxNotionalPerTradeINR: 5000, maxPositionsINR: 100000, paperWalletLeverageSizing: false, desks: { india: false, crypto: true } } });
     const { paper, calls } = fakePaper();
     await mtfAutoTick({ boards: { CRYPTO: board() }, paper, fx: 83.3, usdtQuotes: { BTC: 82000 } });
     const o = calls[0];

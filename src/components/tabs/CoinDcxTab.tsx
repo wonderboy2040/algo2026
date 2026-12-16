@@ -48,6 +48,7 @@ import { ProTraderAutoPanel } from '../aitrading/ProTraderAutoPanel';
 import { MorningBriefPanel, SignalLedgerPanel, TrustLayerPanel, PerfAnalyticsPanel, CorrelationPanel } from '../aitrading/ProPanels';
 // v10.1: the crypto desk conversational AI (mirror of the intraday ProTrader panel)
 import { CryptoAgentPanel } from '../aitrading/CryptoAgentPanel';
+import { LuxAlgoQuantPanel } from '../aitrading/LuxAlgoQuantPanel';
 // v12.0 PRO TRADER UPGRADE — the perp positioning intelligence view
 // (funding/OI/top-trader L-S/taker flow) on the GLOBAL FUTURES desk.
 import { PerpIntelPanel } from '../aitrading/PerpIntelPanel';
@@ -63,6 +64,7 @@ import { SignalRecheckPanel } from '../aitrading/SignalRecheckPanel';
 // v21.23.13 CRYPTO PAPER DESK — MTF board ke 🧪 PAPER clicks ab CRYPTO tab
 // me dikhenge (pehle shared journal Intraday tab me land karta tha).
 import { PaperTradePanel } from '../intraday/PaperTradePanel';
+import type { PaperTrade } from '../intraday/types';
 import { EngineHealthStrip } from '../aitrading/EngineHealthStrip';
 import { OpsHealthStrip } from '../aitrading/OpsHealthStrip';
 import { StrategyHealthPanel } from '../aitrading/StrategyHealthPanel';
@@ -183,7 +185,7 @@ const WalletCard = memo(function WalletCard() {
         {!w && <span className={`text-[10px] ${failed ? 'text-amber-500/80' : 'text-slate-500'}`}>{failed ? '⚠️ wallet API unreachable — retrying every 60s' : 'loading…'}</span>}
         {w?.usdInr != null && (
           <span className="ml-auto text-[10px] font-mono font-bold text-amber-300">
-            1 USDT = ₹{(w as unknown as { coindcxInrPerUsdt?: number })?.coindcxInrPerUsdt ?? 102} (CoinDCX Official)
+            1 USDT = ₹{(w as unknown as { coindcxInrPerUsdt?: number })?.coindcxInrPerUsdt ?? 106} (CoinDCX Official)
           </span>
         )}
         {/* v20.6.3: MANUAL RECONNECT button — when the futures wallet is
@@ -333,26 +335,69 @@ export default memo(function CoinDcxTab() {
   // v21.8.0 METALS: XAU/XAG bhi FUT SSE domain se hi live ticks lete
   // hain (server FUT_<base> namespace — B-XAU_USDT is a normal USDT
   // perp; signals board par market 'FUTURES' carry karte hain).
-  const metalsSyms = useMemo(() => (metals?.signals || []).map(s => s.symbol), [metals]);
-  const futWatch = useMemo(
-    () => [...new Set(['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB', 'AVAX', 'LINK', 'SUI', 'XAU', 'XAG', ...futSyms, ...metalsSyms])],
-    [futSyms, metalsSyms],
-  );
-  const cxLive = useCxLivePrices(true, NO_SPOT_SYMS, futWatch, globSyms);
-  const liveFor = cxLive.forSignal;
-  // v21.23.13 [CRYPTO PAPER DESK]: desk-scoped paper panel (desk="CRYPTO") —
-  // MTF board PAPER trades yahan render honge. Live per-symbol map WS ticks
-  // se (FUT_BTC → BTC; TradeRow ka USDT-domain guard src 'inr' hone par row
-  // ke live-tick ko conservatively drop karta hai). paperDeskTick — MTF
-  // panel onPaperOpened par bump → panel turant re-fetch karta hai.
   const [paperDeskTick, setPaperDeskTick] = useState(0);
+  const [paperOpenTrades, setPaperOpenTrades] = useState<PaperTrade[]>([]);
+  const openWatchSets = useMemo(() => {
+    const fut: string[] = [];
+    const glob: string[] = [];
+    const spot: string[] = [];
+    for (const t of paperOpenTrades) {
+      const sym = String(t?.symbol || '').trim().toUpperCase();
+      if (!sym) continue;
+      if (t.market === 'GLOBALFUTURES') glob.push(sym);
+      else if (t.market === 'CRYPTO') spot.push(sym);
+      else if (t.market !== 'INDIA') fut.push(sym);
+    }
+    for (const p of (positions || [])) {
+      const raw = String((p as unknown as { pair?: string; symbol?: string })?.pair || (p as unknown as { symbol?: string })?.symbol || '').trim().toUpperCase();
+      if (!raw) continue;
+      if (raw.endsWith('_USDC')) glob.push(raw.replace(/^B-/, '').replace(/_USDC$/, ''));
+      else fut.push(raw.replace(/^B-/, '').replace(/_USDT$/, '').replace(/USDT$/, ''));
+    }
+    return {
+      fut: [...new Set(fut)].filter(Boolean),
+      glob: [...new Set(glob)].filter(Boolean),
+      spot: [...new Set(spot)].filter(Boolean),
+    };
+  }, [paperOpenTrades, positions]);
+  const metalsSyms = useMemo(() => (metals?.signals || []).map(s => s.symbol), [metals]);
+  // Put open Paper + Live trade symbols FIRST so MAX_SYMS_PER_DOMAIN (40) never drops an open trade.
+  const futWatch = useMemo(
+    () => [...new Set([...openWatchSets.fut, 'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB', 'AVAX', 'LINK', 'SUI', 'XAU', 'XAG', ...futSyms, ...metalsSyms])],
+    [openWatchSets.fut, futSyms, metalsSyms],
+  );
+  const globWatch = useMemo(
+    () => (openWatchSets.glob.length > 0 ? [...new Set([...openWatchSets.glob, ...globSyms])] : globSyms),
+    [openWatchSets.glob, globSyms],
+  );
+  const spotWatch = useMemo(
+    () => (openWatchSets.spot.length > 0 ? openWatchSets.spot : NO_SPOT_SYMS),
+    [openWatchSets.spot],
+  );
+  const cxLive = useCxLivePrices(true, spotWatch, futWatch, globWatch);
+  const liveFor = cxLive.forSignal;
   const paperLivePrices = useMemo(() => {
     const m: Record<string, { price: number; src?: string; ts?: number }> = {};
     for (const [k, t] of Object.entries(cxLive.ticks || {})) {
       if (!t || !(Number(t.price) > 0)) continue;
-      const sym = k.includes('_') ? k.slice(k.indexOf('_') + 1) : k;
+      const us = k.indexOf('_');
+      const ns = us > 0 ? k.slice(0, us) : '';
+      const sym = us > 0 ? k.slice(us + 1) : k;
       if (!sym) continue;
-      m[sym] = { price: Number(t.price), src: t.src, ts: t.time };
+      const q = { price: Number(t.price), src: t.src, ts: t.time };
+      if (ns === 'FUT') {
+        m[`FUTURES|${sym}`] = q;
+        m[sym] = q;
+      } else if (ns === 'GLOB') {
+        m[`GLOBALFUTURES|${sym}`] = q;
+        if (!m[sym]) m[sym] = q;
+      } else if (ns === 'IN') {
+        m[`CRYPTO|${sym}`] = q;
+        m[`INDIA|${sym}`] = q;
+        if (!m[sym]) m[sym] = q;
+      } else {
+        m[sym] = q;
+      }
     }
     return m;
   }, [cxLive.ticks]);
@@ -691,8 +736,10 @@ export default memo(function CoinDcxTab() {
             walletINR={(state as unknown as { wallet?: { equityINR?: number } })?.wallet?.equityINR ?? state?.config?.maxOrderINR ?? null}
             livePrices={paperLivePrices}
             onPaperOpened={() => { void refreshPositions(); setPaperDeskTick(x => x + 1); }}
+            onAutoBookChange={() => setPaperDeskTick(x => x + 1)}
             onExecuteLive={(row, lev) => {
               setToast({ ok: true, text: `⚡ Live CoinDCX order placed: ${row.symbol} ${row.side} (${lev}x · 100% Wallet · Full Position Control)` });
+              setPaperDeskTick(x => x + 1);
               void refreshPositions();
               void refresh();
             }}
@@ -703,15 +750,20 @@ export default memo(function CoinDcxTab() {
 
       {/* ============ 01p · PAPER DESK — CRYPTO (v21.23.13) ============ */}
       <div id="cx-paper-desk" className="mt-4">
-        <SectionLabel num="01p" title="Paper Desk — CRYPTO" sub="MTF board ke 🧪 PAPER clicks ab YAHAN dikhenge (USDT/USDC perps + spot INR) · server-managed T1 50% book · trail · SL · 15:10 sqoff sirf INDIA rows pe · Intraday tab me ye rows ab nahi dikhti" />
+        <SectionLabel num="01p" title="Paper Desk — CRYPTO" sub="Actual CoinDCX market Entry & realtime WS LTP · Qty Margin × Leverage (10x/20x/25x/50x) · P&L converted to ₹ (1 USDT = ₹106) · TP1 Full Close" />
         <div className="mt-2.5">
-          <PaperTradePanel desk="CRYPTO" livePrices={paperLivePrices} refreshKey={paperDeskTick} />
+          <PaperTradePanel desk="CRYPTO" livePrices={paperLivePrices} refreshKey={paperDeskTick} onOpenTradesChange={setPaperOpenTrades} />
         </div>
       </div>
 
       {/* ============ 01r · REALTIME SIGNAL RECHECK (v21.26.3 WS ticks + 30s watchdog) ============ */}
       <div id="cx-recheck" className="mt-4">
         <SignalRecheckPanel />
+      </div>
+
+      {/* ============ 01q · LUXALGO QUANT & MCP LAB (v21.55) ============ */}
+      <div id="cx-luxalgo" className="mt-4">
+        <LuxAlgoQuantPanel desk="CRYPTO" />
       </div>
 
       {/* ============ 01b · MORNING BRIEF (PRO) ============ */}

@@ -535,7 +535,7 @@ describe('v21.23.7 S9b — mtfAutoTick entry stamps vol class + t1ClosePct', () 
   it('HIGH-vol (ATR 2.2%) ELITE row → openPaperTrade me t1ClosePct 0.40 + atrPct stamp', async () => {
     __resetMtfAutoForTests({
       config: {
-        enabled: true, executionMode: 'paper', minScore: 75,
+        enabled: true, executionMode: 'paper', minScore: 75, closeAtTp1: false,
         // v21.38.0: this fixture pins the HIGH-vol SIZING stamp (ATR 2.2%).
         // Paper parity would apply the live noise-stop floor (1% SL = 0.45×
         // ATR) and block entry, which is a different contract under test.
@@ -559,14 +559,14 @@ describe('v21.23.7 S10 — deep monitor stamps + live-sync wiring (source pins)'
     expect(LINK_SRC).toContain('b.atrPct = deepEval.atrPct ?? b.atrPct ?? null');
     expect(LINK_SRC).toContain('b.volClass = deepEval.volClass || b.volClass || null');
     expect(LINK_SRC).toContain('b.momentumState = deepEval.momentumState || b.momentumState || null');
-    expect(LINK_SRC).toContain('b.t1ClosePct = deepEval.t1ClosePct || b.t1ClosePct || 0.5');
+    expect(LINK_SRC).toContain('b.t1ClosePct = rowCloseAtTp1 ? 1.0 : (deepEval.t1ClosePct || b.t1ClosePct || 0.5)');
   });
   it('TP1 se pehle vol-class shift → paper engine partial % live-update (guarded)', () => {
     expect(LINK_SRC).toContain('deepEval.tp1Hit !== true && livePaper?.id != null');
     expect(LINK_SRC).toContain('paper.updatePaperTradeT1ClosePct(livePaper.id, deepEval.t1ClosePct)');
   });
   it('entry-stamp: vol class + t1ClosePct open path me', () => {
-    expect(LINK_SRC).toContain('t1ClosePct: entryT1ClosePct');
+    expect(LINK_SRC).toContain('t1ClosePct: cfg.closeAtTp1 !== false ? 1.0 : entryT1ClosePct');
     expect(LINK_SRC).toContain('const entryVolClass = entryAtrPct != null ? classifyVolatility(entryAtrPct)');
     expect(LINK_SRC).toContain('volClass: entryVolClass');
   });
