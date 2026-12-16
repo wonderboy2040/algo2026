@@ -93,6 +93,39 @@ const INDIA_TTL_MS = { '1m': 60_000, '5m': 90_000, '15m': 120_000, '1h': 300_000
 const _indiaCache = new Map();
 const INDIA_CACHE_MAX = 96;
 
+const GLOBAL_US_TTL_MS = { '5m': 60_000, '15m': 90_000, '1h': 180_000, '4h': 180_000, '1d': 600_000 };
+const _globalUsCache = new Map();
+
+async function _globalUsCandles(symbol, tf) {
+  const sym = String(symbol || '').toUpperCase().replace(/^GLOB_/, '').trim();
+  if (!sym) return null;
+  const cacheKey = `us:${sym}:${tf}`;
+  const hit = _globalUsCache.get(cacheKey);
+  const ttl = GLOBAL_US_TTL_MS[tf] || 90_000;
+  if (hit && Date.now() - hit.at < (hit.payload == null ? 30_000 : ttl)) {
+    return hit.payload;
+  }
+  const yfSym = sym === 'SPACEX' ? 'SPY' : sym;
+  let candles = null;
+  if (tf === '4h') {
+    const h1 = await _globalUsCandles(sym, '1h');
+    candles = h1 ? _resample(h1, 240) : null;
+  } else {
+    const cfg = tf === '5m' ? ['5m', '5d']
+      : tf === '15m' ? ['15m', '5d']
+        : tf === '1h' ? ['1h', '1mo']
+          : ['1d', '6mo'];
+    candles = await _yahooCandles(yfSym, cfg[0], cfg[1], 3500);
+  }
+  _globalUsCache.set(cacheKey, { at: Date.now(), payload: candles });
+  while (_globalUsCache.size > 64) {
+    const k = _globalUsCache.keys().next().value;
+    if (k === undefined) break;
+    _globalUsCache.delete(k);
+  }
+  return candles;
+}
+
 async function _indiaCandles(symbol, tf, market = 'INDIA') {
   const sym = String(symbol || '').toUpperCase().replace(/\.NS$/, '').replace(/\.BO$/, '');
   if (!sym) return null;
@@ -162,12 +195,12 @@ function _mtfVoteV2Enabled() {
 // ------------------------------------------------------------
 // Candle sources
 // ------------------------------------------------------------
-async function _yahooCandles(yh, interval, range) {
+async function _yahooCandles(yh, interval, range, timeoutMs = 8000) {
   try {
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yh)}?interval=${interval}&range=${range}`;
     const r = await fetch(url, {
       headers: { 'User-Agent': 'Mozilla/5.0 (WealthAI mtf6)' },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!r.ok) return null;
     const j = await r.json();
@@ -260,12 +293,11 @@ async function _candlesFor(symbol, market, tf) {
     }
 
     if (market === 'GLOBALFUTURES') {
-      // US equity perps — futures candle chain
+      // US equity perps — futures candle chain, else direct Yahoo US candles (never India NSE MCP)
       const sym = String(symbol || '').toUpperCase().replace(/^GLOB_/, '');
       const fc = await fetchFuturesCandles(futuresPairFor(sym), FUT_TF_RES[tf] || '60', 240).catch(() => null);
       if (Array.isArray(fc) && fc.length >= 30) return cxFutOverlayCandles(sym, tf, fc);
-      // Yahoo equity series for GLOBALFUTURES indices (^NDX, etc.)
-      return await _indiaCandles(sym, tf, 'GLOBALFUTURES');
+      return await _globalUsCandles(sym, tf);
     }
 
     // v21.37.0: INDIA — NSE MCP + Groww stream (Yahoo COMPLETELY removed)

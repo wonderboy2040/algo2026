@@ -424,7 +424,7 @@ const StrongTradeCard = memo(function StrongTradeCard({
 
       {/* Institutional Gate Checklist */}
       <div className="flex flex-wrap gap-1.5">
-        <GatePill ok={card.gates.chainFresh} label={card.gates.chainFresh ? 'Live Chain Fresh' : `Model/Stale (${card.source})`} />
+        <GatePill ok={card.gates.chainFresh} label={card.tickSource === 'angel-ws' ? 'Angel WS Live' : card.gates.chainFresh ? 'Live Chain Fresh' : `Model/Stale (${card.source})`} />
         <GatePill ok={card.gates.dualTrendAligned !== false && card.gates.smcNotOpposed} label={card.trendVerdict || card.marketLabTrigger || '5m/15m Trend'} detail={(card.marketLabReasons || []).join(' · ')} />
         <GatePill ok={card.gates.nonChopRegime !== false} label={card.gates.nonChopRegime !== false ? 'Trending Regime' : 'Choppy Filter'} />
         <GatePill ok={card.gates.strategyAligned !== false} label={card.gates.strategyAligned !== false ? '25-Strat Fit' : 'Strat Diverge'} />
@@ -566,7 +566,18 @@ export function NseFnoTab() {
         const d = JSON.parse(ev.data) as { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus };
         setSseConnected(true);
         if (d.angel) setAngelStatus(d.angel);
-        if (d.ticks) setLiveTicks(prev => ({ ...prev, ...d.ticks }));
+        if (d.ticks) {
+          setLiveTicks(prev => {
+            const next = { ...prev };
+            for (const [k, v] of Object.entries(d.ticks || {})) {
+              next[k] = v;
+              if (v.underlying && v.expiry && v.strike && v.optType) {
+                next[`${v.underlying}|${v.expiry}|${Math.round(v.strike)}|${v.optType}`] = v;
+              }
+            }
+            return next;
+          });
+        }
       } catch { /* ignore */ }
     };
 

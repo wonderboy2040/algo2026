@@ -19,6 +19,7 @@ import { setTick } from '../liveFeed.js';
 import { istDayKey, istMinutes } from '../intraday/time.js';
 
 const CREDS_FILE = 'mcp-angelone.json';
+const SCRIP_CACHE_FILE = 'angel-scrips-cache.json';
 const SCRIP_URL = 'https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json';
 const LOGIN_URL = 'https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword';
 const API_BASE = 'https://apiconnect.angelone.in';
@@ -429,20 +430,62 @@ export function parseAngelScripMaster(records) {
   return { fnoByKey, fnoBySymbol, fnoByToken, fnoContracts, equityBySymbol, equityByToken };
 }
 
+function buildScripIndexes(fnoContracts = [], equityList = []) {
+  const fnoByKey = Object.create(null);
+  const fnoBySymbol = Object.create(null);
+  const fnoByToken = Object.create(null);
+  for (const contract of fnoContracts) {
+    if (!contract?.tradingSymbol) continue;
+    const k = makeFnoKey(contract.underlying, contract.expiry, contract.strike, contract.optType);
+    if (!fnoByKey[k]) fnoByKey[k] = contract;
+    fnoBySymbol[contract.tradingSymbol] = contract;
+    fnoByToken[`${contract.exchangeType}:${contract.token}`] = contract;
+  }
+  const equityBySymbol = Object.create(null);
+  const equityByToken = Object.create(null);
+  for (const eq of equityList) {
+    if (!eq?.symbol) continue;
+    if (!equityBySymbol[eq.symbol]) equityBySymbol[eq.symbol] = eq;
+    if (eq.token) equityByToken[eq.token] = eq;
+  }
+  return { fnoByKey, fnoBySymbol, fnoByToken, fnoContracts, equityBySymbol, equityByToken };
+}
+
 let _scrips = { data: null, updatedAt: 0, loading: null };
 
 export async function loadAngelScripMaster(force = false) {
   const now = Date.now();
   if (!force && _scrips.data && now - _scrips.updatedAt < 20 * 3600_000) return _scrips.data;
+  if (!force && !_scrips.data && process.env.VITEST !== 'true') {
+    const disk = loadJSON(SCRIP_CACHE_FILE, null);
+    if (disk && Array.isArray(disk.fnoContracts) && disk.fnoContracts.length > 0 && now - Number(disk.updatedAt || 0) < 20 * 3600_000) {
+      const rebuilt = buildScripIndexes(disk.fnoContracts, disk.equityList || []);
+      _scrips = { data: rebuilt, updatedAt: Number(disk.updatedAt) || now, loading: null };
+      return _scrips.data;
+    }
+  }
   if (_scrips.loading) return _scrips.loading;
   _scrips.loading = (async () => {
     try {
-      const r = await fetch(SCRIP_URL, { signal: AbortSignal.timeout(90_000) });
+      const r = await fetch(SCRIP_URL, {
+        headers: { 'Accept-Encoding': 'gzip, deflate' },
+        signal: AbortSignal.timeout(90_000),
+      });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const json = await r.json();
       const parsed = parseAngelScripMaster(json);
       if (parsed.fnoContracts.length > 0 || Object.keys(parsed.equityBySymbol).length > 0) {
-        _scrips = { data: parsed, updatedAt: Date.now(), loading: null };
+        const ts = Date.now();
+        _scrips = { data: parsed, updatedAt: ts, loading: null };
+        if (process.env.VITEST !== 'true') {
+          try {
+            saveJSON(SCRIP_CACHE_FILE, {
+              updatedAt: ts,
+              fnoContracts: parsed.fnoContracts,
+              equityList: Object.values(parsed.equityBySymbol || {}),
+            });
+          } catch { /* non-fatal cache save */ }
+        }
       }
     } catch { /* retain cached scrip master if download blips */ }
     _scrips.loading = null;
@@ -497,14 +540,34 @@ export async function getAngelWeeklyOptionContracts(underlying, expiry, spot, st
   const m = await loadAngelScripMaster();
   const u = String(underlying || '').toUpperCase();
   const exp = normAngelExpiry(expiry) || String(expiry || '').trim();
-  if (!u || !exp || !(spot > 0)) return [];
+  if (!u || !(spot > 0)) return [];
   const step = u === 'SENSEX' ? 100 : 50;
   const atm = Math.round(spot / step) * step;
   const lo = atm - strikesEachSide * step;
   const hi = atm + strikesEachSide * step;
-  return (m.fnoContracts || []).filter(c =>
-    c.underlying === u && c.expiry === exp && c.strike >= lo && c.strike <= hi,
-  );
+  const allForUnderlying = (m.fnoContracts || []).filter(c => c.underlying === u && c.strike >= lo && c.strike <= hi);
+  if (exp) {
+    const exact = allForUnderlying.filter(c => c.expiry === exp);
+    if (exact.length > 0) return exact;
+  }
+  const today = istDayKey();
+  const futureExpiries = [...new Set(allForUnderlying.map(c => c.expiry).filter(e => e && e >= today))].sort();
+  if (futureExpiries.length === 0) return [];
+  let chosenExp = futureExpiries[0];
+  if (exp) {
+    const targetMs = Date.parse(`${exp}T00:00:00Z`);
+    if (Number.isFinite(targetMs)) {
+      let bestDiff = Infinity;
+      for (const cand of futureExpiries) {
+        const diff = Math.abs(Date.parse(`${cand}T00:00:00Z`) - targetMs) / 86_400_000;
+        if (diff <= 5 && diff < bestDiff) {
+          bestDiff = diff;
+          chosenExp = cand;
+        }
+      }
+    }
+  }
+  return allForUnderlying.filter(c => c.expiry === chosenExp);
 }
 
 export function angelScripMasterStatus() {
@@ -1007,7 +1070,34 @@ export function getAngelContractTick({ underlying, expiry, strike, optType, trad
     if (bySym) return bySym;
   }
   if (underlying && expiry && strike && optType) {
-    return getAngelTick(makeFnoKey(underlying, expiry, strike, optType), maxAgeMs);
+    const exact = getAngelTick(makeFnoKey(underlying, expiry, strike, optType), maxAgeMs);
+    if (exact) return exact;
+  }
+  const u = String(underlying || '').trim().toUpperCase();
+  const ot = String(optType || '').trim().toUpperCase();
+  const str = Math.round(Number(strike));
+  if (u && (ot === 'CE' || ot === 'PE') && Number.isFinite(str) && str > 0) {
+    const targetMs = expiry ? Date.parse(`${normAngelExpiry(expiry) || expiry}T00:00:00Z`) : NaN;
+    const now = Date.now();
+    let best = null;
+    let bestDiff = Infinity;
+    for (const v of _hub.values()) {
+      if (!v || v.kind !== 'OPTIDX') continue;
+      if (String(v.underlying || '').toUpperCase() !== u) continue;
+      if (String(v.optType || '').toUpperCase() !== ot) continue;
+      if (Math.round(Number(v.strike)) !== str) continue;
+      if (maxAgeMs > 0 && now - v.receivedAt > maxAgeMs) continue;
+      if (Number.isFinite(targetMs) && v.expiry) {
+        const diff = Math.abs(Date.parse(`${v.expiry}T00:00:00Z`) - targetMs) / 86_400_000;
+        if (diff <= 5 && diff < bestDiff) {
+          bestDiff = diff;
+          best = v;
+        }
+      } else if (!best || v.receivedAt > best.receivedAt) {
+        best = v;
+      }
+    }
+    if (best) return best;
   }
   return null;
 }
@@ -1159,6 +1249,17 @@ function scheduleReconnect() {
 export function startAngelFeed() {
   _feedStop = false;
   seedDefaultTokens();
+  // Hydrate disk-cached ScripMaster immediately (<30ms); defer 40MB CDN refresh
+  // 15s on cold boot so initial NSE F&O and Crypto board scans get clean bandwidth.
+  if (process.env.VITEST !== 'true' && !_scrips.data) {
+    const disk = loadJSON(SCRIP_CACHE_FILE, null);
+    if (disk && Array.isArray(disk.fnoContracts) && disk.fnoContracts.length > 0 && Date.now() - Number(disk.updatedAt || 0) < 20 * 3600_000) {
+      _scrips = { data: buildScripIndexes(disk.fnoContracts, disk.equityList || []), updatedAt: Number(disk.updatedAt), loading: null };
+    } else {
+      const t = setTimeout(() => { loadAngelScripMaster().catch(() => {}); }, 15_000);
+      if (typeof t.unref === 'function') t.unref();
+    }
+  }
   if (!angelFeedEnabled()) {
     _status.state = 'free';
     return;

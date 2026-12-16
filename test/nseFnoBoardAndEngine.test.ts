@@ -576,4 +576,55 @@ describe('v21.54 NSE F&O — Real-Time Trend-Follow Engine & Signal Synthesis', 
       vi.useRealTimers();
     }
   });
+
+  it('unlocks liveChain/chainFresh on BS-model fallback when Angel WS contract ticks are live, and synthesizes non-empty Watch cards in sideways/chop', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-15T07:03:00Z'));
+      const bullMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+      const chopMl = computeMarketLabIndex('NIFTY', buildSidewaysChop5mCandles(), [], 24750);
+      const modelDesk = {
+        ok: true,
+        source: 'angel-ws-chain',
+        venue: 'NSE',
+        expiry: '2026-12-15',
+        lotSize: 75,
+        spot: 24965,
+        rows: [
+          { strike: 24900, callLTP: 158, putLTP: 72, callIV: 13.4, putIV: 13.8 },
+          { strike: 24950, callLTP: 118, putLTP: 95, callIV: 13.5, putIV: 14.0 },
+          { strike: 25000, callLTP: 84, putLTP: 132, callIV: 13.6, putIV: 14.2 },
+        ],
+      };
+
+      // Inject live Angel WS ticks on NIFTY CE contracts
+      const now = Date.now();
+      _angelTicks.set('NIFTY|2026-12-15|24900|CE', { ltp: 161.2, receivedAt: now, tradingSymbol: 'NIFTY15DEC2624900CE', token: '51101' } as any);
+      _angelTicks.set('NIFTY|2026-12-15|24950|CE', { ltp: 121.5, receivedAt: now, tradingSymbol: 'NIFTY15DEC2624950CE', token: '51102' } as any);
+      _angelTicks.set('NIFTY|2026-12-15|25000|CE', { ltp: 86.0, receivedAt: now, tradingSymbol: 'NIFTY15DEC2625000CE', token: '51103' } as any);
+
+      const cards = synthesizeTrendOptionCards('NIFTY', modelDesk, bullMl, 24965);
+      expect(cards.length).toBe(3);
+      expect(cards.every(c => c.liveChain === true && c.chainFresh === true && c.tickSource === 'angel-ws')).toBe(true);
+      const scored = cards.map(c => scoreFnoBoardCandidate(c, bullMl, { sessionOpen: true, istMin: 615 }));
+      expect(scored.some(s => s.strongBoardQualified === true && (s.tier === 'STRONG' || s.tier === 'ELITE'))).toBe(true);
+
+      // Sideways chop with allowNeutralWatch returns Watch cards (never blank) while keeping strongBoardQualified false
+      const watchCards = synthesizeTrendOptionCards('NIFTY', { ...modelDesk, spot: 24750, rows: [{ strike: 24750, callLTP: 95, putLTP: 92, callIV: 13.5, putIV: 13.5 }] }, chopMl, 24750, { allowNeutralWatch: true });
+      expect(watchCards.length).toBe(2);
+      expect(watchCards.every(c => c.tradeable === false && c.origin === 'angel-watch')).toBe(true);
+      const watchScored = watchCards.map(c => scoreFnoBoardCandidate(c, chopMl, { sessionOpen: true, istMin: 615 }));
+      expect(watchScored.every(w => w.strongBoardQualified === false)).toBe(true);
+
+      // Holiday-shifted +/-3d expiry lookup in getAngelWeeklyOptionContracts
+      __setAngelScripsForTests([
+        { underlying: 'NIFTY', tradingSymbol: 'NIFTY16DEC2624950CE', token: '51200', exchange: 'NFO', expiry: '2026-12-16', strike: 24950, optType: 'CE', lotSize: 75, tickSize: 0.05 },
+      ]);
+      const shifted = await (await import('../server/ai/angelOne.js')).getAngelWeeklyOptionContracts('NIFTY', '2026-12-15', 24965, 2);
+      expect(shifted.length).toBe(1);
+    } finally {
+      _angelTicks.clear();
+      vi.useRealTimers();
+    }
+  });
 });

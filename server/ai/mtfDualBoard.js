@@ -1420,11 +1420,12 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
       priceSrc = 'custom-candles';
       if (!ctxCandles && !trigCandles) ccy = null;
     } else if (isUsdtPerp) {
+      const fetchStart = Date.now();
       let [c, t] = await Promise.all([
         rawTfCandlesUsdt(sym, mode.contextTf, { fx }).catch(() => null),
         rawTfCandlesUsdt(sym, mode.triggerTf, { fx }).catch(() => null),
       ]);
-      if (!c?.candles || !t?.candles) {
+      if ((!c?.candles || !t?.candles) && Date.now() - fetchStart < 2_500) {
         await new Promise(r => setTimeout(r, 250));
         [c, t] = await Promise.all([
           c?.candles ? c : rawTfCandlesUsdt(sym, mode.contextTf, { fx }).catch(() => null),
@@ -1923,11 +1924,11 @@ const SIDEABLE = new Set(['LONG', 'SHORT']);
 // the 6-row display. The default (env unset) returns 19 — exactly the old
 // `slice(0,20)` behavior on the 19-symbol list — so P3 is a true no-op
 // unless the knob is raised to pull in the appended liquid perps.
-function _candidateUniverseSize(mkt) {
+function _candidateUniverseSize(mkt, includeExtended = false) {
   if (mkt === 'CRYPTO' || mkt === 'FUTURES') {
     const raw = Number(process.env.MTF_BOARD_CRYPTO_UNIVERSE);
     if (Number.isFinite(raw) && raw >= 18) return Math.min(52, Math.floor(raw));
-    return 50;
+    return includeExtended ? 50 : 24;
   }
   return 20;
 }
@@ -2117,7 +2118,7 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   // (more top-6 candidates + more auto-link rows) while the display top-6 is
   // unchanged. MTF_BOARD_CRYPTO_UNIVERSE: default 18, clamped 18–50. Other
   // markets keep their fixed pool (20).
-  const targetPool = candidates.slice(0, _candidateUniverseSize(mkt));
+  const targetPool = candidates.slice(0, _candidateUniverseSize(mkt, includeExtended));
 
   // v21.22.0 ULTRA-FAST 24x7 DIRECT LIVE TICK OVERLAY: fetch real-time CoinDCX Futures prices
   // once per board scan and stamp each symbol's live price into the latest candle.
@@ -2164,21 +2165,37 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     : null;
 
   const rows = [];
-  const CONCURRENCY = 4;
+  const CONCURRENCY = 6;
   const queue = [...targetPool];
+  const poolDeadline = typeof candlesFor === 'function' ? Infinity : Date.now() + 12_000;
   const worker = async () => {
     while (queue.length) {
+      if (Date.now() > poolDeadline) break;
       const sig = queue.shift();
       if (!sig) return;
       const symUp = String(sig.symbol || '').toUpperCase();
       try {
-        const row = await buildDualRow({
+        const buildP = buildDualRow({
           symbol: symUp, market: mkt, boardSig: sig, modeId, holdMin: hold,
           snap: null, fx, liveLtp: livePriceBySym.get(symUp) ?? null, candlesFor,
           perpIntel: perpMap?.get(symUp) ?? null,
           _ledgerRows: sharedLedgerRows,
           _condStatsCache: sharedCondStatsCache,
         });
+        const remainMs = typeof candlesFor === 'function' ? 30_000 : Math.max(1_500, Math.min(4_500, poolDeadline - Date.now()));
+        const row = typeof candlesFor === 'function'
+          ? await buildP
+          : await Promise.race([
+              buildP,
+              new Promise(resolve => {
+                const t = setTimeout(() => resolve({
+                  ok: false, symbol: symUp, market: mkt, mode: modeId, error: 'candle fetch timeout (>4.5s)',
+                  superScore: null, tier: 'NEUTRAL', side: null, autoEligible: false, autoBlockers: ['candle fetch timeout'],
+                  contextTf: mode0.contextTf, triggerTf: mode0.triggerTf, holdMin: hold, asOf: Date.now(),
+                }), remainMs);
+                if (typeof t.unref === 'function') t.unref();
+              }),
+            ]);
         rows.push(row);
       } catch (e) {
         rows.push({
@@ -2208,22 +2225,22 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
       }).catch(() => null);
     }));
     if (typeof candlesFor !== 'function') await yieldMacrotask();
-    equitySimRowsRaw = [];
-    for (const sym of ['NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMD']) {
-      const existing = rows.find(r => r?.symbol === sym && r?.ok);
-      if (existing) {
-        equitySimRowsRaw.push(existing);
-      } else {
-        const eqRow = await buildDualRow({
+    equitySimRowsRaw = await Promise.race([
+      Promise.all(['NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMD'].map(sym => {
+        const existing = rows.find(r => r?.symbol === sym && r?.ok);
+        if (existing) return Promise.resolve(existing);
+        return buildDualRow({
           symbol: sym, market: 'GLOBALFUTURES', boardSig: bySym.get(sym) || null,
           modeId, holdMin: hold, snap: null, fx, liveLtp: null, candlesFor,
           _ledgerRows: sharedLedgerRows,
           _condStatsCache: sharedCondStatsCache,
         }).catch(() => null);
-        equitySimRowsRaw.push(eqRow);
-        if (typeof candlesFor !== 'function') await yieldMacrotask();
-      }
-    }
+      })),
+      new Promise(resolve => {
+        const t = setTimeout(() => resolve([]), typeof candlesFor === 'function' ? 30_000 : 2_500);
+        if (typeof t.unref === 'function') t.unref();
+      }),
+    ]);
   }
   // v21.36.9 [METALS-ONLY VISIBILITY]: `metalsRows` keeps the legacy UI
   // contract (WATCH+ / directionVerified rows only). The auto engine's

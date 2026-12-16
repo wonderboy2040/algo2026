@@ -21,6 +21,7 @@
 import {
   getOptionSignalsView,
   getOptionsDesk,
+  buildSyntheticChain,
   daysToExpiry,
   expiryLabel,
   nextWeeklyExpiryFor,
@@ -798,10 +799,12 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
  * Ensures accurate NIFTY & SENSEX CE/PE signals always populate from 5m/15m SuperTrend,
  * ADX, EMA Stack, SMC, and 25-Strategy Ensemble even when slow macro deep consensus is FLAT!
  */
-export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = null) {
+export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = null, opts = {}) {
+  const allowNeutralWatch = opts?.allowNeutralWatch === true;
   const tf = marketLab?.trendFollow;
   const dir = tf?.dir || 0;
-  if (!desk?.ok || dir === 0) return [];
+  if (!desk?.ok) return [];
+  if (dir === 0 && !allowNeutralWatch) return [];
   const spot = Number(liveSpot) > 0 ? Number(liveSpot) : Number(desk.spot);
   if (!(spot > 0) || !Array.isArray(desk.rows) || desk.rows.length === 0) return [];
 
@@ -813,68 +816,85 @@ export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = n
   }
   if (!(T > 0)) return [];
 
-  const type = dir === 1 ? 'CE' : 'PE';
-  const side = dir === 1 ? 'LONG' : 'SHORT';
+  const netScore = Number(tf?.netScore) || 0;
   const rows = desk.rows;
   const lotSize = Number(desk.lotSize) > 0 ? Math.floor(Number(desk.lotSize)) : (LOT_SIZES[symbol] || 1);
   const step = STRIKE_STEPS[symbol] || 50;
-
   const atm = rows.reduce((best, r) => (Math.abs(r.strike - spot) < Math.abs(best.strike - spot) ? r : best), rows[0]);
   const byStrike = (k) => rows.find(r => Math.round(r.strike) === Math.round(k));
-  const otmDir = dir === 1 ? 1 : -1;
+
+  const legs = dir !== 0
+    ? [
+        { row: atm, bias: 'ATM', legType: dir === 1 ? 'CE' : 'PE', legDir: dir },
+        { row: byStrike(atm.strike - (dir === 1 ? 1 : -1) * step), bias: 'ITM', legType: dir === 1 ? 'CE' : 'PE', legDir: dir },
+        { row: byStrike(atm.strike + (dir === 1 ? 1 : -1) * step), bias: 'OTM', legType: dir === 1 ? 'CE' : 'PE', legDir: dir },
+      ]
+    : (netScore >= 0
+      ? [
+          { row: atm, bias: 'ATM WATCH', legType: 'CE', legDir: 1 },
+          { row: atm, bias: 'ATM WATCH', legType: 'PE', legDir: -1 },
+        ]
+      : [
+          { row: atm, bias: 'ATM WATCH', legType: 'PE', legDir: -1 },
+          { row: atm, bias: 'ATM WATCH', legType: 'CE', legDir: 1 },
+        ]);
 
   const cands = [];
-  const push = (row, bias) => {
-    if (!row) return;
-    const rawLtp = type === 'CE' ? row.callLTP : row.putLTP;
+  for (const leg of legs) {
+    if (!leg.row) continue;
+    const rawLtp = leg.legType === 'CE' ? leg.row.callLTP : leg.row.putLTP;
     const ws = angelFeedEnabled()
-      ? getAngelContractTick({ underlying: symbol, expiry, strike: row.strike, optType: type }, 60_000)
+      ? getAngelContractTick({ underlying: symbol, expiry, strike: leg.row.strike, optType: leg.legType }, 60_000)
       : null;
     const ltp = Number(ws?.ltp) > 0 ? Number(ws.ltp) : Number(rawLtp);
-    if (!(ltp >= 2.0)) return;
-    cands.push({ row, bias, strike: row.strike, ltp, ws });
-  };
-  push(atm, 'ATM');
-  push(byStrike(atm.strike - otmDir * step), 'ITM');
-  push(byStrike(atm.strike + otmDir * step), 'OTM');
+    if (!(ltp >= 2.0)) continue;
+    cands.push({ row: leg.row, bias: leg.bias, strike: leg.row.strike, type: leg.legType, side: leg.legType === 'CE' ? 'LONG' : 'SHORT', legDir: leg.legDir, ltp, ws });
+  }
   if (cands.length === 0) return [];
 
-  // Structural spot geometry anchored on 5m ATR & SuperTrend line
-  const atr5 = Number(marketLab?.indicators?.atr5m) > 0 ? Number(marketLab.indicators.atr5m) : spot * 0.0022;
-  const stLine = Number(marketLab?.indicators?.superTrend5m?.line);
-  const rawStDist = Number.isFinite(stLine) && stLine > 0 && ((dir === 1 && stLine < spot) || (dir === -1 && stLine > spot))
-    ? Math.abs(spot - stLine)
-    : atr5 * 1.4;
-  const slSpotDist = Math.max(atr5 * 0.8, Math.min(atr5 * 2.4, rawStDist));
-  const spotStopLoss = dir === 1 ? spot - slSpotDist : spot + slSpotDist;
-  const spotT1 = dir === 1 ? spot + slSpotDist * 1.35 : spot - slSpotDist * 1.35;
-  const spotT2 = dir === 1 ? spot + slSpotDist * 2.25 : spot - slSpotDist * 2.25;
-
-  const liveChain = desk.source === 'nse' || desk.source === 'bse';
+  const deskLiveChain = desk.source === 'nse' || desk.source === 'bse';
   const ageFromFetched = Number.isFinite(Number(desk.chainFetchedAt)) ? Math.max(0, Date.now() - Number(desk.chainFetchedAt)) : null;
-  const chainAgeMs = liveChain
+  const chainAgeMs = deskLiveChain
     ? (Number.isFinite(Number(desk.chainAgeMs)) ? Math.max(0, Number(desk.chainAgeMs), ageFromFetched ?? 0) : ageFromFetched)
     : null;
-  const freshness = !liveChain ? 'model' : chainAgeMs == null ? 'live-untimed' : chainAgeMs <= 45_000 ? 'live' : chainAgeMs <= 300_000 ? 'recent' : 'stale';
-  const chainFresh = freshness === 'live';
-  const scoreCap = freshness === 'live' ? 100 : freshness === 'recent' ? 79 : MODEL_CHAIN_SCORE_CAP;
-  const confluence = chainConfluence(desk, side);
+  const deskFreshness = !deskLiveChain ? 'model' : chainAgeMs == null ? 'live-untimed' : chainAgeMs <= 45_000 ? 'live' : chainAgeMs <= 300_000 ? 'recent' : 'stale';
   const venue = desk.venue || (symbol === 'SENSEX' ? 'BSE' : 'NSE');
   const dte = daysToExpiry(expiry);
   const expLbl = expiryLabel(expiry);
 
-  const absNet = Math.abs(tf.netScore || 0);
-  const stratAgree = Number(tf.strategies5m?.agreement ?? tf.strategies15m?.agreement ?? 0.55);
-  const bothSt = marketLab?.indicators?.superTrend5m?.dir === dir && marketLab?.indicators?.superTrend15m?.dir === dir;
-  const confScore = Math.min(95, Math.round(52 + absNet * 0.35 + (bothSt ? 8 : 0) + stratAgree * 12));
+  const absNet = Math.abs(netScore);
+  const stratAgree = Number(tf?.strategies5m?.agreement ?? tf?.strategies15m?.agreement ?? 0.55);
+  const atr5 = Number(marketLab?.indicators?.atr5m) > 0 ? Number(marketLab.indicators.atr5m) : spot * 0.0022;
+  const stLine = Number(marketLab?.indicators?.superTrend5m?.line);
 
-  return cands.map(({ row, bias, strike, ltp, ws }) => {
+  return cands.map(({ row, bias, strike, type, side, legDir, ltp, ws }) => {
+    const rawStDist = Number.isFinite(stLine) && stLine > 0 && ((legDir === 1 && stLine < spot) || (legDir === -1 && stLine > spot))
+      ? Math.abs(spot - stLine)
+      : atr5 * 1.4;
+    const slSpotDist = Math.max(atr5 * 0.8, Math.min(atr5 * 2.4, rawStDist));
+    const spotStopLoss = legDir === 1 ? spot - slSpotDist : spot + slSpotDist;
+    const spotT1 = legDir === 1 ? spot + slSpotDist * 1.35 : spot - slSpotDist * 1.35;
+    const spotT2 = legDir === 1 ? spot + slSpotDist * 2.25 : spot - slSpotDist * 2.25;
+
+    const bothSt = marketLab?.indicators?.superTrend5m?.dir === legDir && marketLab?.indicators?.superTrend15m?.dir === legDir;
+    const confScore = dir === 0
+      ? Math.min(64, Math.round(42 + absNet * 0.5))
+      : Math.min(95, Math.round(52 + absNet * 0.35 + (bothSt ? 8 : 0) + stratAgree * 12));
+
+    const hasAngelOptionWs = !!(angelFeedEnabled() && ws && Number(ws.ltp) > 0);
+    const liveChain = deskLiveChain || hasAngelOptionWs;
+    const freshness = deskFreshness === 'live' ? 'live' : (hasAngelOptionWs ? 'live' : deskFreshness);
+    const chainFresh = freshness === 'live';
+    const scoreCap = dir === 0
+      ? 68
+      : (freshness === 'live' ? 100 : freshness === 'recent' ? 79 : MODEL_CHAIN_SCORE_CAP);
+    const confluence = chainConfluence(desk, side);
+
     const ivPct = (type === 'CE' ? row.callIV : row.putIV) || desk.analytics?.atmIV || 13;
     const sigma = Math.min(IV_CAP, Math.max(IV_FLOOR, ivPct / 100));
     const g = bsGreeks(spot, strike, T, RISK_FREE, sigma, type);
     const entry = roundTick05(ltp);
 
-    // BS delta shift anchored onto actual traded LTP (never disconnects from live quote)
     const bsAtSpot = bsPrice(spot, strike, T, RISK_FREE, sigma, type);
     const bsAtSl = bsPrice(spotStopLoss, strike, T, RISK_FREE, sigma, type);
     const bsAtT1 = bsPrice(spotT1, strike, T, RISK_FREE, sigma, type);
@@ -905,12 +925,15 @@ export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = n
     const deltaFit = g.delta != null ? Math.max(0, 100 - (Math.abs(Math.abs(g.delta) - 0.5) / 0.5) * 100) : 50;
     const rawScore = 0.42 * confScore + 0.18 * (pop ?? 45) + 0.20 * rrScore + 0.20 * deltaFit + (confluence.score || 0);
     const aiScore = Math.max(30, Math.min(scoreCap, Math.round(rawScore)));
-    const tier = aiScore >= 85 ? 'ELITE' : aiScore >= 80 ? 'STRONG' : aiScore >= 65 ? 'ACTION' : 'WATCH';
+    const tier = dir === 0
+      ? (aiScore >= 65 ? 'ACTION' : 'WATCH')
+      : (aiScore >= 85 ? 'ELITE' : aiScore >= 80 ? 'STRONG' : aiScore >= 65 ? 'ACTION' : 'WATCH');
     const name = `${INDEX_NAMES[symbol] || symbol} ${expLbl || expiry} ${strike} ${type}`;
+    const verdictTxt = tf?.verdict || (dir === 0 ? 'SIDEWAYS WATCH' : 'TREND');
 
     return {
       kind: 'option-signal',
-      origin: 'trend-follow',
+      origin: dir === 0 ? 'angel-watch' : 'trend-follow',
       name,
       symbol,
       type,
@@ -933,16 +956,17 @@ export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = n
       rr,
       aiScore,
       tier,
-      strongSignal: chainFresh && !confluence.opposed && (tier === 'ELITE' || tier === 'STRONG'),
-      signalLabel: `${tier} ${type} (${tf.verdict})`,
+      strongSignal: dir !== 0 && chainFresh && !confluence.opposed && (tier === 'ELITE' || tier === 'STRONG'),
+      signalLabel: `${tier} ${type} (${verdictTxt})`,
       venue,
       liveChain,
       chainFresh,
-      chainAgeMs,
+      chainAgeMs: hasAngelOptionWs ? Math.max(0, Date.now() - Number(ws.receivedAt || Date.now())) : chainAgeMs,
       freshness,
       scoreCap: scoreCap < 100 ? scoreCap : null,
       tradingSymbol: ws?.tradingSymbol || null,
       angelToken: ws?.token || null,
+      tickSource: hasAngelOptionWs ? 'angel-ws' : (deskLiveChain ? 'chain-rest' : 'model'),
       chainConfluence: {
         aligned: confluence.aligned,
         opposed: confluence.opposed,
@@ -968,7 +992,7 @@ export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = n
       breakeven: r1(type === 'CE' ? strike + entry : strike - entry),
       expectedMovePct: spot > 0 ? r1((Math.abs(spotT1 - spot) / spot) * 100) : null,
       strikeBias: bias,
-      trendTag: dir === 1 ? `▲ ${tf.verdict}` : `▼ ${tf.verdict}`,
+      trendTag: legDir === 1 ? `▲ ${verdictTxt}` : `▼ ${verdictTxt}`,
       exitPlan: {
         t1: target1,
         t1Note: 'book 50% · SL → breakeven',
@@ -983,11 +1007,13 @@ export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = n
         grade: tier,
         agreement: r2(stratAgree),
       },
-      tradeable: tier !== 'WATCH',
+      tradeable: dir !== 0 && tier !== 'WATCH',
       basis: { target: 'supertrend-atr->bs-delta', stopLoss: 'supertrend-atr->bs-delta' },
       indexLevels: { spot: r2(spot), target1: r2(spotT1), stopLoss: r2(spotStopLoss) },
-      source: desk.source,
-      note: `Real-time 5m/15m ${tf.verdict} (${marketLab.triggerName}) · SuperTrend SL ₹${r2(spotStopLoss)} -> Target ₹${r2(spotT2)}.`,
+      source: hasAngelOptionWs && !deskLiveChain ? 'angel-ws' : desk.source,
+      note: dir === 0
+        ? `Live ATM ${type} Watch (${verdictTxt} · Net ${netScore >= 0 ? '+' : ''}${netScore}) — breakout + direction confirmation pending.`
+        : `Real-time 5m/15m ${verdictTxt} (${marketLab?.triggerName || 'Setup'}) · SuperTrend SL ₹${r2(spotStopLoss)} -> Target ₹${r2(spotT2)}.`,
     };
   });
 }
@@ -1175,11 +1201,14 @@ function applyLiveAngelOverlay(payload) {
       return {
         ...c,
         ltp: ct.ltp,
+        liveChain: true,
+        chainFresh: true,
         tickSource: 'angel-ws',
         tickAgeMs: Math.max(0, Date.now() - ct.receivedAt),
         tradingSymbol: ct.tradingSymbol || c.tradingSymbol,
         angelToken: ct.token || c.angelToken,
         angelExchange: c.symbol === 'SENSEX' ? 'BFO' : 'NFO',
+        gates: c.gates ? { ...c.gates, chainFresh: true } : c.gates,
       };
     }
     return {
@@ -1207,6 +1236,16 @@ function _boardCacheTtl() {
   }
 }
 
+function withBoardBudget(promise, ms, fallback = null) {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise).catch(() => fallback), timeout])
+    .finally(() => { if (timer) clearTimeout(timer); });
+}
+
 export async function buildNseFnoBoard(deps, opts = {}) {
   const force = opts?.force === true;
   const now = Date.now();
@@ -1218,13 +1257,13 @@ export async function buildNseFnoBoard(deps, opts = {}) {
   _boardCache.promise = (async () => {
     try {
       const [optView, n5, s5, n15, s15, niftyDeskDirect, sensexDeskDirect] = await Promise.all([
-        getOptionSignalsView(deps, NSE_FNO_INDICES).catch(() => null),
-        fetchYahoo5mCandles('NIFTY').catch(() => null),
-        fetchYahoo5mCandles('SENSEX').catch(() => null),
-        fetchYahooIntradayCandles('NIFTY', 'INDIA').catch(() => null),
-        fetchYahooIntradayCandles('SENSEX', 'INDIA').catch(() => null),
-        getOptionsDesk('NIFTY').catch(() => null),
-        getOptionsDesk('SENSEX').catch(() => null),
+        withBoardBudget(getOptionSignalsView(deps, NSE_FNO_INDICES), 3_500, null),
+        withBoardBudget(fetchYahoo5mCandles('NIFTY'), 6_000, null),
+        withBoardBudget(fetchYahoo5mCandles('SENSEX'), 6_000, null),
+        withBoardBudget(fetchYahooIntradayCandles('NIFTY', 'INDIA'), 6_000, null),
+        withBoardBudget(fetchYahooIntradayCandles('SENSEX', 'INDIA'), 6_000, null),
+        withBoardBudget(getOptionsDesk('NIFTY'), 10_000, null),
+        withBoardBudget(getOptionsDesk('SENSEX'), 10_000, null),
       ]);
 
       const deskMap = {
@@ -1240,8 +1279,51 @@ export async function buildNseFnoBoard(deps, opts = {}) {
       const s5Bars = useAngel ? getAngelStitchedBars('SENSEX', 5, s5) : s5;
       const s15Bars = useAngel ? getAngelStitchedBars('SENSEX', 15, s15) : s15;
 
-      const nSpotLive = nSpotTick?.ltp ?? deskMap.NIFTY?.spot;
-      const sSpotLive = sSpotTick?.ltp ?? deskMap.SENSEX?.spot;
+      const nSpotLive = nSpotTick?.ltp ?? deskMap.NIFTY?.spot ?? n5Bars?.at(-1)?.close ?? null;
+      const sSpotLive = sSpotTick?.ltp ?? deskMap.SENSEX?.spot ?? s5Bars?.at(-1)?.close ?? null;
+
+      // Ensure deskMap always has an active contract grid whenever Angel One live spot is available,
+      // even if NSE/BSE/Yahoo HTTP chain/quote requests are dark or offline.
+      for (const sym of NSE_FNO_INDICES) {
+        const sp = sym === 'NIFTY' ? nSpotLive : sSpotLive;
+        if (!deskMap[sym]?.ok && Number(sp) > 0) {
+          const exp = nextWeeklyExpiryFor(sym);
+          const synthChain = buildSyntheticChain(sym, Number(sp), 0.13, exp, 15, 'angel-ws-chain');
+          if (synthChain) {
+            deskMap[sym] = {
+              ok: true,
+              symbol: sym,
+              spot: Number(sp),
+              expiry: exp,
+              lotSize: LOT_SIZES[sym] || 75,
+              venue: sym === 'SENSEX' ? 'BSE' : 'NSE',
+              source: 'angel-ws-chain',
+              liveChain: false,
+              chainFresh: false,
+              rows: synthChain.rows,
+              analytics: null,
+            };
+          }
+        }
+      }
+
+      // Subscribe active weekly contracts to Angel One WS 2.0 BEFORE card synthesis
+      // so live WS option LTPs are immediately available to Strong Trade Board cards.
+      if (useAngel) {
+        await withBoardBudget((async () => {
+          const toWatchPre = [];
+          for (const sym of NSE_FNO_INDICES) {
+            const d = deskMap[sym];
+            const exp = d?.expiry || nextWeeklyExpiryFor(sym);
+            const sp = sym === 'NIFTY' ? nSpotLive : sSpotLive;
+            if (exp && Number(sp) > 0) {
+              const list = await getAngelWeeklyOptionContracts(sym, exp, Number(sp), 6).catch(() => []);
+              toWatchPre.push(...list);
+            }
+          }
+          if (toWatchPre.length > 0) watchAngelOptionContracts(toWatchPre);
+        })(), 2_000, null);
+      }
 
       const marketLabMap = {
         NIFTY: computeMarketLabIndex('NIFTY', n5Bars, n15Bars, nSpotLive, deskMap.NIFTY),
@@ -1253,6 +1335,7 @@ export async function buildNseFnoBoard(deps, opts = {}) {
       const today = istDayKey();
 
       // Merge macro deep consensus cards + live real-time 5m/15m Trend-Follow synthesized cards
+      // (+ live ATM Watch cards when chop/neutral so Strong Trade Board never goes blank while Angel ticks live).
       const baseCards = Array.isArray(optView?.cards) ? optView.cards : [];
       const synthCards = [];
       for (const sym of NSE_FNO_INDICES) {
@@ -1260,19 +1343,23 @@ export async function buildNseFnoBoard(deps, opts = {}) {
         const ml = marketLabMap[sym];
         const sp = sym === 'NIFTY' ? nSpotLive : sSpotLive;
         const tfDir = ml?.trendFollow?.dir || 0;
-        if (tfDir === 0) continue;
-        const wantType = tfDir === 1 ? 'CE' : 'PE';
-        const hasAligned = baseCards.some(c => c.symbol === sym && c.type === wantType);
+        const wantType = tfDir === 1 ? 'CE' : tfDir === -1 ? 'PE' : null;
+        const hasAligned = wantType ? baseCards.some(c => c.symbol === sym && c.type === wantType) : baseCards.some(c => c.symbol === sym);
         if (!hasAligned) {
-          synthCards.push(...synthesizeTrendOptionCards(sym, d, ml, sp));
+          if (tfDir !== 0) {
+            synthCards.push(...synthesizeTrendOptionCards(sym, d, ml, sp));
+          } else if (d?.ok && Number(sp) > 0) {
+            synthCards.push(...synthesizeTrendOptionCards(sym, d, ml, sp, { allowNeutralWatch: true }));
+          }
         }
       }
 
-      // Optional FreeLLMAPI confirm on newly synthesized live-chain cards
-      if (synthCards.length > 0) {
+      // Optional FreeLLMAPI confirm on newly synthesized directional cards
+      const dirSynthCards = synthCards.filter(c => c.origin !== 'angel-watch');
+      if (dirSynthCards.length > 0) {
         try {
           const llmMod = await import('./optionsAiConfirm.js');
-          await llmMod.confirmOptionCards(synthCards);
+          await llmMod.confirmOptionCards(dirSynthCards);
         } catch { /* non-fatal if FreeLLMAPI offline */ }
       }
 
@@ -1286,25 +1373,18 @@ export async function buildNseFnoBoard(deps, opts = {}) {
       }
       const rawCards = [...byContractKey.values()];
 
-      // Subscribe active weekly contracts to Angel One WS 2.0 when connected
-      if (useAngel) {
-        const toWatch = [];
-        for (const sym of NSE_FNO_INDICES) {
-          const d = deskMap[sym];
-          const exp = d?.expiry || nextWeeklyExpiryFor(sym);
-          const sp = sym === 'NIFTY' ? nSpotLive : sSpotLive;
-          if (exp && sp > 0) {
-            const list = await getAngelWeeklyOptionContracts(sym, exp, sp, 6).catch(() => []);
-            toWatch.push(...list);
+      // Ensure any extra resolved contract in rawCards is also WS-subscribed
+      if (useAngel && rawCards.length > 0) {
+        await withBoardBudget((async () => {
+          const extraWatch = [];
+          for (const c of rawCards) {
+            const resolved = await resolveAngelOptionContract({
+              underlying: c.symbol, expiry: c.expiry, strike: c.strike, optType: c.type,
+            }).catch(() => null);
+            if (resolved) extraWatch.push(resolved);
           }
-        }
-        for (const c of rawCards) {
-          const resolved = await resolveAngelOptionContract({
-            underlying: c.symbol, expiry: c.expiry, strike: c.strike, optType: c.type,
-          }).catch(() => null);
-          if (resolved) toWatch.push(resolved);
-        }
-        if (toWatch.length > 0) watchAngelOptionContracts(toWatch);
+          if (extraWatch.length > 0) watchAngelOptionContracts(extraWatch);
+        })(), 1_500, null);
       }
 
       const scored = rawCards.map(c =>

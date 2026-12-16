@@ -132,5 +132,14 @@ describe('Runtime Freeze & MCP Error Regression Suite', () => {
     expect(dualSrc).toContain('yieldMacrotask');
     expect(dualSrc).toContain('_luxAnalyticsMemo');
     expect(routesSrc).toContain('coldWaitMs');
+
+    const mtfSrc = fs.readFileSync(path.resolve('server/ai/mtf.js'), 'utf8');
+    const fnoBoardSrc = fs.readFileSync(path.resolve('server/ai/nseFnoBoard.js'), 'utf8');
+    const angelSrc = fs.readFileSync(path.resolve('server/ai/angelOne.js'), 'utf8');
+
+    expect(mtfSrc).toContain('_globalUsCandles');
+    expect(mtfSrc).not.toContain("return await _indiaCandles(sym, tf, 'GLOBALFUTURES')");
+    expect(fnoBoardSrc).toContain('withBoardBudget');
+    expect(angelSrc).toContain('SCRIP_CACHE_FILE');
   });
 });
