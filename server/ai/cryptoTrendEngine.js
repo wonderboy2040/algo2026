@@ -18,6 +18,7 @@ import {
   macd,
   rsi,
   supertrend,
+  supertrendDirections,
   ttmSqueeze,
   vwap,
 } from './lib/indicators.js';
@@ -77,12 +78,12 @@ function detectFreshStFlip(bars, stNow) {
  */
 function countBarsInStDirection(bars, stDirNow, maxLookback = 24) {
   if (!stDirNow || !Array.isArray(bars) || bars.length < 16) return 0;
+  const dirs = supertrendDirections(bars, 10, 3);
+  if (!dirs) return 0;
   let count = 1;
   const limit = Math.min(maxLookback, bars.length - 14);
   for (let offset = 1; offset < limit; offset++) {
-    const sub = bars.slice(0, bars.length - offset);
-    const stPrev = supertrend(sub, 10, 3);
-    if (stPrev && stPrev.direction === stDirNow) count++;
+    if (dirs[bars.length - 1 - offset] === stDirNow) count++;
     else break;
   }
   return count;

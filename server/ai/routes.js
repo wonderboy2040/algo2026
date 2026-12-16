@@ -452,9 +452,10 @@ export function registerAITradingRoutes(app, deps) {
     // hold the caller longer than the bounded budget.
     const cold = [];
     boards.forEach((b, i) => { if (!b || !Array.isArray(b.signals)) cold.push(i); });
-    if (cold.length > 0) {
+    const coldWaitMs = Number(deps?.coldWaitMs) > 0 ? Number(deps.coldWaitMs) : BOARD_COLD_WAIT_MS;
+    if (cold.length > 0 && coldWaitMs > 0) {
       const fresh = await Promise.all(cold.map(i =>
-        withBoardTimeout(getSignals(scanMarkets[i], deps, {}).catch(() => null), BOARD_COLD_WAIT_MS)
+        withBoardTimeout(getSignals(scanMarkets[i], deps, {}).catch(() => null), coldWaitMs)
       ));
       cold.forEach((boardIdx, k) => { if (fresh[k]) boards[boardIdx] = fresh[k]; });
     }
@@ -1257,7 +1258,10 @@ export function registerAITradingRoutes(app, deps) {
       // v21.25.3 [BOARD-SIGNAL COMPLETENESS]: board must see FUTURES +
       // METALS + GLOBALFUTURES signals; otherwise GOLD/SILVER and EQUITY SIM
       // rows lacked their main-AI ensemble and rendered "NOT READY".
-      const boardSigs = await boardSignalsForDesk(market, deps);
+      const boardDeps = (req.query.fresh === '1' || req.query.fresh === 'true')
+        ? deps
+        : { ...deps, coldWaitMs: 1_500 };
+      const boardSigs = await boardSignalsForDesk(market, boardDeps);
       const out = await getDualMtfBoard({
         market,
         mode: String(req.query.mode || cfg.mode || 'INTRADAY').toUpperCase(),

@@ -574,7 +574,7 @@ router.get('/api/mcp/luxalgo/analytics', async (_req, res) => {
     const [{ loadMtfAutoConfig, mtfAutoStatus }, { getPaperSummary }, { getMtfLedgerSnapshot }] = await Promise.all([
       import('../ai/mtfAutoLink.js'),
       import('../intraday/paperTrading.js'),
-      import('../ai/mtfRowLedgerStore.js'),
+      import('../ai/signalLedger.js'),
     ]);
     const cfg = loadMtfAutoConfig();
     const mtfState = mtfAutoStatus();

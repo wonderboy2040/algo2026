@@ -228,7 +228,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     setBoardBusy(true);
     try {
       const b = await fetchMtfDualBoard(market, debounced);
-      if (reqRef.current === id) { if (b) setBoard(b); }
+      if (reqRef.current === id && b && b.ok !== false) setBoard(b);
     } finally {
       boardInflightRef.current = false;
       if (reqRef.current === id) setBoardBusy(false);
@@ -242,7 +242,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     setBoardBusy(true);
     try {
       const u = await fetchCryptoUniversalBoard({ mode, holdMin, minScore, fresh: true });
-      if (reqRef.current === id) { setUniversalBoard(u); }
+      if (reqRef.current === id && u && u.ok !== false) setUniversalBoard(u);
     } finally {
       boardInflightRef.current = false;
       if (reqRef.current === id) setBoardBusy(false);
@@ -347,7 +347,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   }, [deskFilter, market, loadUniversal]);
   useEffect(() => {
     // v21.23.13 ULTRA-FAST 24x7 DIRECT PRICE FETCHING: poll board every 2s
-    const t = window.setInterval(() => { if (!document.hidden) void loadBoard(); }, 2_000);
+    const t = window.setInterval(() => { if (!document.hidden) void loadBoard(); }, 4_000);
     return () => window.clearInterval(t);
   }, [loadBoard]);
   // v21.37.0 [ENTRY SNIPER HYDRATION]: sniper ON/OFF is server-authoritative
@@ -505,27 +505,13 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     return base;
   }, [deskFilter, sideFilter, rows, autoPoolRows, metalsRows, equitySimRows, universalBoard]);
 
-  // P4 (ultra-fast prices): the 2s poll (declared earlier) is the SAFETY FLOOR.
-  // On top of it we ride the same /api/stream SSE wire the live-price hooks
-  // use — a fresh price tick for the desk's symbols triggers a debounced
-  // re-scan, so the board repaints the moment tape moves instead of up-to-2s
-  // later. The debounce floor is 1000ms (the server board TTL is 2s, so
-  // anything faster just reads the same cached scan). If SSE is down this is
-  // a no-op — the 2s poll keeps the board honest.
+  // P4 (ultra-fast prices): live SSE ticks update `ssePrices` directly in
+  // React (350ms flush) without triggering redundant full-board rebuild storms.
+  // Full dual-TF board refreshes run on the steady poll + explicit refresh/mode changes.
   const sseSymKey = useMemo(() => {
     const syms = (deskFilter === 'METALS' ? metalsRows : deskFilter === 'EQUITY_SIM' ? equitySimRows : [...rows, ...autoPoolRows])
       .map(r => String(r?.symbol || '').toUpperCase()).filter(Boolean);
-    // v21.46.x [CORE-4 ULTRAFAST]: BTC/ETH/XAU/XAG ALWAYS ride the fast SSE
-    // cadence on the crypto desk, even when they re-rank out of the top rows
-    // — a board re-rank must never drop their realtime trend watch (the
-    // "stream keeps going stale" fix). Equity-SIM rows are untouched.
     const core4 = market === 'CRYPTO' ? ['BTC', 'ETH', 'XAU', 'XAG'] : [];
-    // SORT so a re-rank (same set, new order) does not tear down the socket
-    // (the exact churn v18.5 fixed in useCxLivePrices).
-    // v21.46.x CORE-SAFE CUT: the non-core symbols are capped to 24 but the
-    // 4 core symbols are ALWAYS kept — a board cap raised past 24 rows would
-    // otherwise let a core-4 symbol sort into the tail and silently drop off
-    // the fast SSE watch (breaking the "core-4 always realtime" contract).
     const isCore4 = (s: string) => core4.includes(s);
     const nonCore = [...new Set(syms)].filter(s => !isCore4(s)).slice(0, 24);
     return [...new Set([...nonCore, ...core4])].sort().join(',');
@@ -548,16 +534,10 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
 
     let es: EventSource | null = null;
     let disposed = false;
-    let backoffMs = 1_000;
+    let backoffMs = 1_500;
     let backoffTimer: ReturnType<typeof setTimeout> | undefined;
-    // P4: single trailing-edge debounce timer (never re-armed per frame) so a
-    // burst of ticks coalesces into ONE board re-scan ≥1s apart (server TTL
-    // floor). A brand-new tick while a refresh is pending just holds it.
-    let scanTimer: ReturnType<typeof setTimeout> | undefined;
-    let pendingScan = false;
     const tickBuf: Record<string, number> = {};
     let tickFlushTimer: ReturnType<typeof setTimeout> | undefined;
-    const DEBOUNCE_MS = 1_000; // = server board TTL floor
 
     const flushSseTicks = () => {
       tickFlushTimer = undefined;
@@ -573,16 +553,6 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
         }
         return changed ? next : prev;
       });
-    };
-
-    const scheduleScan = () => {
-      if (pendingScan) return; // a refresh is already ≤1s away — don't re-arm
-      pendingScan = true;
-      scanTimer = setTimeout(() => {
-        pendingScan = false;
-        scanTimer = undefined;
-        if (!disposed && !document.hidden) void loadBoard();
-      }, DEBOUNCE_MS);
     };
 
     const ingestEventData = (raw: string) => {
@@ -612,11 +582,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       if (disposed || es) return;
       try {
         es = new EventSource(buildUrl());
-        // ANY live frame (tick / snapshot / status) means tape moved or the
-        // feed confirmed itself — refresh the board, debounced to the TTL floor.
         const onFrame = (ev?: MessageEvent) => {
           if (ev && typeof ev.data === 'string') ingestEventData(ev.data);
-          scheduleScan();
         };
         es.addEventListener('tick', onFrame as EventListener);
         es.addEventListener('snapshot', onFrame as EventListener);
@@ -625,11 +592,11 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
           try { es?.close(); } catch { /* already gone */ }
           es = null;
           if (disposed) return;
-          const wait = backoffMs + Math.floor(Math.random() * 200); // jitter vs. stampede
+          const wait = backoffMs + Math.floor(Math.random() * 200);
           backoffMs = Math.min(5_000, backoffMs * 2);
           backoffTimer = setTimeout(() => { backoffTimer = undefined; connect(); }, wait);
         };
-        es.onopen = () => { backoffMs = 1_000; };
+        es.onopen = () => { backoffMs = 1_500; };
       } catch {
         es = null;
       }
@@ -639,12 +606,11 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     return () => {
       disposed = true;
       if (backoffTimer) clearTimeout(backoffTimer);
-      if (scanTimer) clearTimeout(scanTimer);
       if (tickFlushTimer) clearTimeout(tickFlushTimer);
       try { es?.close(); } catch { /* noop */ }
       es = null;
     };
-  }, [sseSymKey, market, loadBoard]);
+  }, [sseSymKey, market]);
 
   const armed = !!auto?.enabled;
   const paperArmed = Boolean(armed && auto?.executionMode === 'paper');

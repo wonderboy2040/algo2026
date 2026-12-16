@@ -955,6 +955,10 @@ const ROW_TTL_MS = 2_000;    // v21.23.13: 2s ultra-fast 24x7 direct price & can
 const ROW_CACHE_MAX = 200;
 const BOARD_TTL_MS = 2_000;  // board-level cache TTL
 const BOARD_MAX_STALE_MS = 30_000; // v21.47.0: force rebuild if cached board > 30s old
+const _inflightBoards = new Map(); // single-flight coalesce across concurrent board/auto/recheck callers
+const LUX_ANALYTICS_TTL_MS = 30_000;
+let _luxAnalyticsMemo = { at: 0, sig: '', value: null };
+const yieldMacrotask = () => new Promise(resolve => setImmediate(resolve));
 
 // v21.33.0 [PHASE C F9]: BTC reference closes for relative-strength —
 // per context-TF 10s cache (har row par fetch nahi karte). Custom
@@ -1376,7 +1380,7 @@ export function fuseMtfDeepVerdict({ row = null, deep = null } = {}) {
   };
 }
 
-export async function buildDualRow({ symbol, market, boardSig = null, modeId = 'PRIMARY_5M', holdMin = null, snap = null, fx = null, liveLtp = null, candlesFor = null, perpIntel = null }) {
+export async function buildDualRow({ symbol, market, boardSig = null, modeId = 'PRIMARY_5M', holdMin = null, snap = null, fx = null, liveLtp = null, candlesFor = null, perpIntel = null, _ledgerRows = null, _condStatsCache = null }) {
   const mode = PLAN_MODES[String(modeId || 'PRIMARY_5M').toUpperCase()] || PLAN_MODES.PRIMARY_5M;
   const hold = clamp(Number(holdMin) || mode.defaultHoldMin, mode.minHoldMin, mode.maxHoldMin);
   const sym = String(symbol || '').toUpperCase().trim();
@@ -1505,16 +1509,23 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
         worldIndicators: plan?.worldIndicators || null,
       })
     : null;
-  const ledgerSnapRows = (() => {
+  const ledgerSnapRows = _ledgerRows ?? (() => {
     try { return getMtfLedgerSnapshot().rows || []; } catch { return []; }
   })();
   const rowRegime = plan?.ok
     ? classifyRowRegime({ context: plan.context, dir: plan?.side === 'LONG' ? 1 : plan?.side === 'SHORT' ? -1 : 0, trendDir: plan?.context?.dir })
     : null;
+  const edgeLookup = () => {
+    const eKey = `${mkt}:${rowRegime || ''}:${mode.id}:${plan?.side || ''}`;
+    if (_condStatsCache && _condStatsCache.has(eKey)) return _condStatsCache.get(eKey);
+    const val = computeConditionalEdgeStats(ledgerSnapRows, { market: mkt, regime: rowRegime, mode: mode.id, side: plan?.side || null });
+    if (_condStatsCache) _condStatsCache.set(eKey, val);
+    return val;
+  };
   const luxQuant = trendFollow?.luxQuant
     ? {
         ...trendFollow.luxQuant,
-        edge: computeConditionalEdgeStats(ledgerSnapRows, { market: mkt, regime: rowRegime, mode: mode.id, side: plan?.side || null }),
+        edge: edgeLookup(),
       }
     : buildLuxQuantBundle({
         candles5m: Array.isArray(trigCandles) && trigCandles.length >= 25 ? trigCandles : ctxCandles,
@@ -1636,7 +1647,7 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
         if (!plan?.ok || !fuse.side) return null;
         return evaluateAdaptiveTargets({
           plan: { side: fuse.side, entry: plan.plan.entry, stopLoss: plan.plan.stopLoss, t1: plan.plan.t1, t2: plan.plan.t2 },
-          rows: getMtfLedgerSnapshot().rows,
+          rows: _ledgerRows ?? getMtfLedgerSnapshot().rows,
           regime: classifyRowRegime({ context: plan.context, dir: fuse.dir, trendDir: fuse.trendDir }),
           side: fuse.side,
           mode: process.env.ADAPTIVE_TP ?? 'shadow',
@@ -2067,6 +2078,16 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   const staleBound = Math.max(BOARD_TTL_MS, BOARD_MAX_STALE_MS);
   if (hit && !fresh && !force && typeof candlesFor !== 'function' && now - hit.at < staleBound) return { ...hit.payload, cached: true };
 
+  const coalesce = typeof candlesFor !== 'function' && !force;
+  if (coalesce && _inflightBoards.has(key)) return _inflightBoards.get(key);
+
+  const sharedLedgerRows = (() => {
+    try { return getMtfLedgerSnapshot().rows || []; } catch { return []; }
+  })();
+  const sharedCondStatsCache = new Map();
+
+  const runBuild = async () => {
+
   // Build candidate pool: ALWAYS use the core liquid universe symbols
   // (DEFAULT_DUAL_SYMBOLS: BTC, ETH, SOL, DOGE, XRP, BNB, SUI, NEAR, AVAX, LINK, ZRO, WLD, XAU, XAG, etc.)
   // enriched with boardSig metadata (normalizing B-BTC_USDT / BTCINR / BTCUSDT -> BTC).
@@ -2143,7 +2164,7 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     : null;
 
   const rows = [];
-  const CONCURRENCY = 6;
+  const CONCURRENCY = 4;
   const queue = [...targetPool];
   const worker = async () => {
     while (queue.length) {
@@ -2155,6 +2176,8 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
           symbol: symUp, market: mkt, boardSig: sig, modeId, holdMin: hold,
           snap: null, fx, liveLtp: livePriceBySym.get(symUp) ?? null, candlesFor,
           perpIntel: perpMap?.get(symUp) ?? null,
+          _ledgerRows: sharedLedgerRows,
+          _condStatsCache: sharedCondStatsCache,
         });
         rows.push(row);
       } catch (e) {
@@ -2164,41 +2187,43 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
           contextTf: mode0.contextTf, triggerTf: mode0.triggerTf, holdMin: hold, asOf: Date.now(),
         });
       }
+      // Cooperative yield so heavy synchronous indicator passes never freeze Node's WS/SSE event loop
+      if (typeof candlesFor !== 'function' && queue.length > 0) await yieldMacrotask();
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, Math.max(1, targetPool.length)) }, () => worker()));
 
-  // v21.22.0: Build dedicated GOLD & SILVER (XAU/XAG Perps) and EQUITY SIM (US Global) rows
-  // so both Intraday TAB & Crypto TAB MTF Dual-Timeframe Signal Boards always have strong signals for them!
-  // v21.44.2 MARKET SEPARATION: these two cross-desk row-groups are NOT NSE
-  // assets — attaching them to the INDIA board was exactly the "India tab me
-  // US stocks + gold/silver mix" bug. Gate them to the non-India desks. The
-  // auto-lane's metals/equity-sim pools read from the CRYPTO board only
-  // (mtfAutoLink.js: `market === 'CRYPTO' ? [rows, metalsRows, equitySimRows]
-  // : board.rows`), so emptying them on the INDIA board does NOT break live
-  // trading; NSE rows stay NSE-only.
   const attachCrossDeskRows = mkt !== 'INDIA';
   let metalsRowsRaw = [];
   let equitySimRowsRaw = [];
   if (attachCrossDeskRows) {
-    [metalsRowsRaw, equitySimRowsRaw] = await Promise.all([
-      Promise.all(['XAU', 'XAG'].map(sym => {
-        const existing = rows.find(r => r?.symbol === sym && r?.ok);
-        if (existing) return Promise.resolve(existing);
-        return buildDualRow({
-          symbol: sym, market: 'METALS', boardSig: bySym.get(sym) || null,
-          modeId, holdMin: hold, snap: null, fx, liveLtp: livePriceBySym.get(sym) ?? null, candlesFor,
-        }).catch(() => null);
-      })),
-      Promise.all(['NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMD'].map(sym => {
-        const existing = rows.find(r => r?.symbol === sym && r?.ok);
-        if (existing) return Promise.resolve(existing);
-        return buildDualRow({
+    metalsRowsRaw = await Promise.all(['XAU', 'XAG'].map(sym => {
+      const existing = rows.find(r => r?.symbol === sym && r?.ok);
+      if (existing) return Promise.resolve(existing);
+      return buildDualRow({
+        symbol: sym, market: 'METALS', boardSig: bySym.get(sym) || null,
+        modeId, holdMin: hold, snap: null, fx, liveLtp: livePriceBySym.get(sym) ?? null, candlesFor,
+        _ledgerRows: sharedLedgerRows,
+        _condStatsCache: sharedCondStatsCache,
+      }).catch(() => null);
+    }));
+    if (typeof candlesFor !== 'function') await yieldMacrotask();
+    equitySimRowsRaw = [];
+    for (const sym of ['NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMD']) {
+      const existing = rows.find(r => r?.symbol === sym && r?.ok);
+      if (existing) {
+        equitySimRowsRaw.push(existing);
+      } else {
+        const eqRow = await buildDualRow({
           symbol: sym, market: 'GLOBALFUTURES', boardSig: bySym.get(sym) || null,
           modeId, holdMin: hold, snap: null, fx, liveLtp: null, candlesFor,
+          _ledgerRows: sharedLedgerRows,
+          _condStatsCache: sharedCondStatsCache,
         }).catch(() => null);
-      })),
-    ]);
+        equitySimRowsRaw.push(eqRow);
+        if (typeof candlesFor !== 'function') await yieldMacrotask();
+      }
+    }
   }
   // v21.36.9 [METALS-ONLY VISIBILITY]: `metalsRows` keeps the legacy UI
   // contract (WATCH+ / directionVerified rows only). The auto engine's
@@ -2572,7 +2597,17 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
       try {
         const st = luxalgoStatus();
         const led = getMtfLedgerSnapshot().rows || [];
-        const snap = computeLuxalgoAnalyticsSnapshot({ ledgerRows: led, riskPerTradePct: 1 });
+        const resolvedCount = led.reduce((acc, r) => acc + (r?.resolvedAt ? 1 : 0), 0);
+        const lastId = led.length ? (led[led.length - 1]?.id ?? '') : '';
+        const cacheSig = `${led.length}:${resolvedCount}:${lastId}`;
+        const nowLux = Date.now();
+        let snap = (_luxAnalyticsMemo.value && _luxAnalyticsMemo.sig === cacheSig && nowLux - _luxAnalyticsMemo.at < LUX_ANALYTICS_TTL_MS)
+          ? _luxAnalyticsMemo.value
+          : null;
+        if (!snap) {
+          snap = computeLuxalgoAnalyticsSnapshot({ ledgerRows: led, riskPerTradePct: 1 });
+          _luxAnalyticsMemo = { at: nowLux, sig: cacheSig, value: snap };
+        }
         const withLux = trimmed.filter(r => r?.luxSummary != null);
         return {
           active: true,
@@ -2660,6 +2695,14 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     }
   }
   return payload;
+  };
+
+  if (!coalesce) return runBuild();
+  const pending = runBuild().finally(() => {
+    if (_inflightBoards.get(key) === pending) _inflightBoards.delete(key);
+  });
+  _inflightBoards.set(key, pending);
+  return pending;
 }
 
 /**
@@ -3017,7 +3060,7 @@ export function dualAutoCandidates(rows, cfg = {}, ctx = {}) {
 }
 
 /** Test hook — clear row + board caches. */
-export function __clearDualBoardCaches() { ROW_CACHE.clear(); _boardCache.clear(); CLOSED_BAR_CACHE.clear(); CLOSED_CANDLE_CACHE.clear(); _deepWarm.clear(); _deepWarming.clear(); }
+export function __clearDualBoardCaches() { ROW_CACHE.clear(); _boardCache.clear(); _inflightBoards.clear(); _luxAnalyticsMemo = { at: 0, sig: '', value: null }; CLOSED_BAR_CACHE.clear(); CLOSED_CANDLE_CACHE.clear(); _deepWarm.clear(); _deepWarming.clear(); }
 
 /** v21.36.7 test hook: isolate the deep-lane warm store (board stamps sync
  * from it; tests that drive getDualMtfBoard with a stubbed deepFor need a

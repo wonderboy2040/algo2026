@@ -329,6 +329,50 @@ export function supertrend(candles, period = 10, mult = 3) {
   return { direction: dir, line, upper: fUpper, lower: fLower };
 }
 
+/**
+ * Single-pass causal SuperTrend direction history matching `supertrend()` on
+ * every prefix `candles.slice(0, k)` — returns integer direction array (0 where warm-up).
+ */
+export function supertrendDirections(candles, period = 10, mult = 3) {
+  if (!Array.isArray(candles) || candles.length < period + 2) return null;
+  const n = candles.length;
+  const atrs = new Array(n).fill(null);
+  let trSum = 0;
+  for (let i = 0; i < n; i++) {
+    const c = candles[i];
+    const pc = i > 0 ? candles[i - 1].close : c.open;
+    const tr = Math.max(c.high - c.low, Math.abs(c.high - pc), Math.abs(c.low - pc));
+    if (i < period) {
+      trSum += tr;
+      if (i === period - 1) atrs[i] = trSum / period;
+    } else {
+      atrs[i] = ((atrs[i - 1] * (period - 1)) + tr) / period;
+    }
+  }
+  const dirs = new Array(n).fill(0);
+  let fUpper = null, fLower = null, dir = 0;
+  for (let i = 0; i < n; i++) {
+    if (atrs[i] == null) continue;
+    const c = candles[i];
+    const mid = (c.high + c.low) / 2;
+    const bUpper = mid + mult * atrs[i];
+    const bLower = mid - mult * atrs[i];
+    if (fUpper == null || fLower == null) {
+      fUpper = bUpper; fLower = bLower;
+      dir = c.close >= mid ? 1 : -1;
+      dirs[i] = dir;
+      continue;
+    }
+    const pc = candles[i - 1].close;
+    fUpper = (bUpper < fUpper || pc > fUpper) ? bUpper : fUpper;
+    fLower = (bLower > fLower || pc < fLower) ? bLower : fLower;
+    if (dir === 1 && c.close < fLower) dir = -1;
+    else if (dir === -1 && c.close > fUpper) dir = 1;
+    dirs[i] = dir;
+  }
+  return dirs;
+}
+
 // ---------------- Pivots (classic daily) ----------------
 export function pivots(candle) {
   if (!candle) return null;

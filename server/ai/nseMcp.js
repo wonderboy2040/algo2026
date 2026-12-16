@@ -25,13 +25,23 @@
 // ============================================================
 
 const NSE_MCP_URL = 'https://www.nseindia.in/nse-mcp';
-const MCP_TIMEOUT_MS = 12_000;
+const MCP_TIMEOUT_MS = 4_000;
 const TOOLS_TTL = 10 * 60_000;
+const WARN_COOLDOWN_MS = 60_000;
 
 let _sessionId = null;
+let _sessionInflight = null;
 let _tools = null;
 let _toolsAt = 0;
 let _toolCache = new Map(); // toolName -> { at, result }
+let _lastWarnAt = 0;
+
+function warnOnce(msg, detail) {
+  const now = Date.now();
+  if (now - _lastWarnAt < WARN_COOLDOWN_MS) return;
+  _lastWarnAt = now;
+  console.warn(msg, detail);
+}
 
 // ---------------- MCP JSON-RPC helpers ----------------
 
@@ -87,24 +97,37 @@ async function mcpCall(method, params = {}, retry = true) {
 
 async function ensureSession() {
   if (_sessionId) return true;
-  try {
-    const result = await mcpCall('initialize', {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'SmartAI-Trading-Suite', version: '21.37.0' },
-    }, true);
-    _sessionId = result?.sessionId || null;
-    if (_sessionId) {
-      try { await mcpCall('notifications/initialized', {}); } catch { /* optional MCP notification */ }
-      return true;
+  if (!nseMcpHealth().available) return false;
+  if (_sessionInflight) return _sessionInflight;
+  _sessionInflight = (async () => {
+    try {
+      const result = await mcpCall('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'SmartAI-Trading-Suite', version: '21.37.0' },
+      }, false);
+      _sessionId = result?.sessionId || null;
+      if (_sessionId) {
+        try { await mcpCall('notifications/initialized', {}, false); } catch { /* optional MCP notification */ }
+        __noteNseMcpSuccess();
+        return true;
+      }
+      if (result) {
+        __noteNseMcpSuccess();
+        return true;
+      }
+      __noteNseMcpFail();
+      return false;
+    } catch (err) {
+      _sessionId = null;
+      __noteNseMcpFail();
+      warnOnce('[nseMcp] initialize failed:', err.message);
+      return false;
+    } finally {
+      _sessionInflight = null;
     }
-    // Some servers don't return sessionId on initialize but still work
-    return true;
-  } catch (err) {
-    _sessionId = null;
-    console.warn('[nseMcp] initialize failed:', err.message);
-    return false;
-  }
+  })();
+  return _sessionInflight;
 }
 
 // ---------------- Tools discovery ----------------
@@ -112,17 +135,20 @@ async function ensureSession() {
 export async function listNseMcpTools(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && _tools && now - _toolsAt < TOOLS_TTL) return _tools;
+  if (!nseMcpHealth().available) return _tools || null;
 
   try {
     const sessionOk = await ensureSession();
-    if (!sessionOk) return null;
+    if (!sessionOk) return _tools || null;
 
-    const result = await mcpCall('tools/list', {});
+    const result = await mcpCall('tools/list', {}, false);
     _tools = result?.tools || null;
     _toolsAt = now;
+    if (_tools) __noteNseMcpSuccess();
     return _tools;
   } catch (err) {
-    console.warn('[nseMcp] tools/list failed:', err.message);
+    __noteNseMcpFail();
+    warnOnce('[nseMcp] tools/list failed:', err.message);
     return _tools || null;
   }
 }
@@ -134,6 +160,7 @@ export async function callNseMcpTool(toolName, args = {}, ttlMs = 3000) {
   const now = Date.now();
   const hit = _toolCache.get(cacheKey);
   if (hit && now - hit.at < ttlMs) return hit.result;
+  if (!nseMcpHealth().available) return null;
 
   try {
     const sessionOk = await ensureSession();
@@ -142,13 +169,20 @@ export async function callNseMcpTool(toolName, args = {}, ttlMs = 3000) {
     const result = await mcpCall('tools/call', {
       name: toolName,
       arguments: args,
-    });
+    }, false);
 
     const parsed = _parseToolResult(result);
+    __noteNseMcpSuccess();
     _toolCache.set(cacheKey, { at: now, result: parsed });
+    if (_toolCache.size > 200) {
+      const oldest = _toolCache.keys().next().value;
+      if (oldest) _toolCache.delete(oldest);
+    }
     return parsed;
   } catch (err) {
-    console.warn(`[nseMcp] tool ${toolName} failed:`, err.message);
+    __noteNseMcpFail();
+    if (/session|init|404|401|abort/i.test(String(err.message))) _sessionId = null;
+    warnOnce(`[nseMcp] tool ${toolName} failed:`, err.message);
     return null;
   }
 }
@@ -198,8 +232,8 @@ export async function nseMarketStatus() {
 
 // ---------------- Circuit breaker ----------------
 
-const _breaker = { fails: 0, openedAt: 0, backoffMs: 30_000 };
-const BREAKER_FAILS = 5;
+const _breaker = { fails: 0, openedAt: 0, backoffMs: 60_000 };
+const BREAKER_FAILS = 2;
 
 export function nseMcpHealth() {
   const now = Date.now();
@@ -215,11 +249,13 @@ export function nseMcpHealth() {
 
 export function __resetNseMcpForTests() {
   _sessionId = null;
+  _sessionInflight = null;
   _tools = null;
   _toolsAt = 0;
   _toolCache.clear();
   _breaker.fails = 0;
   _breaker.openedAt = 0;
+  _lastWarnAt = 0;
 }
 
 // Note failure for circuit breaker
@@ -233,4 +269,5 @@ export function __noteNseMcpFail() {
 // Note success resets the breaker
 export function __noteNseMcpSuccess() {
   _breaker.fails = 0;
+  _breaker.openedAt = 0;
 }
