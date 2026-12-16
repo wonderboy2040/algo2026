@@ -1086,6 +1086,11 @@ export interface CryptoTrendFollowView {
     crowdedLongs?: boolean;
     crowdedShorts?: boolean;
   } | null;
+  luxQuant?: {
+    structure?: { mtfAligned?: boolean } | null;
+    channel?: { r2Trend?: number | null } | null;
+    edge?: { verdict?: string | null; winRatePct?: number | null } | null;
+  } | null;
   indicatorChecklist: CryptoTrendFollowCheck[];
   reason?: string;
 }
@@ -1094,6 +1099,10 @@ export interface CryptoPulseAnchor {
   symbol: string;
   assetClass?: string;
   side?: 'LONG' | 'SHORT' | null;
+  boardSide?: 'LONG' | 'SHORT' | null;
+  conflict?: boolean;
+  syncStatus?: 'SYNCED' | 'CONFLICT' | 'CHOP';
+  trendVerdict?: string | null;
   ltp?: number | null;
   quoteCcy?: string;
   superScore?: number | null;
@@ -1126,6 +1135,7 @@ export interface CryptoPulseView {
   bullCount: number;
   bearCount: number;
   chopCount: number;
+  conflictCount?: number;
   marketBullishPct: number;
   marketBearishPct: number;
   majorChop: boolean;
@@ -1205,6 +1215,7 @@ export interface MtfDualRow {
   strategyFit?: 'CONFIRM' | 'CONFLICT' | 'DIVERGENT' | 'NEUTRAL' | string | null;
   trendFollow?: CryptoTrendFollowView | null;
   trendFollowConflict?: boolean;
+  luxQuant?: CryptoTrendFollowView['luxQuant'] | null;
   entryTiming?: CryptoEntryTimingView | null;
   rawTriggerFired?: boolean;
   strategyConsensus?: {
@@ -1225,7 +1236,7 @@ export interface MtfDualRow {
   autoEligible: boolean; autoBlockers: string[]; autoPickBlockers?: string[];
   ensembleSignalAvailable?: boolean;
   plan?: { entry?: number | null; entryZoneLow?: number | null; entryZoneHigh?: number | null; pullbackEntry?: number | null; breakoutEntry?: number | null; triggerLevel?: number | null; stopLoss?: number | null; stopPct?: number | null; t1?: number | null; t2?: number | null; netRR?: { t1?: number | null; t2?: number | null }; qty?: number | null; wideStopNote?: string | null; chandelierStop?: number | null } | null;
-  context?: { struct?: string; rsi?: number | null; adx?: number | null; atrPct?: number | null; supertrend?: string | null; note?: string } | null;
+  context?: { struct?: string; rsi?: number | null; adx?: number | null; atrPct?: number | null; volClass?: string | null; supertrend?: string | null; note?: string } | null;
   trigger?: { volRatio?: number | null; bodyPct?: number | null; rsi?: number | null; patterns?: string[]; opposingFlow?: boolean; reversalRisk?: boolean; postPeakTrap?: boolean; rangePct?: number | null; pullbackReclaim?: boolean } | null;
   timePlan?: TradePlanView['timePlan'];
   warnings?: Array<{ code: string; text: string }>;
@@ -1593,6 +1604,35 @@ export interface MtfAutoStatus {
   stateSavedAt?: number | null;
   walletAmountINR?: number;
   walletDeployPct?: number;
+  paperWalletAmountINR?: number | null;
+  paperWallet?: {
+    customConfigured: boolean;
+    configuredINR: number;
+    lockedMarginINR: number;
+    availableINR: number;
+    availableUSDT: number;
+    openCount: number;
+    fxRate: number;
+  };
+  cryptoUniverseMode?: 'CORE_4' | 'ALL_CRYPTO';
+  liquidUniverseRestrict?: boolean;
+  liquidUniverse?: string[];
+  core4Symbols?: string[];
+  superSizingEnabled?: boolean;
+  lastSuperSizing?: {
+    symbol?: string;
+    mode?: string;
+    walletDeployPct?: number;
+    marginINR?: number;
+    riskPct?: number;
+    riskINR?: number;
+    actualRiskAtSlINR?: number;
+    rrT1?: number;
+    rrT2?: number;
+    leverage?: number;
+    leverageReason?: string;
+    summary?: string;
+  } | null;
   wallet95Deployment?: {
     walletDeployPct: number;
     walletTotalINR: number;

@@ -853,40 +853,100 @@ function isCryptoOrMetalPulseRow(r) {
  * Summarize real-time Bullish vs Bearish regime across Crypto & Metals (XAU/XAG) ONLY.
  * Never counts US stocks (EQUITY_SIM / GLOBALFUTURES) or India NSE equities.
  */
+function normalizePulseBase(sym) {
+  return String(sym || '')
+    .toUpperCase()
+    .trim()
+    .replace(/^B-/, '')
+    .replace(/(USDT|USDC|USD|INR)$/i, '');
+}
+
+/**
+ * Summarize real-time Bullish vs Bearish regime across Crypto & Metals (XAU/XAG) ONLY.
+ * Never counts US stocks (EQUITY_SIM / GLOBALFUTURES) or India NSE equities.
+ * Reconciles every anchor & market count strictly with final MTF Dual Board state
+ * so Pulse banner and Signal Cards never display contradictory Bullish/Bearish calls.
+ */
 export function buildCryptoMarketPulse(rows = [], metalsRows = [], allRows = []) {
   const bySym = new Map();
-  for (const r of [...(allRows || []), ...(metalsRows || []), ...(rows || [])]) {
+  // Prefer final enriched/fused board rows (`rows`, then `metalsRows`) over raw `allRows`
+  for (const r of [...(rows || []), ...(metalsRows || []), ...(allRows || [])]) {
     if (!isCryptoOrMetalPulseRow(r)) continue;
-    const s = String(r.symbol).toUpperCase();
-    if (!bySym.has(s) || (r.trendFollow?.available && !bySym.get(s)?.trendFollow?.available)) {
+    const s = normalizePulseBase(r.symbol);
+    if (!s) continue;
+    const prev = bySym.get(s);
+    const rScore = (r.finalVerdict ? 4 : 0) + (r.trendFollow?.available ? 2 : 0) + (r.side ? 1 : 0);
+    const pScore = prev ? ((prev.finalVerdict ? 4 : 0) + (prev.trendFollow?.available ? 2 : 0) + (prev.side ? 1 : 0)) : -1;
+    if (!prev || rScore > pScore) {
       bySym.set(s, r);
     }
   }
+
+  const reconcileRow = (r) => {
+    const tf = r.trendFollow || null;
+    const boardSide = r.side === 'LONG' || r.side === 'SHORT' ? r.side : null;
+    const rawTfDir = tf?.available
+      ? Number(tf.dir || 0)
+      : (boardSide === 'LONG' ? 1 : boardSide === 'SHORT' ? -1 : 0);
+    const tfConflict = Boolean(
+      r.trendFollowConflict
+      || (boardSide && rawTfDir !== 0 && ((boardSide === 'LONG' && rawTfDir === -1) || (boardSide === 'SHORT' && rawTfDir === 1))),
+    );
+    const deepConflict = Boolean(r.finalVerdict?.decision === 'STAND_ASIDE' || r.boardSideConflict);
+    const conflict = tfConflict || deepConflict;
+    const isChop = Boolean(tf?.isChop) || (!conflict && rawTfDir === 0);
+    const dir = (conflict || isChop) ? 0 : rawTfDir;
+    const side = dir > 0 ? 'LONG' : dir < 0 ? 'SHORT' : null;
+    const verdict = conflict
+      ? (deepConflict && !tfConflict ? 'ENGINE CONFLICT · WAIT' : 'CONFLICT · WAIT')
+      : isChop
+        ? (tf?.verdict || 'SIDEWAYS / CHOP')
+        : (tf?.verdict || (dir > 0 ? 'BULLISH TREND' : 'BEARISH TREND'));
+    const syncStatus = conflict ? 'CONFLICT' : isChop ? 'CHOP' : 'SYNCED';
+    return {
+      tf,
+      boardSide,
+      rawTfDir,
+      conflict,
+      isChop,
+      dir,
+      side,
+      verdict,
+      syncStatus,
+    };
+  };
 
   const anchors = [];
   for (const sym of PULSE_ANCHORS) {
     const r = bySym.get(sym);
     if (!r) continue;
-    const tf = r.trendFollow || null;
+    const rec = reconcileRow(r);
+    const tf = rec.tf;
     anchors.push({
       symbol: sym,
       assetClass: r.assetClass || (sym === 'XAU' || sym === 'XAG' ? 'METALS' : 'CRYPTO'),
-      side: r.trendFollowConflict ? null : (r.side ?? null),
+      side: rec.side,
+      boardSide: rec.boardSide,
+      conflict: rec.conflict,
+      syncStatus: rec.syncStatus,
+      trendVerdict: tf?.verdict ?? null,
       ltp: r.ltp ?? r.plan?.entry ?? null,
       quoteCcy: r.quoteCcy || 'USDT',
       superScore: r.superScore ?? null,
       tier: r.tier ?? null,
-      dir: tf?.dir ?? (r.side === 'LONG' ? 1 : r.side === 'SHORT' ? -1 : 0),
-      verdict: tf?.verdict || (r.side === 'LONG' ? 'BULLISH TREND' : r.side === 'SHORT' ? 'BEARISH TREND' : 'NEUTRAL'),
-      bullishPct: tf?.bullishPct ?? (r.side === 'LONG' ? 65 : r.side === 'SHORT' ? 35 : 50),
-      bearishPct: tf?.bearishPct ?? (r.side === 'SHORT' ? 65 : r.side === 'LONG' ? 35 : 50),
+      dir: rec.dir,
+      verdict: rec.verdict,
+      bullishPct: tf?.bullishPct ?? (rec.side === 'LONG' ? 65 : rec.side === 'SHORT' ? 35 : 50),
+      bearishPct: tf?.bearishPct ?? (rec.side === 'SHORT' ? 65 : rec.side === 'LONG' ? 35 : 50),
       netScore: tf?.netScore ?? 0,
-      regimeLabel: tf?.regimeLabel || r.regime || 'MIXED',
-      isChop: Boolean(tf?.isChop),
-      isSqueezeBreakout: Boolean(tf?.isSqueezeBreakout),
-      entryAction: tf?.entryTiming?.action ?? null,
-      entryBadge: tf?.entryTiming?.badge ?? null,
-      allowAutoEntry: tf?.entryTiming?.allowAutoEntry ?? null,
+      regimeLabel: rec.conflict ? 'CONFLICT (BOARD ≠ TREND)' : (tf?.regimeLabel || r.regime || 'MIXED'),
+      isChop: rec.isChop,
+      isSqueezeBreakout: Boolean(tf?.isSqueezeBreakout) && !rec.conflict,
+      entryAction: rec.conflict ? 'CONFLICT_WAIT' : (tf?.entryTiming?.action ?? null),
+      entryBadge: rec.conflict
+        ? `⛔ Board ${rec.boardSide || '—'} vs TF ${tf?.verdict || 'Opposite'} — Wait Sync`
+        : (tf?.entryTiming?.badge ?? null),
+      allowAutoEntry: rec.conflict ? false : (tf?.entryTiming?.allowAutoEntry ?? null),
       stTrigLine: tf?.levels?.stTrigLine ?? null,
       stTrigDir: tf?.levels?.stTrigDir ?? 0,
       vwapLine: tf?.levels?.vwapLine ?? null,
@@ -901,11 +961,13 @@ export function buildCryptoMarketPulse(rows = [], metalsRows = [], allRows = [])
   let bullCount = 0;
   let bearCount = 0;
   let chopCount = 0;
+  let conflictCount = 0;
   for (const r of evaluated) {
-    const tf = r.trendFollow;
-    if (tf.isChop) chopCount++;
-    if (tf.dir > 0) bullCount++;
-    else if (tf.dir < 0) bearCount++;
+    const rec = reconcileRow(r);
+    if (rec.conflict) conflictCount++;
+    else if (rec.isChop) chopCount++;
+    if (rec.dir > 0) bullCount++;
+    else if (rec.dir < 0) bearCount++;
   }
   const total = evaluated.length;
   const btc = bySym.get('BTC')?.trendFollow;
@@ -920,6 +982,7 @@ export function buildCryptoMarketPulse(rows = [], metalsRows = [], allRows = [])
 
   let marketVerdict = 'MIXED / SELECTIVE';
   if (majorChop || (total > 0 && chopCount >= Math.ceil(total * 0.6))) marketVerdict = 'SIDEWAYS CHOP REGIME';
+  else if (conflictCount > 0 && bullCount === 0 && bearCount === 0) marketVerdict = 'CONFLICT · WAIT FOR SYNC';
   else if (bullCount > bearCount && bullCount >= Math.ceil(total * 0.45)) marketVerdict = 'BULLISH TREND DOMINANT';
   else if (bearCount > bullCount && bearCount >= Math.ceil(total * 0.45)) marketVerdict = 'BEARISH TREND DOMINANT';
 
@@ -929,6 +992,7 @@ export function buildCryptoMarketPulse(rows = [], metalsRows = [], allRows = [])
     bullCount,
     bearCount,
     chopCount,
+    conflictCount,
     marketBullishPct,
     marketBearishPct,
     majorChop,

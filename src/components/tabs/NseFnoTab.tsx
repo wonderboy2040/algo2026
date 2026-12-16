@@ -12,12 +12,18 @@
 //     Auto Live (Angel One NFO/BFO) and Paper Trades execution
 // ============================================================
 
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   RefreshCw, Zap, FlaskConical, ShieldCheck, AlertTriangle,
-  TrendingUp, TrendingDown, Activity, ChevronDown, ChevronUp, Wifi, Gauge,
+  TrendingUp, TrendingDown, Activity, ChevronDown, ChevronUp, Wifi, Gauge, Bell, BellOff,
 } from 'lucide-react';
 import { apiFetch, getProxyBase, getSessionToken } from '../../utils/api';
+import {
+  getFnoSoundEnabled,
+  setFnoSoundEnabled,
+  playStrongSignalChime,
+  unlockAudioContext,
+} from '../../utils/soundAlert';
 import { AngelOnePanel } from '../aitrading/AngelOnePanel';
 import { PaperTradePanel } from '../intraday/PaperTradePanel';
 import { LuxAlgoQuantPanel } from '../aitrading/LuxAlgoQuantPanel';
@@ -500,6 +506,9 @@ export function NseFnoTab() {
   const [chainData, setChainData] = useState<OptionsDesk | null>(null);
   const [paperRefreshKey, setPaperRefreshKey] = useState(0);
   const [draft, setDraft] = useState<Partial<NseFnoAutoConfig>>({});
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getFnoSoundEnabled());
+  const [lastSignalAlert, setLastSignalAlert] = useState<string | null>(null);
+  const alertedStrongKeysRef = useRef<Set<string>>(new Set());
 
   const flash = useCallback((ok: boolean, text: string) => {
     setToast({ ok, text });
@@ -544,13 +553,51 @@ export function NseFnoTab() {
     } catch { /* non-fatal */ }
   }, []);
 
+  const refreshIntervalMs = ((status?.liveOpen?.length ?? 0) > 0 || (status?.paperOpen?.length ?? 0) > 0) ? 4_000 : 10_000;
+
   useEffect(() => {
     loadAll(false);
-    const id = setInterval(() => loadAll(false), 10_000);
+    const id = setInterval(() => loadAll(false), refreshIntervalMs);
     return () => clearInterval(id);
-  }, [loadAll]);
+  }, [loadAll, refreshIntervalMs]);
 
-  // 250ms Tick-by-Tick Real-Time Angel One SSE Stream (`/api/ai/nse-fno/stream`)
+  // Unlock browser WebAudio on first user gesture so auto signal beeps always sound crisp
+  useEffect(() => {
+    const unlock = () => unlockAudioContext();
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Automatic Beep Alert whenever a new STRONG or ELITE signal fires on NSE F&O Strong Board
+  useEffect(() => {
+    const trades = board?.trades || [];
+    const activeKeys = new Set<string>();
+    const newlyFired: NseFnoBoardCandidate[] = [];
+    for (const c of trades) {
+      const isStrongOrElite = Boolean(c.strongBoardQualified || c.tier === 'STRONG' || c.tier === 'ELITE');
+      if (!isStrongOrElite) continue;
+      const key = `${c.symbol}|${c.expiry}|${c.strike}|${c.type}|${c.tier}`;
+      activeKeys.add(key);
+      if (!alertedStrongKeysRef.current.has(key)) {
+        newlyFired.push(c);
+      }
+    }
+    alertedStrongKeysRef.current = activeKeys;
+    if (newlyFired.length > 0) {
+      const hasElite = newlyFired.some(c => c.tier === 'ELITE');
+      const top = newlyFired[0];
+      setLastSignalAlert(`${hasElite ? '🔥 ELITE' : '⚡ STRONG'} ${top.name} (${top.fusedScore ?? top.aiScore ?? ''})`);
+      if (soundEnabled) {
+        playStrongSignalChime(hasElite ? 'ELITE' : 'STRONG');
+      }
+    }
+  }, [board?.trades, soundEnabled]);
+
+  // 100ms Ultra-Fast Real-Time Angel One SSE Stream (`/api/ai/nse-fno/stream`)
   useEffect(() => {
     const sess = getSessionToken();
     const url = sess
@@ -854,6 +901,24 @@ export function NseFnoTab() {
 
           <div className="flex items-center gap-2 flex-wrap">
             <button
+              onClick={() => {
+                const next = !soundEnabled;
+                setSoundEnabled(next);
+                setFnoSoundEnabled(next);
+                unlockAudioContext();
+                if (next) playStrongSignalChime('STRONG');
+              }}
+              title="Toggle beep alert when STRONG or ELITE F&O signal appears"
+              className={`px-2.5 py-1.5 rounded-xl text-xs font-black border cursor-pointer flex items-center gap-1.5 ${
+                soundEnabled
+                  ? 'bg-amber-500/15 text-amber-200 border-amber-400/35 hover:bg-amber-500/25'
+                  : 'bg-slate-800/60 text-slate-400 border-white/10 hover:text-slate-200'
+              }`}
+            >
+              {soundEnabled ? <Bell className="w-3.5 h-3.5 text-amber-300" /> : <BellOff className="w-3.5 h-3.5" />}
+              {soundEnabled ? 'Signal Beep ON' : 'Muted'}
+            </button>
+            <button
               onClick={() => loadAll(true)}
               disabled={refreshing}
               className="quantum-btn-ghost px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
@@ -871,6 +936,55 @@ export function NseFnoTab() {
             </button>
           </div>
         </div>
+
+        {/* Ultrafast Real-Time NIFTY & SENSEX Live Ticker Ribbon */}
+        {(() => {
+          const nTick = liveTicks.NIFTY || status?.spotTicks?.NIFTY || null;
+          const sTick = liveTicks.SENSEX || status?.spotTicks?.SENSEX || null;
+          const nPx = nTick?.ltp ?? board?.indices?.NIFTY?.spot ?? null;
+          const sPx = sTick?.ltp ?? board?.indices?.SENSEX?.spot ?? null;
+          const nChg = nTick?.change ?? board?.indices?.NIFTY?.spotChangePct ?? null;
+          const sChg = sTick?.change ?? board?.indices?.SENSEX?.spotChangePct ?? null;
+          const nAge = nTick?.receivedAt ? fmtAge(Math.max(0, Date.now() - nTick.receivedAt)) : null;
+          const sAge = sTick?.receivedAt ? fmtAge(Math.max(0, Date.now() - sTick.receivedAt)) : null;
+          return (
+            <div className="flex items-center justify-between gap-2 flex-wrap px-3 py-2 rounded-xl bg-black/40 border border-cyan-500/25 text-xs font-mono">
+              <div className="flex items-center gap-4 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-black text-cyan-300">NIFTY 50</span>
+                  <span className="text-sm font-black text-white">{nPx != null ? fmtNum(nPx, 2) : '—'}</span>
+                  {nChg != null && (
+                    <span className={`text-[10px] font-bold ${nChg >= 0 ? 'text-emerald-300' : 'text-red-300'}`}>
+                      {nChg >= 0 ? '+' : ''}{nChg.toFixed(2)}%
+                    </span>
+                  )}
+                  {nAge && <span className="text-[9px] text-emerald-300/90">WS {nAge}</span>}
+                </div>
+                <span className="text-slate-700">|</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-black text-amber-300">SENSEX</span>
+                  <span className="text-sm font-black text-white">{sPx != null ? fmtNum(sPx, 2) : '—'}</span>
+                  {sChg != null && (
+                    <span className={`text-[10px] font-bold ${sChg >= 0 ? 'text-emerald-300' : 'text-red-300'}`}>
+                      {sChg >= 0 ? '+' : ''}{sChg.toFixed(2)}%
+                    </span>
+                  )}
+                  {sAge && <span className="text-[9px] text-emerald-300/90">WS {sAge}</span>}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 text-[10px]">
+                {lastSignalAlert && (
+                  <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-400/40 font-black animate-pulse">
+                    {lastSignalAlert}
+                  </span>
+                )}
+                <span className={`px-2 py-0.5 rounded border font-black ${sseConnected ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35' : 'bg-slate-700/40 text-slate-400 border-white/10'}`}>
+                  {sseConnected ? '⚡ 100ms LIVE STREAM' : 'CONNECTING STREAM...'}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Mode Switcher: Auto Live vs Paper Trades */}
         <div className="flex items-center justify-between gap-3 flex-wrap pt-3 border-t border-white/10">
@@ -1145,11 +1259,23 @@ export function NseFnoTab() {
               {liveOpen.map(p => {
                 const ws = lookupContractTick(liveTicks, p);
                 const ltp = ws?.ltp ?? p.lastLtp ?? p.entryPrice;
+                const isWs = Boolean(ws?.ltp) || p.tickSource === 'angel-ws';
+                const tickAge = ws?.receivedAt ? fmtAge(Math.max(0, Date.now() - ws.receivedAt)) : (p.tickAgeMs != null ? fmtAge(p.tickAgeMs) : null);
                 const unreal = (ltp - p.entryPrice) * p.qty;
                 return (
                   <div key={p.id} className="bg-black/30 rounded-xl p-2.5 text-[11px] font-mono flex items-center justify-between gap-2 flex-wrap">
                     <div>
-                      <div className="font-black text-white">{p.tradingSymbol} <span className="text-slate-400">({p.lots}L · {p.qty})</span></div>
+                      <div className="font-black text-white flex items-center gap-1.5 flex-wrap">
+                        <span>{p.tradingSymbol}</span>
+                        <span className="text-slate-400">({p.lots}L · {p.qty})</span>
+                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${
+                          isWs
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            : 'bg-slate-700/40 text-slate-300 border-white/10'
+                        }`}>
+                          {isWs ? `⚡ ANGEL WS${tickAge ? ` · ${tickAge}` : ''}` : 'LAST/REST'}
+                        </span>
+                      </div>
                       <div className="text-slate-400">
                         Entry {fmtInr(p.entryPrice)} · LTP <b className="text-cyan-300">{fmtInr(ltp)}</b> · SL <b className="text-red-300">{fmtInr(p.sl)}</b> · T2 <b className="text-emerald-300">{fmtInr(p.target2)}</b>
                       </div>
@@ -1184,21 +1310,37 @@ export function NseFnoTab() {
               {paperOpen.map((t) => {
                 const id = Number(t.id);
                 const label = String(t.label || t.symbol || '');
+                const tradingSymbol = String(t.tradingSymbol || (t.sourceMeta as { tradingSymbol?: string } | undefined)?.tradingSymbol || '');
                 const entry = Number(t.entry || 0);
                 const ws = lookupContractTick(liveTicks, {
+                  tradingSymbol: tradingSymbol || null,
                   underlying: String(t.underlying || ''),
                   expiry: String(t.expiry || ''),
                   strike: Number(t.strike || 0),
                   optType: String(t.optType || ''),
                 });
                 const ltp = ws?.ltp ?? Number(t.lastPrice ?? entry);
+                const isWs = Boolean(ws?.ltp) || t.tickSource === 'angel-ws';
+                const tickAge = ws?.receivedAt
+                  ? fmtAge(Math.max(0, Date.now() - ws.receivedAt))
+                  : (t.tickAgeMs != null ? fmtAge(Number(t.tickAgeMs)) : null);
                 const qty = Number(t.qty || 1);
                 const lotSize = Number(t.lotSize || 1);
                 const unreal = (ltp - entry) * qty * lotSize;
                 return (
                   <div key={id} className="bg-black/30 rounded-xl p-2.5 text-[11px] font-mono flex items-center justify-between gap-2 flex-wrap">
                     <div>
-                      <div className="font-black text-white">{label} <span className="text-slate-400">({qty}×{lotSize})</span></div>
+                      <div className="font-black text-white flex items-center gap-1.5 flex-wrap">
+                        <span>{label}</span>
+                        <span className="text-slate-400">({qty}×{lotSize})</span>
+                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${
+                          isWs
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            : 'bg-slate-700/40 text-slate-300 border-white/10'
+                        }`}>
+                          {isWs ? `⚡ ANGEL WS${tickAge ? ` · ${tickAge}` : ''}` : 'CHAIN/MODEL'}
+                        </span>
+                      </div>
                       <div className="text-slate-400">
                         Entry {fmtInr(entry)} · LTP <b className="text-cyan-300">{fmtInr(ltp)}</b> · SL <b className="text-red-300">{fmtInr(Number(t.stopLoss))}</b> · T2 <b className="text-emerald-300">{fmtInr(Number(t.target2))}</b>
                       </div>

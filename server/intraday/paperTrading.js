@@ -40,6 +40,7 @@ import { releaseDirectionLock, normalizeLockSymbol } from '../ai/directionLock.j
 // Paper P&L ka INR-domain conversion isi se — kabhi flat 84 guess nahi jab tak
 // koi last-known rate na ho.
 import { usdInrFallback, COINDCX_INR_PER_USDT } from '../ai/lib/usdinr.js';
+import { getAngelContractTick } from '../ai/angelOne.js';
 
 const FILE = 'paper-trades.json';
 const MAX_TRADES = 500;
@@ -236,13 +237,30 @@ export async function injectOptionPaperQuotes(quotes, fetchIndexSpot, fetchChain
   if (open.length === 0) return;
   const canModel = typeof fetchIndexSpot === 'function';
   const canLive = typeof fetchChain === 'function';
-  if (!canLive && !canModel) return;
   const spotCache = new Map();
   for (const t of open) {
     try {
-      // v21.0.6: LIVE chain premium FIRST — desk parity (exits + P&L
+      // Priority 1: Live tick-by-tick Angel One WebSocket 2.0 contract premium.
+      const wsTick = getAngelContractTick({
+        underlying: t.underlying,
+        expiry: t.expiry,
+        strike: t.strike,
+        optType: t.optType,
+        tradingSymbol: t.tradingSymbol || t.sourceMeta?.tradingSymbol || null,
+      }, 15_000);
+      if (wsTick && Number(wsTick.ltp) > 0) {
+        quotes[t.symbol] = {
+          price: pRound(Number(wsTick.ltp)),
+          change: Number(wsTick.change) || 0,
+          ts: wsTick.receivedAt || Date.now(),
+          src: 'angel-ws',
+        };
+        continue;
+      }
+      if (!canLive && !canModel) continue;
+      // Priority 2: LIVE chain premium — desk parity (exits + P&L
       // wahi premium dekhte hain jo card/chain pe dikhta hai).
-      const live = _chainLtpFor(await _chainFor(t.underlying, fetchChain), t);
+      const live = canLive ? _chainLtpFor(await _chainFor(t.underlying, fetchChain), t) : null;
       if (live != null) {
         quotes[t.symbol] = { price: pRound(live), change: 0, ts: Date.now() };
         continue;
@@ -287,7 +305,7 @@ export function openPaperTrade(input) {
     symbol, direction, entry, qty,
     stopLoss, target1, target2, market,
     // v9.5 F&O option fields (optional):
-    assetKind, underlying, strike, optType, expiry, iv, lotSize, label,
+    assetKind, underlying, strike, optType, expiry, iv, lotSize, label, tradingSymbol,
   } = input || {};
 
   if (!_validateSym(symbol)) return { error: 'Invalid symbol format.' };
@@ -494,6 +512,7 @@ export function openPaperTrade(input) {
     trade.iv = Number(iv);                 // entry IV, held fixed
     trade.lotSize = Number(lotSize);       // P&L multiplier (qty = lots)
     trade.label = String(label || '').slice(0, 40) || null; // "Nifty50 15Sep 23400 CE"
+    if (tradingSymbol) trade.tradingSymbol = String(tradingSymbol).trim().toUpperCase();
     trade.capital = +(q * trade.lotSize * e).toFixed(2);     // 1 lot premium × lots
   }
   _state.trades.push(trade);

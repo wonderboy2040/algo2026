@@ -36,6 +36,7 @@ import type { MarketKind } from './types';
 // use — a fresh tick triggers a debounced board re-scan instead of waiting
 // for the next blind 2s poll.
 import { getProxyBase, getSessionToken } from '../../utils/api';
+import { computeSuperSizingPreview } from '../../utils/superSizingPreview';
 
 interface Props {
   market: MarketKind;
@@ -203,6 +204,11 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const [liveOrdering, setLiveOrdering] = useState<string | null>(null);
   const [paperOrdering, setPaperOrdering] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [paperWalletInput, setPaperWalletInput] = useState<number>(10000);
+  const [deployPctInput, setDeployPctInput] = useState<number>(100);
+  const [universeMode, setUniverseMode] = useState<'CORE_4' | 'ALL_CRYPTO'>('ALL_CRYPTO');
+  const [superSizingOn, setSuperSizingOn] = useState<boolean>(true);
+  const walletEditorDirtyRef = useRef(false);
   const reqRef = useRef(0);
   const boardInflightRef = useRef(false);
   const hydratedRef = useRef(false);
@@ -272,6 +278,15 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             if (a.mode && MODES.some(x => x.id === a.mode)) setMode(a.mode);
             if (Number(a.holdMin) > 0) setHoldMin(Number(a.holdMin));
             if (Number(a.minScore) >= 65 && Number(a.minScore) <= 95) setMinScore(Number(a.minScore));
+          }
+          if (!walletEditorDirtyRef.current) {
+            const pw = Number(a.paperWalletAmountINR ?? a.paperWallet?.configuredINR ?? a.walletAmountINR ?? 10000);
+            if (pw >= 500) setPaperWalletInput(Math.round(pw));
+            const dp = Number(a.walletDeployPct ?? a.riskCaps?.effectiveWalletDeployPct ?? 100);
+            if (dp >= 5 && dp <= 100) setDeployPctInput(Math.round(dp));
+            if (a.cryptoUniverseMode === 'CORE_4' || a.liquidUniverseRestrict === true) setUniverseMode('CORE_4');
+            else setUniverseMode('ALL_CRYPTO');
+            if (typeof a.superSizingEnabled === 'boolean') setSuperSizingOn(a.superSizingEnabled);
           }
         }
         // v21.26.0 [AUTO-MODE PARITY]: server auto mode ko viewer mode ke
@@ -623,16 +638,26 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const liveFutInr = Number(liveWallet?.deployableFuturesINR ?? (liveWallet?.futures?.inr as { free?: number } | undefined)?.free ?? 0) || 0;
   const liveFutWalletINR = Math.round(liveFutUsdt * liveFx + liveFutInr);
   const liveFutMarginCcy: 'INR' | 'USDT' = liveFutInr > 0 && liveFutInr >= liveFutUsdt * liveFx ? 'INR' : 'USDT';
-  const effectiveWalletINR = liveFutWalletINR > 0
-    ? liveFutWalletINR
-    : (Number(walletINR) > 0
-      ? Number(walletINR)
-      : (Number(auto?.effectiveWalletINR) > 0
-        ? Number(auto?.effectiveWalletINR)
-        : Number(auto?.walletAmountINR) || 10000));
+  const isLiveModeConfig = auto?.executionMode === 'live' && liveFutWalletINR > 0;
+  const virtualPaperTotalINR = Math.max(
+    500,
+    Number(paperWalletInput) || Number(auto?.paperWalletAmountINR ?? auto?.paperWallet?.configuredINR ?? auto?.walletAmountINR) || 10000,
+  );
+  const virtualPaperAvailINR = auto?.paperWallet
+    ? Math.max(0, Number(paperWalletInput > 0 ? paperWalletInput - (auto.paperWallet.lockedMarginINR || 0) : auto.paperWallet.availableINR))
+    : virtualPaperTotalINR;
+  const effectiveWalletINR = (market !== 'INDIA' && !isLiveModeConfig)
+    ? virtualPaperTotalINR
+    : (liveFutWalletINR > 0
+      ? liveFutWalletINR
+      : (Number(walletINR) > 0
+        ? Number(walletINR)
+        : (Number(auto?.effectiveWalletINR) > 0
+          ? Number(auto?.effectiveWalletINR)
+          : Number(auto?.walletAmountINR) || 10000)));
   const activeLeverage = auto?.riskCaps?.effectiveLeverage ?? auto?.activeLeverage
     ?? (effectiveWalletINR < 10000 ? (auto?.belowTenKLeverage ?? 10) : (auto?.aboveTenKLeverage ?? 5));
-  const walletDeployPct = auto?.riskCaps?.effectiveWalletDeployPct ?? auto?.effectiveWalletDeployPct ?? auto?.walletDeployPct ?? 100;
+  const walletDeployPct = Math.max(5, Math.min(100, Number(deployPctInput) || (auto?.riskCaps?.effectiveWalletDeployPct ?? auto?.effectiveWalletDeployPct ?? auto?.walletDeployPct ?? 100)));
   const deployed95WalletINR = Math.round(effectiveWalletINR * (walletDeployPct / 100));
   const buyingPower95INR = Math.round(deployed95WalletINR * activeLeverage);
   const liveEntriesPaused = auto?.liveEntryPaused === true;
@@ -806,10 +831,46 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     }
   }, [market, mode, holdMin, notify, onPaperOpened, loadAuto]);
 
+  const saveWalletAndUniverseConfig = useCallback(async (overrides?: {
+    paperWalletINR?: number;
+    deployPct?: number;
+    universe?: 'CORE_4' | 'ALL_CRYPTO';
+    aiSizing?: boolean;
+  }) => {
+    const pw = Math.max(500, Math.round(Number(overrides?.paperWalletINR ?? paperWalletInput) || 10000));
+    const dp = Math.max(5, Math.min(100, Math.round(Number(overrides?.deployPct ?? deployPctInput) || 100)));
+    const uMode = overrides?.universe ?? universeMode;
+    const aiOn = overrides?.aiSizing ?? superSizingOn;
+    setBusy(true);
+    try {
+      const res = await updateMtfAutoConfigApi({
+        paperWalletAmountINR: pw,
+        walletAmountINR: auto?.executionMode === 'live' && liveFutWalletINR > 0 ? liveFutWalletINR : pw,
+        walletDeployPct: dp,
+        cryptoUniverseMode: uMode,
+        liquidUniverseRestrict: uMode === 'CORE_4',
+        liquidUniverse: uMode === 'CORE_4' ? ['BTC', 'ETH', 'XAU', 'XAG'] : ['BTC', 'ETH', 'XAU', 'XAG', 'SOL', 'XRP'],
+        superSizingEnabled: aiOn,
+      });
+      if (res.ok) {
+        walletEditorDirtyRef.current = false;
+        applyAutoStatus(res.status);
+        await loadAuto();
+        notify(true, `✓ Saved: Virtual Wallet ₹${pw.toLocaleString('en-IN')} · Max Deploy ${dp}% · Universe ${uMode === 'CORE_4' ? 'ONLY BTC/ETH/XAU/XAG' : 'ALL CRYPTO + CORE 4'} · AI Sizing ${aiOn ? 'ON' : 'OFF'}`);
+      } else {
+        notify(false, `Config save failed — ${res.error}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, [paperWalletInput, deployPctInput, universeMode, superSizingOn, auto?.executionMode, liveFutWalletINR, applyAutoStatus, loadAuto, notify]);
+
   /** 🧪 PAPER AUTO-TEST — runs AUTO Trade Intelligence in Paper Mode to test auto-picked signals & verify direction follow-through + 3s Auto SL Trail risk-free! */
   const onAutoPaperExecute = useCallback(async () => {
     setBusy(true);
     try {
+      const pw = Math.max(500, Math.round(Number(paperWalletInput) || 10000));
+      const dp = Math.max(5, Math.min(100, Math.round(Number(deployPctInput) || 100)));
       const cfgPatch: Record<string, unknown> = {
         executionMode: 'paper',
         // v21.23.14: PAPER TEST must be paper-only even when another desk is
@@ -819,7 +880,13 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
         mode,
         holdMin,
         minScore,
-        liquidUniverseRestrict: false,
+        paperWalletAmountINR: pw,
+        walletAmountINR: pw,
+        walletDeployPct: dp,
+        cryptoUniverseMode: universeMode,
+        liquidUniverseRestrict: universeMode === 'CORE_4',
+        liquidUniverse: universeMode === 'CORE_4' ? ['BTC', 'ETH', 'XAU', 'XAG'] : ['BTC', 'ETH', 'XAU', 'XAG', 'SOL', 'XRP'],
+        superSizingEnabled: superSizingOn,
         maxOpenPositions: 1,
         deepMonitorEnabled: true,
         ucFlipReverse: true,
@@ -829,7 +896,6 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
         adverseProtectiveNeverGreenR: -0.20,
         superAgentMinLossR: -0.22,
       };
-      if (effectiveWalletINR > 0) cfgPatch.walletAmountINR = effectiveWalletINR;
       const resCfg = await updateMtfAutoConfigApi(cfgPatch);
       if (!resCfg.ok) {
         // v21.23.17 [HONEST PAPER ARM]: the old path armed the engine even
@@ -838,6 +904,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
         notify(false, `⛔ PAPER AUTO-TEST config save fail — ${resCfg.error}. Engine arm nahi hua; retry karo.`);
         return;
       }
+      walletEditorDirtyRef.current = false;
       applyAutoStatus(resCfg.status);
       const resArm = await setMtfAutoEnabledApi(true);
       if (!resArm.ok) {
@@ -848,15 +915,15 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       const r = await runMtfAutoTick();
       const openedCount = r?.tick?.opened?.length ?? 0;
       if (openedCount > 0) {
-        notify(true, `🧪 PAPER AUTO-TEST ON — opened 1 Verified ${r?.tick?.opened?.[0]?.side || ''} Paper Trade (${r?.tick?.opened?.[0]?.symbol || ''}) · 3s Realtime Direction Follow-Through & Auto SL Trail Active!`);
+        notify(true, `🧪 PAPER AUTO-TEST ON — opened 1 Verified ${r?.tick?.opened?.[0]?.side || ''} Paper Trade (${r?.tick?.opened?.[0]?.symbol || ''}) · Virtual Wallet ₹${pw.toLocaleString('en-IN')} (${dp}% cap)`);
       } else {
-        notify(true, `🧪 PAPER AUTO-TEST ARMED — Watching 24×7 for fresh early-trend Verified STRONG (PAKKA LONG/SHORT) signal (Post-Peak / Late-Trend entries blocked)`);
+        notify(true, `🧪 PAPER AUTO-TEST ARMED — Virtual Wallet ₹${pw.toLocaleString('en-IN')} · Max ${dp}% · ${universeMode === 'CORE_4' ? 'Core 4 Only' : 'All Top Crypto + Core 4'}`);
       }
       await loadAuto();
     } finally {
       setBusy(false);
     }
-  }, [mode, holdMin, minScore, effectiveWalletINR, notify, loadAuto, applyAutoStatus]);
+  }, [mode, holdMin, minScore, paperWalletInput, deployPctInput, universeMode, superSizingOn, notify, loadAuto, applyAutoStatus]);
 
   /** ⚡ LIVE ORDER — places real CoinDCX Futures order directly for this MTF Dual Board card using .env keys (100% wallet + wallet-tier leverage). */
   const onLiveOrder = useCallback(async (row: MtfDualRow) => {
@@ -960,22 +1027,23 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     const clickArmedCrypto = !liveExecEnabled && deskKey === 'crypto';
     setBusy(true);
     try {
+      const dp = Math.max(5, Math.min(100, Math.round(Number(deployPctInput) || 100)));
       const cfgPatch: Record<string, unknown> = {
         executionMode: 'live',
         mode,
         holdMin,
         minScore,
-        walletDeployPct: 100,
-        liquidUniverseRestrict: false,
+        walletDeployPct: dp,
+        cryptoUniverseMode: universeMode,
+        liquidUniverseRestrict: universeMode === 'CORE_4',
+        liquidUniverse: universeMode === 'CORE_4' ? ['BTC', 'ETH', 'XAU', 'XAG'] : ['BTC', 'ETH', 'XAU', 'XAG', 'SOL', 'XRP'],
+        superSizingEnabled: superSizingOn,
         maxOpenPositions: 2,
         maxTradesPerDay: 0,
         // v21.26.1 USER SPEC: daily trade quota UNLIMITED (0 sentinel) -
         // the 1-session / 1-open-trade lock still applies; only the daily
         // count cap is removed.
-        // User spec v21.25: FULL 100% CoinDCX wallet deployment. Leverage is
-        // wallet-tier driven — below ₹10,000 → 10x, ₹10,000+ → 5x. The 10x
-        // ceiling only lets the tier rule decide; it never over-leverages a
-        // ₹10k+ wallet (tier leverage stays 5x and wins the min()).
+        // User spec v21.25: CoinDCX wallet deployment + wallet-tier / SuperSizing leverage.
         riskPerTradePct: 1,
         maxRiskPerTradePct: 2,
         maxLeverage: 10,
@@ -983,7 +1051,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
         dailyLossPct: 1.5,
         deepMonitorEnabled: true,
       };
-      if (effectiveWalletINR > 0) cfgPatch.walletAmountINR = effectiveWalletINR;
+      if (liveFutWalletINR > 0) cfgPatch.walletAmountINR = liveFutWalletINR;
+      else if (effectiveWalletINR > 0) cfgPatch.walletAmountINR = effectiveWalletINR;
       const resCfg = await updateMtfAutoConfigApi(cfgPatch);
       // v21.23.13 [HONEST ARM — LIVE]: /config ya /toggle fail par bhi code
       // aage badh ke engine PURANE mode (paper) me arm ho sakta tha — user
@@ -1570,6 +1639,169 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
           </div>
         </div>
 
+        {/* ================= COINDCX VIRTUAL PAPER WALLET + DEPLOY % + UNIVERSE + SUPERINTELLIGENCE SIZING BAR ================= */}
+        {market !== 'INDIA' && (
+          <div data-testid="mtf-coindcx-wallet-universe-bar" className="mt-2.5 pt-2.5 border-t border-cyan-500/20 grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center text-[10px] font-mono">
+            {/* 1. Virtual Paper Wallet INR & Deploy % Slider */}
+            <div className="lg:col-span-5 rounded-xl border border-cyan-500/30 bg-black/35 px-2.5 py-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-black text-cyan-300">💼 VIRTUAL PAPER WALLET</span>
+                <span className="text-[9px] text-slate-300">
+                  Avail <b className="text-emerald-300">₹{Math.round(virtualPaperAvailINR).toLocaleString('en-IN')}</b>
+                  {(auto?.paperWallet?.lockedMarginINR ?? 0) > 0 && (
+                    <span className="text-amber-300"> · Locked ₹{Math.round(auto!.paperWallet!.lockedMarginINR).toLocaleString('en-IN')}</span>
+                  )}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-slate-400">₹</span>
+                <input
+                  type="number"
+                  min={500}
+                  max={100000000}
+                  step={500}
+                  aria-label="Virtual Paper Wallet INR"
+                  value={paperWalletInput}
+                  onChange={e => {
+                    walletEditorDirtyRef.current = true;
+                    setPaperWalletInput(Math.max(500, Number(e.target.value) || 500));
+                  }}
+                  className="w-24 bg-slate-900/80 border border-cyan-500/35 rounded px-1.5 py-0.5 text-[11px] font-bold text-white"
+                />
+                {[2000, 5000, 10000, 25000, 50000].map(preset => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => {
+                      walletEditorDirtyRef.current = true;
+                      setPaperWalletInput(preset);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                      paperWalletInput === preset
+                        ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                        : 'border-slate-600/40 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {preset >= 1000 ? `${preset / 1000}k` : preset}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[9px] text-slate-400 shrink-0">Use %</span>
+                <input
+                  type="range"
+                  min={5}
+                  max={100}
+                  step={5}
+                  aria-label="Wallet Deploy Percent"
+                  value={deployPctInput}
+                  onChange={e => {
+                    walletEditorDirtyRef.current = true;
+                    setDeployPctInput(Math.max(5, Math.min(100, Number(e.target.value) || 100)));
+                  }}
+                  className="flex-1 accent-cyan-400"
+                />
+                <input
+                  type="number"
+                  min={5}
+                  max={100}
+                  value={deployPctInput}
+                  onChange={e => {
+                    walletEditorDirtyRef.current = true;
+                    setDeployPctInput(Math.max(5, Math.min(100, Number(e.target.value) || 5)));
+                  }}
+                  className="w-12 bg-slate-900/80 border border-cyan-500/35 rounded px-1 py-0.5 text-[10px] font-bold text-cyan-200 text-center"
+                />
+                <span className="text-slate-400">%</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void saveWalletAndUniverseConfig()}
+                  className="px-2 py-0.5 rounded bg-cyan-500/25 hover:bg-cyan-500/35 text-cyan-100 border border-cyan-400/50 font-black cursor-pointer"
+                >
+                  Apply
+                </button>
+              </div>
+            </div>
+
+            {/* 2. Universe Selection Button: Core 4 ONLY vs All Top Crypto + Core 4 */}
+            <div className="lg:col-span-4 rounded-xl border border-violet-500/30 bg-black/35 px-2.5 py-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-black text-violet-300">🪙 AUTO TRADE UNIVERSE (LIVE &amp; PAPER)</span>
+                <span className="text-[8px] text-slate-400">{universeMode === 'CORE_4' ? '4 Assets' : 'All Top + Core 4'}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  data-testid="mtf-universe-core4-btn"
+                  disabled={busy}
+                  onClick={() => {
+                    setUniverseMode('CORE_4');
+                    void saveWalletAndUniverseConfig({ universe: 'CORE_4' });
+                  }}
+                  className={`px-2 py-1 rounded-lg text-[9px] font-black border text-center cursor-pointer transition-all ${
+                    universeMode === 'CORE_4'
+                      ? 'border-amber-400 bg-amber-500/25 text-amber-100 shadow shadow-amber-500/15'
+                      : 'border-slate-600/40 bg-slate-900/50 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  🪙 ONLY BTC·ETH·XAU·XAG
+                </button>
+                <button
+                  type="button"
+                  data-testid="mtf-universe-all-btn"
+                  disabled={busy}
+                  onClick={() => {
+                    setUniverseMode('ALL_CRYPTO');
+                    void saveWalletAndUniverseConfig({ universe: 'ALL_CRYPTO' });
+                  }}
+                  className={`px-2 py-1 rounded-lg text-[9px] font-black border text-center cursor-pointer transition-all ${
+                    universeMode === 'ALL_CRYPTO'
+                      ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100 shadow shadow-emerald-500/15'
+                      : 'border-slate-600/40 bg-slate-900/50 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  🌐 ALL CRYPTO + CORE 4
+                </button>
+              </div>
+              <div className="text-[8px] text-slate-400 truncate">
+                {universeMode === 'CORE_4'
+                  ? 'Strict lock: sirf BTC, ETH, XAU aur XAG ke verified signals pe Live & Paper trades'
+                  : 'BTC, ETH, XAU, XAG + CoinDCX Top Universe coins sab par Live & Paper trades'}
+              </div>
+            </div>
+
+            {/* 3. Dedicated Superintelligence Allocation / Risk / Reward / Leverage Agent */}
+            <div className="lg:col-span-3 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-2.5 py-2 space-y-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="font-black text-emerald-300">🧠 AI SIZING AGENT</span>
+                <button
+                  type="button"
+                  data-testid="mtf-super-sizing-toggle"
+                  disabled={busy}
+                  onClick={() => {
+                    const next = !superSizingOn;
+                    setSuperSizingOn(next);
+                    void saveWalletAndUniverseConfig({ aiSizing: next });
+                  }}
+                  className={`px-2 py-0.5 rounded text-[9px] font-black border cursor-pointer ${
+                    superSizingOn
+                      ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
+                      : 'border-slate-600/50 bg-slate-800/60 text-slate-400'
+                  }`}
+                >
+                  {superSizingOn ? 'ACTIVE ON' : 'OFF (MANUAL)'}
+                </button>
+              </div>
+              <div className="text-[8px] text-slate-300 leading-snug">
+                {auto?.lastSuperSizing?.summary
+                  ? `Last (${auto.lastSuperSizing.symbol}): ${auto.lastSuperSizing.summary}`
+                  : `Auto Alloc ≤${deployPctInput}% · Risk 0.4–2% · Liq-Safe Lev · Adaptive T1/T2 R:R`}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* ================= DEDICATED ACTIVE-TRADE DEEP MONITOR PANEL (Sirf Active Traded Positions) ================= */}
         {activeTradedRows.length > 0 && (
           <div className="mt-2.5 pt-2.5 border-t border-emerald-500/30">
@@ -1853,13 +2085,15 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                 const liveVsSt = liveAnchorPx != null && a.stTrigLine != null
                   ? (liveAnchorPx >= a.stTrigLine ? 'BULL' : 'BEAR')
                   : null;
-                const aCls = a.isChop
-                  ? 'border-amber-500/40 bg-amber-500/[0.05]'
-                  : (a.dir ?? 0) > 0
-                    ? 'border-emerald-500/40 bg-emerald-500/[0.06]'
-                    : (a.dir ?? 0) < 0
-                      ? 'border-rose-500/40 bg-rose-500/[0.06]'
-                      : 'border-slate-700/60 bg-black/40';
+                const aCls = a.conflict
+                  ? 'border-red-500/50 bg-red-500/[0.06]'
+                  : a.isChop
+                    ? 'border-amber-500/40 bg-amber-500/[0.05]'
+                    : (a.dir ?? 0) > 0
+                      ? 'border-emerald-500/40 bg-emerald-500/[0.06]'
+                      : (a.dir ?? 0) < 0
+                        ? 'border-rose-500/40 bg-rose-500/[0.06]'
+                        : 'border-slate-700/60 bg-black/40';
                 return (
                   <div key={`pulse-${a.symbol}`} className={`rounded-xl border px-2.5 py-2 space-y-1 ${aCls}`}>
                     <div className="flex items-center justify-between gap-1">
@@ -1869,8 +2103,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-1 text-[9px] font-mono font-black">
-                      <span className={a.isChop ? 'text-amber-300' : (a.dir ?? 0) > 0 ? 'text-emerald-300' : (a.dir ?? 0) < 0 ? 'text-rose-300' : 'text-slate-400'}>
-                        {(a.dir ?? 0) > 0 ? '▲ ' : (a.dir ?? 0) < 0 ? '▼ ' : '◆ '}{a.verdict}
+                      <span className={a.conflict ? 'text-red-300' : a.isChop ? 'text-amber-300' : (a.dir ?? 0) > 0 ? 'text-emerald-300' : (a.dir ?? 0) < 0 ? 'text-rose-300' : 'text-slate-400'}>
+                        {a.conflict ? '⛔ ' : (a.dir ?? 0) > 0 ? '▲ ' : (a.dir ?? 0) < 0 ? '▼ ' : '◆ '}{a.verdict}
                       </span>
                       {a.isSqueezeBreakout && <span className="text-fuchsia-300">💥SQZ</span>}
                     </div>
@@ -1882,18 +2116,23 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                     <div className="flex items-center justify-between text-[8px] font-mono text-slate-400">
                       <span className="text-emerald-300">{a.bullishPct}%B</span>
                       <span>
-                        {liveVsSt ? `ST:${liveVsSt}` : a.regimeLabel.split(' ')[0]}
-                        {a.adx != null ? ` · ADX ${fmt(a.adx, 0)}` : ''}
+                        {a.conflict
+                          ? `Board ${a.boardSide || '—'}≠TF`
+                          : a.isChop
+                            ? `CHOP${liveVsSt ? ` · Px${liveVsSt === 'BULL' ? '>' : '<'}ST` : ''}`
+                            : `${a.side || ((a.dir ?? 0) > 0 ? 'LONG' : 'SHORT')} SYNC${a.adx != null ? ` · ADX ${fmt(a.adx, 0)}` : ''}`}
                       </span>
                       <span className="text-rose-300">{a.bearishPct}%S</span>
                     </div>
                     {a.entryBadge && (
                       <div className={`text-[8px] font-mono font-black truncate pt-0.5 ${
-                        a.allowAutoEntry
-                          ? 'text-emerald-300'
-                          : a.entryAction === 'LATE_EXHAUSTED'
-                            ? 'text-rose-300'
-                            : 'text-amber-300'
+                        a.conflict
+                          ? 'text-red-300'
+                          : a.allowAutoEntry
+                            ? 'text-emerald-300'
+                            : a.entryAction === 'LATE_EXHAUSTED'
+                              ? 'text-rose-300'
+                              : 'text-amber-300'
                       }`}>
                         {a.entryBadge}
                       </div>
@@ -2362,9 +2601,26 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       29-STRAT {sc.side ?? 'FLAT'}{sc.side ? ` ${sc.confidence}%` : ''}{r.strategyFit ? ` · ${r.strategyFit}` : ''}
                     </span>
                   )}
-                  <span className="px-1.5 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-200 font-black" title="Full 100% CoinDCX Wallet Auto-Deployment + wallet-tier leverage (below ₹10,000 → 10x, ₹10,000+ → 5x)">
+                  <span className="px-1.5 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-200 font-black" title="Configured Wallet Deploy % & Leverage">
                     ⚡ {walletDeployPct}% Wallet · {activeLeverage}x LEV
                   </span>
+                  {superSizingOn && market !== 'INDIA' && (() => {
+                    const aiPlan = computeSuperSizingPreview(r, {
+                      totalWalletINR: effectiveWalletINR,
+                      availableWalletINR: isLiveModeConfig ? effectiveWalletINR : virtualPaperAvailINR,
+                      userMaxDeployPct: walletDeployPct,
+                      maxRiskPerTradePct: auto?.riskCaps?.maxRiskPerTradePct ?? 2,
+                    });
+                    return (
+                      <span
+                        data-testid={`mtf-ai-sizing-${r.symbol}`}
+                        className="px-1.5 py-0.5 rounded border border-emerald-400/50 bg-emerald-500/15 text-emerald-200 font-black"
+                        title={`Superintelligence Sizing Agent (${isLiveModeConfig ? 'LIVE' : 'VIRTUAL PAPER'} ₹${Math.round(effectiveWalletINR).toLocaleString('en-IN')}): Alloc ${aiPlan.walletDeployPct}% (₹${aiPlan.marginINR}) · Risk ${aiPlan.riskPct}% (₹${aiPlan.riskINR}) · Target R:R 1:${aiPlan.rrT2} · Safe Lev ${aiPlan.leverage}x (${aiPlan.liqBufferMult}× SL cushion)`}
+                      >
+                        🧠 AI: {aiPlan.walletDeployPct}% (₹{aiPlan.marginINR.toLocaleString('en-IN')}) · Risk {aiPlan.riskPct}% · 1:{aiPlan.rrT2} · {aiPlan.leverage}x
+                      </span>
+                    );
+                  })()}
                   {r.luxSummary && (
                     <span
                       className={`px-1.5 py-0.5 rounded border font-black ${

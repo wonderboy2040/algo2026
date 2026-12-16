@@ -48,6 +48,7 @@ import { SUPER_TIERS } from './superIntel.js';
 // v21.41.0 [ENTRY QUOTE FRESHNESS] — shared liveFeed ingest-age probe.
 import { quoteFreshness, entryFeedKeys } from '../liveFeed.js';
 import { walletLeverageForEquityINR, feeBreakevenFloor, defaultRoundTripFeePct, evaluateFeeAwareReversalExit } from '../exec/sizing.js';
+import { computeSuperSizingPlan } from './superSizingAgent.js';
 // v21.23.15 [PHASE-3 PERSISTENCE]: config + state ab encrypted durable
 // mirror par bhi jaate hain — Render spin-down se auto-config (enabled /
 // desk scope / live mode) aur day counters reset nahi hote.
@@ -162,6 +163,8 @@ export const MTF_AUTO_TICK_SEC = 60;
 const MAX_EVENTS = 200;
 const TIME_STOP_GRACE_MS = 4 * 60_000; // watcher ko SL/T1/T2 ka mauka do
 
+export const CORE_4_UNIVERSE = Object.freeze(['BTC', 'ETH', 'XAU', 'XAG']);
+
 export const MTF_AUTO_DEFAULTS = {
   enabled: false,                  // opt-in — default OFF (paper only)
   // v21.24.0 PHASE 0 [LIVE ENTRY PAUSE]: existing LIVE positions ka deep
@@ -189,6 +192,9 @@ export const MTF_AUTO_DEFAULTS = {
   //     aligned · not-CONFLICT · PAKKA cert); false = permissive legacy floor.
   liquidUniverseRestrict: false,
   liquidUniverse: ['BTC', 'ETH', 'XAU', 'XAG', 'SOL', 'XRP'],
+  cryptoUniverseMode: 'ALL_CRYPTO', // 'CORE_4' | 'ALL_CRYPTO'
+  superSizingEnabled: false,        // CoinDCX MTF Board UI arms true; legacy tests keep false unless set
+  paperWalletAmountINR: null,       // Manual Virtual Paper Wallet INR (null = fallback to walletAmountINR)
   mtfStrictFilter: true,
   minScore: 75,                    // user spec: 75+ ACTION/STRONG
   // v21.41.0 [STRONG/ELITE-ONLY AUTO]: default ON — auto entries (paper AND
@@ -590,7 +596,7 @@ const CLAMPS = {
   cooldownMin: [5, 720],
   inrPerUsdt: [40, 150],
   walletAmountINR: [500, 10000000],
-  walletDeployPct: [10, 100],
+  walletDeployPct: [5, 100],
   belowTenKLeverage: [1, 20],
   aboveTenKLeverage: [1, 20],
   postSuccessCooldownMin: [0, 120],   // v21.23.6: 0 = cooldown OFF; max 2h
@@ -887,6 +893,27 @@ function _sanitizeCfg(cfg) {
       ? Array.from(new Set(norm)).slice(0, 40)
       : [...MTF_AUTO_DEFAULTS.liquidUniverse];
   }
+  {
+    const rawU = String(cfg.cryptoUniverseMode || '').trim().toUpperCase();
+    if (rawU === 'CORE_4') {
+      out.cryptoUniverseMode = 'CORE_4';
+      out.liquidUniverseRestrict = true;
+      out.liquidUniverse = [...CORE_4_UNIVERSE];
+    } else if (rawU === 'ALL_CRYPTO') {
+      out.cryptoUniverseMode = 'ALL_CRYPTO';
+      out.liquidUniverseRestrict = false;
+    } else {
+      const isCore4Restrict = out.liquidUniverseRestrict === true
+        && out.liquidUniverse.length > 0
+        && out.liquidUniverse.length <= CORE_4_UNIVERSE.length
+        && out.liquidUniverse.every(s => CORE_4_UNIVERSE.includes(s));
+      out.cryptoUniverseMode = isCore4Restrict ? 'CORE_4' : 'ALL_CRYPTO';
+    }
+  }
+  out.superSizingEnabled = cfg.superSizingEnabled === true;
+  out.paperWalletAmountINR = (cfg.paperWalletAmountINR != null && Number(cfg.paperWalletAmountINR) > 0)
+    ? clampN(cfg.paperWalletAmountINR, 500, 100_000_000, 10000)
+    : null;
   out.mtfStrictFilter = cfg.mtfStrictFilter !== false;
   out.paperLiveParity = cfg.paperLiveParity !== false;
   // v21.44.2 [LEAN ENTRY LANE] — default ON; explicit opt-out only. Env
@@ -1146,7 +1173,7 @@ export function computeEffectiveRiskCaps(cfg = MTF_AUTO_DEFAULTS, walletINR = nu
   const levCap = clampN(cfg?.maxLeverage, 0, 20, 0);
   const effectiveLeverage = levCap > 0 ? Math.min(tierLeverage, levCap) : tierLeverage;
 
-  const configuredDeploy = clampN(cfg?.walletDeployPct ?? 100, 10, 100, 100);
+  const configuredDeploy = clampN(cfg?.walletDeployPct ?? 100, 5, 100, 100);
   const deployCap = clampN(cfg?.maxWalletDeployPct, 0, 100, 0);
   const effectiveWalletDeployPct = deployCap > 0
     ? Math.min(configuredDeploy, deployCap)
@@ -1593,7 +1620,7 @@ export function computeWallet95Deployment({
     ? Number(walletINR)
     : (Number(freeUsdt) > 0 ? Number(freeUsdt) * fx : (Number(cfg?.walletAmountINR) || 10000));
   const wUSDT = Number(freeUsdt) > 0 ? Number(freeUsdt) : +(wINR / fx).toFixed(4);
-  const pct = clampN(deployPct ?? cfg?.walletDeployPct ?? 100, 10, 100, 100);
+  const pct = clampN(deployPct ?? cfg?.walletDeployPct ?? 100, 5, 100, 100);
   const lev = Number(leverage) > 0 ? Number(leverage) : computeMtfWalletLeverage(wINR, cfg);
   const deployedWalletINR = +(wINR * (pct / 100)).toFixed(2);
   const deployedWalletUSDT = +(wUSDT * (pct / 100)).toFixed(4);
@@ -1623,6 +1650,46 @@ export function computeWallet95Deployment({
   };
 }
 export const computeWallet100Deployment = computeWallet95Deployment;
+
+/**
+ * Virtual Paper Wallet accounting for MTF Auto Paper (CoinDCX Crypto/Metals).
+ * Tracks user-configured manual paper capital minus margin locked by open
+ * virtual paper positions so Auto Paper only deploys within available virtual funds.
+ */
+export function getVirtualPaperWalletSnapshot(cfg = MTF_AUTO_DEFAULTS, stateArg = null) {
+  const st = stateArg || _loadState();
+  const customConfigured = cfg?.paperWalletAmountINR != null && Number(cfg.paperWalletAmountINR) > 0;
+  const configuredINR = customConfigured
+    ? Number(cfg.paperWalletAmountINR)
+    : (Number(cfg?.walletAmountINR) > 0 ? Number(cfg.walletAmountINR) : 10000);
+  const openPaperCrypto = (st?.book || []).filter(b =>
+    b && b.status === 'OPEN'
+    && String(b.executionMode || '').toUpperCase() !== 'LIVE'
+    && String(b.market || '').toUpperCase() !== 'INDIA'
+  );
+  let lockedMarginINR = 0;
+  for (const b of openPaperCrypto) {
+    const dep = Number(b.deployedWalletINR);
+    if (Number.isFinite(dep) && dep > 0) {
+      lockedMarginINR += dep;
+    } else {
+      const m = Number(b.marginINR);
+      if (Number.isFinite(m) && m > 0) lockedMarginINR += m;
+    }
+  }
+  lockedMarginINR = +lockedMarginINR.toFixed(2);
+  const availableINR = Math.max(0, +(configuredINR - lockedMarginINR).toFixed(2));
+  const fx = clampN(cfg?.inrPerUsdt, 40, 150, 106);
+  return {
+    customConfigured,
+    configuredINR: +configuredINR.toFixed(2),
+    lockedMarginINR,
+    availableINR,
+    availableUSDT: +(availableINR / fx).toFixed(4),
+    openCount: openPaperCrypto.length,
+    fxRate: fx,
+  };
+}
 
 /**
  * v21.22.0 USER SPEC #3 & #4:
@@ -4935,7 +5002,9 @@ export async function mtfAutoTick(p = {}) {
             for (const row of [
               ...(board.rows || []),
               ...(Array.isArray(board.autoPoolRows) ? board.autoPoolRows : []),
+              ...(Array.isArray(board.universalRows) ? board.universalRows : []),
               ...(Array.isArray(board.metalsRows) ? board.metalsRows : []),
+              ...(Array.isArray(board.metalsRowsAll) ? board.metalsRowsAll : []),
               ...(Array.isArray(board.equitySimRows) ? board.equitySimRows : []),
             ]) {
               const sKey = normalizeLinkSymbol(row?.symbol, market) || String(row?.symbol || '').toUpperCase();
@@ -5240,15 +5309,17 @@ export async function mtfAutoTick(p = {}) {
       if (!sym || openSymbols.has(sym)) { out.skipped.push(`${sym}: already open`); continue; }
       const rowDesk = String(row.market || '').toUpperCase();
       const isPerpRow = market !== 'INDIA' && rowDesk !== 'GLOBALFUTURES';
-      // ---------- v21.50.0 [LIQUID-UNIVERSE RESTRICTION] ----------
-      // Applies to crypto/metals perp rows only (leaves INDIA equities and
-      // GLOBALFUTURES Equity SIM rows unaffected).
-      if (isPerpRow && cfg.liquidUniverseRestrict !== false) {
-        const uni = Array.isArray(cfg.liquidUniverse) && cfg.liquidUniverse.length
-          ? cfg.liquidUniverse
-          : MTF_AUTO_DEFAULTS.liquidUniverse;
+      // ---------- v21.50.0 [LIQUID-UNIVERSE RESTRICTION] + CORE_4 / ALL_CRYPTO TOGGLE ----------
+      // Applies to crypto/metals perp rows (and EQUITY SIM when strictly CORE_4).
+      const universeIsCore4 = cfg.cryptoUniverseMode === 'CORE_4';
+      if ((isPerpRow && cfg.liquidUniverseRestrict === true) || (market !== 'INDIA' && universeIsCore4)) {
+        const uni = universeIsCore4
+          ? CORE_4_UNIVERSE
+          : (Array.isArray(cfg.liquidUniverse) && cfg.liquidUniverse.length
+              ? cfg.liquidUniverse
+              : MTF_AUTO_DEFAULTS.liquidUniverse);
         if (uni.length > 0 && !uni.includes(sym)) {
-          out.skipped.push(`${sym}: outside liquid-universe (${uni.join('/')}) — auto lane restricted`);
+          out.skipped.push(`${sym}: outside ${universeIsCore4 ? 'Core-4 (BTC/ETH/XAU/XAG)' : 'liquid-universe'} (${uni.join('/')}) — auto lane restricted`);
           continue;
         }
       }
@@ -5440,10 +5511,28 @@ export async function mtfAutoTick(p = {}) {
         if (!(livePx > 0)) { out.skipped.push(`${sym}: no live USDC sim quote (equity-sim feed coverage)`); continue; }
       }
 
-      // v21.18.0 + v21.22.0 WALLET-AMOUNT LEVERAGE (< ₹10,000 → 10x, ≥ ₹10,000 → 5x)
-      // + v21.24.0 PHASE 0 EFFECTIVE RISK CAPS (pct-based risk, leverage cap,
-      // wallet-deploy cap) — same helper as UC flip-reverse + status.
-      const effectiveWalletINR = Number(p.walletEquityINR) > 0 ? Number(p.walletEquityINR) : Number(cfg.walletAmountINR) || 10000;
+      // v21.18.0 + v21.22.0 WALLET-AMOUNT LEVERAGE + VIRTUAL PAPER WALLET ISOLATION:
+      // Determine live intent early so Paper Mode NEVER leaks live CoinDCX equity
+      // when operator configured a manual Virtual Paper Wallet (`paperWalletAmountINR`).
+      const pLiveFloor = lane.leanFloor != null ? lane.leanFloor : effectiveLiveFloor(cfg, cfg.executionMode === 'live');
+      const isEliteOrStrong = strongOnly
+        ? isStrongSignal(row)
+        : (row.tier === 'ELITE' || row.tier === 'STRONG' || Number(row.superScore) >= pLiveFloor);
+      const wantLiveOrder = cfg.liveEntryPaused !== true && !isSimRow &&
+        Boolean(siteLiveForDesk(p, row.market)) &&
+        (cfg.executionMode === 'live' || cfg.autoSyncSiteLive !== false) &&
+        isEliteOrStrong;
+
+      const virtualPaperWallet = !wantLiveOrder && market !== 'INDIA' && Number(cfg.paperWalletAmountINR) > 0
+        ? getVirtualPaperWalletSnapshot(cfg)
+        : null;
+      const effectiveWalletINR = virtualPaperWallet
+        ? virtualPaperWallet.configuredINR
+        : (Number(p.walletEquityINR) > 0 ? Number(p.walletEquityINR) : Number(cfg.walletAmountINR) || 10000);
+      if (virtualPaperWallet && virtualPaperWallet.availableINR < 50) {
+        out.skipped.push(`${sym}: Virtual Paper Wallet exhausted (₹${virtualPaperWallet.lockedMarginINR} locked / ₹${virtualPaperWallet.configuredINR})`);
+        continue;
+      }
       const riskCaps = computeEffectiveRiskCaps(cfg, effectiveWalletINR);
 
       // v21.48.0 [DYNAMIC ENTRY RECALCULATION]: static plan prices are stale by
@@ -5537,9 +5626,9 @@ export async function mtfAutoTick(p = {}) {
       // auto book shows negative rolling expectancy / elevated ruin probability,
       // throttle per-trade risk budget strictly downward (0.60x..1.00x).
       const symLev = symbolLeverageFor(cfg, sym);
-      const leverage = symLev != null ? symLev : riskCaps.effectiveLeverage;
-      const w95 = computeWallet95Deployment({
-        walletINR: effectiveWalletINR,
+      let leverage = symLev != null ? symLev : riskCaps.effectiveLeverage;
+      let w95 = computeWallet95Deployment({
+        walletINR: virtualPaperWallet ? virtualPaperWallet.availableINR : effectiveWalletINR,
         leverage,
         fxRate,
         deployPct: metalsMode
@@ -5562,17 +5651,92 @@ export async function mtfAutoTick(p = {}) {
         const mc = simulateMonteCarloRisk(rArr, { riskPerTradePct: Number(cfg.riskPerTradePct) || 1 });
         return (mc.ok && mc.recommendedRiskScale < 1.0) ? Math.max(0.6, mc.recommendedRiskScale) : 1.0;
       })();
-      const pLiveFloor = lane.leanFloor != null ? lane.leanFloor : effectiveLiveFloor(cfg, cfg.executionMode === 'live');
-      const isEliteOrStrong = strongOnly
-        ? isStrongSignal(row)
-        : (row.tier === 'ELITE' || row.tier === 'STRONG' || Number(row.superScore) >= pLiveFloor);
-      const wantLiveOrder = cfg.liveEntryPaused !== true && !isSimRow &&
-        Boolean(siteLiveForDesk(p, row.market)) &&
-        (cfg.executionMode === 'live' || cfg.autoSyncSiteLive !== false) &&
-        isEliteOrStrong;
+
+      let _slUsed = _sl;
+      let _t1Used = _t1;
+      let _t2Used = _t2;
+      let _riskUsed = _risk;
+      let superSizingPlan = null;
       let qty;
       let notionalCapINR;
-      if (!wantLiveOrder && cfg.paperWalletLeverageSizing === true && effectiveWalletINR > 0) {
+
+      if (cfg.superSizingEnabled === true && isUsd && !isSimRow && effectiveWalletINR > 0) {
+        const recentClosed = (_loadState().book || [])
+          .filter(b => b && b.status === 'CLOSED' && String(b.market || '').toUpperCase() !== 'INDIA')
+          .slice(-6)
+          .reverse();
+        let consecLosses = 0;
+        for (const b of recentClosed) {
+          if (Number(b.pnl) < 0) consecLosses += 1;
+          else break;
+        }
+        const availForPlan = virtualPaperWallet
+          ? virtualPaperWallet.availableINR
+          : Math.max(0, effectiveWalletINR);
+        superSizingPlan = computeSuperSizingPlan({
+          signal: {
+            ...row,
+            symbol: sym,
+            entry: _entry,
+            stopLoss: _sl,
+            t1: _t1,
+            t2: _t2,
+          },
+          wallet: {
+            mode: wantLiveOrder ? 'live' : 'paper',
+            totalWalletINR: effectiveWalletINR,
+            availableWalletINR: availForPlan,
+            fxRate,
+            consecutiveLosses: consecLosses,
+          },
+          caps: {
+            userMaxDeployPct: metalsMode
+              ? Math.min(Number(cfg.metalsWalletDeployPct) || 45, Number(riskCaps.effectiveWalletDeployPct) || 100)
+              : riskCaps.effectiveWalletDeployPct,
+            maxRiskPerTradePct: Number(riskCaps.maxRiskPerTradePct) || 2.0,
+            maxLeverageCap: Number(cfg.maxLeverage) || 0,
+            closeAtTp1: cfg.closeAtTp1 !== false,
+          },
+          cfg,
+        });
+        if (!superSizingPlan.canAllocate) {
+          out.skipped.push(`${sym}: ${superSizingPlan.blockReason}`);
+          continue;
+        }
+        leverage = superSizingPlan.leverage;
+        if (superSizingPlan.stopLoss > 0 && ((row.side === 'LONG' && superSizingPlan.stopLoss < _entry) || (row.side === 'SHORT' && superSizingPlan.stopLoss > _entry))) {
+          _slUsed = superSizingPlan.stopLoss;
+        }
+        if (superSizingPlan.target1 > 0 && ((row.side === 'LONG' && superSizingPlan.target1 > _entry) || (row.side === 'SHORT' && superSizingPlan.target1 < _entry))) {
+          _t1Used = superSizingPlan.target1;
+        }
+        if (superSizingPlan.target2 > 0 && ((row.side === 'LONG' && superSizingPlan.target2 >= _t1Used) || (row.side === 'SHORT' && superSizingPlan.target2 <= _t1Used))) {
+          _t2Used = superSizingPlan.target2;
+        }
+        _riskUsed = Math.max(1e-9, Math.abs(_entry - _slUsed));
+        qty = splitDenom > 1
+          ? +(Math.floor((superSizingPlan.qty / splitDenom) * 10000) / 10000)
+          : superSizingPlan.qty;
+        const planDeployedINR = +(superSizingPlan.requiredMarginINR / splitDenom).toFixed(2);
+        const planDeployedUSDT = +(planDeployedINR / fxRate).toFixed(4);
+        const planBpINR = +(planDeployedINR * leverage).toFixed(2);
+        const planBpUSDT = +(planBpINR / fxRate).toFixed(4);
+        w95 = {
+          ...w95,
+          walletDeployPct: superSizingPlan.walletDeployPct,
+          walletTotalINR: +effectiveWalletINR.toFixed(2),
+          walletTotalUSDT: +(effectiveWalletINR / fxRate).toFixed(4),
+          deployedWalletINR: planDeployedINR,
+          deployedWalletUSDT: planDeployedUSDT,
+          leverage,
+          buyingPowerINR: planBpINR,
+          buyingPowerUSDT: planBpUSDT,
+          exchangeSafeInitialMarginINR: planDeployedINR,
+          exchangeSafeInitialMarginUSDT: planDeployedUSDT,
+        };
+        notionalCapINR = Math.max(Number(cfg.maxNotionalPerTradeINR) || 0, Math.ceil(planBpINR));
+        _logEvent('super-sizing', `🧠 AI Sizing ${sym}: ${superSizingPlan.summary} · ${superSizingPlan.leverageReason}`);
+      } else if (!wantLiveOrder && cfg.paperWalletLeverageSizing === true && effectiveWalletINR > 0) {
         // Paper wallet × leverage (10x/20x/25x/50x) quantity sizing using configured CoinDCX INR rate.
         const bpNative = (isUsd ? w95.buyingPowerUSDT : w95.buyingPowerINR) / splitDenom;
         const rawWalletQty = bpNative / _entry;
@@ -5581,7 +5745,7 @@ export async function mtfAutoTick(p = {}) {
       } else {
         const riskBudget = ((isUsd ? riskCaps.effectiveRiskINR / fxRate : riskCaps.effectiveRiskINR)
           / splitDenom) * mcRiskScale; // USDT | INR
-        const rawQty = riskBudget / _risk;
+        const rawQty = riskBudget / _riskUsed;
         qty = isUsd ? Math.floor(rawQty * 10000) / 10000 : Math.floor(rawQty);
         notionalCapINR = Math.min(
           cfg.maxNotionalPerTradeINR,
@@ -5591,14 +5755,14 @@ export async function mtfAutoTick(p = {}) {
         if (qty > capQty) qty = isUsd ? Math.floor(capQty * 10000) / 10000 : Math.floor(capQty);
       }
       const minQty = isUsd ? 0.0001 : 1;
-      if (!(qty >= minQty)) { out.skipped.push(`${sym}: qty too small after caps (SL ${_risk.toFixed(4)})`); continue; }
+      if (!(qty >= minQty)) { out.skipped.push(`${sym}: qty too small after caps (SL ${_riskUsed.toFixed(4)})`); continue; }
 
       const riskSizing = computeRiskBasedSizing({
         walletINR: effectiveWalletINR,
-        riskPerTradeINR: riskCaps.effectiveRiskINR,
-        riskPerTradePct: riskCaps.activeRiskPct,
+        riskPerTradeINR: superSizingPlan ? superSizingPlan.riskINR : riskCaps.effectiveRiskINR,
+        riskPerTradePct: superSizingPlan ? superSizingPlan.riskPct : riskCaps.activeRiskPct,
         entry: _entry,
-        stopLoss: _sl,
+        stopLoss: _slUsed,
         maxNotionalINR: notionalCapINR,
         leverage,
         fxRate: isUsd ? fxRate : 1,
@@ -6104,7 +6268,7 @@ export async function mtfAutoTick(p = {}) {
       const res = paper.openPaperTrade?.({
         symbol: sym,
         direction: row.side,
-        entry: _entry, qty, stopLoss: _sl, target1: _t1, target2: _t2,
+        entry: _entry, qty, stopLoss: _slUsed, target1: _t1Used, target2: _t2Used,
         market: execMarket,
         leverage,
         fxRate: isUsd ? fxRate : null,
@@ -6118,6 +6282,7 @@ export async function mtfAutoTick(p = {}) {
           superSymbol: row.symbol, leverage, walletINR: effectiveWalletINR,
           walletDeployPct: w95.walletDeployPct, deployedWalletINR: w95.deployedWalletINR,
           buyingPowerINR: w95.buyingPowerINR, feeBreakevenPrice: feeBePrice,
+          superSizing: superSizingPlan,
         },
         label: `MTF AUTO · ${row.tier} ${row.superScore} · ${leverage}x (${w95.walletDeployPct}% Wallet) · ${row.label} ${row.holdMin}m · ${isUsd ? 'USDT' : '₹'}`,
       });
@@ -6132,10 +6297,10 @@ export async function mtfAutoTick(p = {}) {
       // and DO NOT push any untraded entry into _state.book or Deep Monitor!
       let liveOrderResult = null;
       let finalQty = qty;
-      let finalEntry = entry;
-      let finalSl = sl;
-      let finalT1 = t1;
-      let finalT2 = t2;
+      let finalEntry = _entry;
+      let finalSl = _slUsed;
+      let finalT1 = _t1Used;
+      let finalT2 = _t2Used;
       if (wantLiveOrder) {
         // v21.46.x [CONFIG-GEN FENCE]: this tick snapshotted `cfg` at start
         // (line ~3954). A live→paper save POSTed mid-tick replaces the
@@ -6159,12 +6324,12 @@ export async function mtfAutoTick(p = {}) {
         }
         try {
           const marginUsdtVal = isUsd && effectiveWalletINR > 0
-            ? Math.min(+((qty * entry) / leverage).toFixed(4), w95.exchangeSafeInitialMarginUSDT)
-            : (isUsd ? +((qty * entry) / leverage).toFixed(4) : null);
+            ? Math.min(+((qty * _entry) / leverage).toFixed(4), w95.exchangeSafeInitialMarginUSDT)
+            : (isUsd ? +((qty * _entry) / leverage).toFixed(4) : null);
 
           liveOrderResult = await p.liveExecute({
             symbol: sym, market: execMarket, side: row.side,
-            entry: _entry, stopLoss: _sl, target1: _t1, target2: _t2,
+            entry: _entry, stopLoss: _slUsed, target1: _t1Used, target2: _t2Used,
             qty, leverage, marginUSDT: marginUsdtVal,
             walletINR: effectiveWalletINR,
             walletDeployPct: w95.walletDeployPct,
@@ -6172,6 +6337,7 @@ export async function mtfAutoTick(p = {}) {
             deployedWalletUSDT: w95.deployedWalletUSDT,
             buyingPowerINR: w95.buyingPowerINR,
             buyingPowerUSDT: w95.buyingPowerUSDT,
+            superSizing: superSizingPlan,
             row,
           });
           if (!liveOrderResult?.ok) {
@@ -6275,6 +6441,7 @@ export async function mtfAutoTick(p = {}) {
         riskUsdt: isUsd ? +(finalQty * finalRiskPerUnit).toFixed(4) : null,
         notional: +(finalQty * finalEntry * (isUsd ? fxRate : 1)).toFixed(2),   // INR budget ke liye
         notionalUsdt: isUsd ? +(finalQty * finalEntry).toFixed(4) : null,
+        superSizing: superSizingPlan,
         openedAt: now, dayKey: dayKeyFor(execMarket),
         status: 'OPEN', closeReason: null, closedAt: null, pnl: null,
         drivers: row.drivers?.slice(0, 3) || [],
@@ -6737,9 +6904,12 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
   // kare, warna ₹10,000 configured par ₹100 risk dikhta tha jabki real wallet
   // ~₹1,385 thi (actual risk budget ₹13.85). Caller wallet na de to
   // configured value hi fallback hai (paper/offline status).
-  const effectiveWalletINR = Number(opts?.walletINR) > 0
-    ? Number(opts.walletINR)
-    : (Number(cfg.walletAmountINR) > 0 ? Number(cfg.walletAmountINR) : 10000);
+  const paperWalletSnap = getVirtualPaperWalletSnapshot(cfg, st);
+  const effectiveWalletINR = (cfg.executionMode !== 'live' && paperWalletSnap.customConfigured)
+    ? paperWalletSnap.configuredINR
+    : (Number(opts?.walletINR) > 0
+        ? Number(opts.walletINR)
+        : (Number(cfg.walletAmountINR) > 0 ? Number(cfg.walletAmountINR) : 10000));
   // v21.24.0 PHASE 0 — effective caps (configured values status me as-is
   // rehte hain for backward compatibility; UI/audit effective values padhte hain).
   const riskCaps = computeEffectiveRiskCaps(cfg, effectiveWalletINR);
@@ -6834,6 +7004,14 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     proExitPolicy: cfg.proExitPolicy !== false,
     closeAtTp1: cfg.closeAtTp1 !== false,
     paperWalletLeverageSizing: cfg.paperWalletLeverageSizing !== false,
+    paperWalletAmountINR: cfg.paperWalletAmountINR ?? null,
+    paperWallet: paperWalletSnap,
+    cryptoUniverseMode: cfg.cryptoUniverseMode || 'ALL_CRYPTO',
+    liquidUniverseRestrict: cfg.liquidUniverseRestrict === true,
+    liquidUniverse: Array.isArray(cfg.liquidUniverse) ? cfg.liquidUniverse : [...MTF_AUTO_DEFAULTS.liquidUniverse],
+    core4Symbols: [...CORE_4_UNIVERSE],
+    superSizingEnabled: cfg.superSizingEnabled === true,
+    lastSuperSizing: [...(st.book || [])].reverse().find(b => b?.superSizing)?.superSizing || null,
     preTp1Trail: preTp1TrailMode(),
     // v21.47.3 [MANUAL EXIT LEVERS] — surface the two loss-side exit guards so
     // the UI's ON/OFF toggles can read + flip them (adverse-protective cut +

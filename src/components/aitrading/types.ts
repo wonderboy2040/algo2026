@@ -2589,6 +2589,9 @@ export interface NseFnoLivePosition {
   trailing?: string | null;
   peakPrice?: number;
   lastLtp?: number | null;
+  tickSource?: string | null;
+  tickAgeMs?: number | null;
+  livePnlINR?: number | null;
   bookedPnlINR?: number;
   closePrice?: number | null;
   pnlINR?: number | null;
@@ -2635,6 +2638,10 @@ export interface NseFnoAutoStatus {
   liveDayRealizedPnlINR: number;
   lastRunAt: number;
   lastDecision?: { at: number; action: string; contract?: string; score?: number; entry?: number; reason?: string } | null;
+  spotTicks?: {
+    NIFTY?: AngelLiveTick | null;
+    SENSEX?: AngelLiveTick | null;
+  };
   liveOpen: NseFnoLivePosition[];
   liveClosed: NseFnoLivePosition[];
   paperOpen: Record<string, unknown>[];

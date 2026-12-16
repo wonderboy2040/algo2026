@@ -1279,6 +1279,64 @@ export function stopAngelFeed() {
   _status.state = 'free';
 }
 
+let _spotRefreshInFlight = null;
+let _lastSpotRefreshAt = 0;
+
+/**
+ * Ultrafast SmartAPI LTP fallback for NIFTY & SENSEX spots whenever WS ticks
+ * pause/idle (> maxAgeMs), ensuring real-time index display stays sub-second.
+ */
+export async function refreshAngelSpotTicksIfIdle(maxAgeMs = 1800) {
+  if (!angelFeedEnabled() || !angelConnected()) return false;
+  if (!_session?.jwtToken || _session.dayIST !== istDayKey()) return false;
+  const now = Date.now();
+  if (now - _lastSpotRefreshAt < 1000) return false;
+  const targets = ['NIFTY', 'SENSEX'].filter(sym => {
+    const cur = _hub.get(sym);
+    return !cur || (now - cur.receivedAt) > maxAgeMs;
+  });
+  if (targets.length === 0) return true;
+  if (_spotRefreshInFlight) return _spotRefreshInFlight;
+  _lastSpotRefreshAt = now;
+  _spotRefreshInFlight = (async () => {
+    let anyOk = false;
+    await Promise.allSettled(targets.map(async (sym) => {
+      const info = ANGEL_INDEX_TOKENS[sym];
+      if (!info) return;
+      try {
+        const res = await angelPrivate('/rest/secure/angelbroking/order/v1/getLtpData', {
+          method: 'POST',
+          body: {
+            exchange: info.exch,
+            tradingsymbol: sym === 'NIFTY' ? 'Nifty 50' : 'SENSEX',
+            symboltoken: info.token,
+          },
+        });
+        const ltp = Number(res?.ltp);
+        if (ltp > 0) {
+          const prevClose = Number(res?.close) || Number(_hub.get(sym)?.prevClose) || 0;
+          ingestAngelParsedTick({
+            mode: 2,
+            exchangeType: info.exchangeType,
+            token: info.token,
+            ltp,
+            open: Number(res?.open) || ltp,
+            high: Number(res?.high) || ltp,
+            low: Number(res?.low) || ltp,
+            prev: prevClose > 0 ? prevClose : ltp,
+            vol: 0,
+            t: Math.floor(Date.now() / 1000),
+            tMs: Date.now(),
+          });
+          anyOk = true;
+        }
+      } catch { /* non-fatal spot poll */ }
+    }));
+    return anyOk;
+  })().finally(() => { _spotRefreshInFlight = null; });
+  return _spotRefreshInFlight;
+}
+
 export function restartAngelFeed() {
   stopAngelFeed();
   clearAngelTickCache();

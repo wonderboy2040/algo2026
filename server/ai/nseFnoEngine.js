@@ -31,6 +31,8 @@ import {
   angelScripMasterStatus,
   getAngelContractTick,
   getAngelHubSnapshot,
+  getAngelTick,
+  refreshAngelSpotTicksIfIdle,
   subscribeAngelTicks,
   watchAngelOptionContracts,
 } from './angelOne.js';
@@ -373,6 +375,7 @@ async function _openPaperOption(candidate, liveLtp, lots, sourceLabel) {
     expiry: candidate.expiry,
     iv: candidate.iv,
     lotSize: candidate.lotSize || (candidate.symbol === 'SENSEX' ? 20 : 75),
+    tradingSymbol: candidate.tradingSymbol || null,
     label: candidate.name,
     source: sourceLabel,
     sourceMeta: {
@@ -381,8 +384,34 @@ async function _openPaperOption(candidate, liveLtp, lots, sourceLabel) {
       trigger: candidate.marketLabTrigger || candidate.signalLabel,
       source: candidate.source,
       dte: candidate.dte,
+      tradingSymbol: candidate.tradingSymbol || null,
+      token: candidate.token || null,
+      exchange: candidate.exchange || null,
     },
   });
+  // Subscribe the paper option contract immediately so Angel WS ticks flow for it too
+  try {
+    if (angelFeedEnabled()) {
+      const resolved = candidate.token && candidate.exchange
+        ? {
+            token: candidate.token,
+            exchange: candidate.exchange,
+            tradingSymbol: candidate.tradingSymbol,
+            underlying: candidate.symbol,
+            expiry: candidate.expiry,
+            strike: candidate.strike,
+            optType: candidate.type,
+          }
+        : await resolveAngelOptionContract({
+            underlying: candidate.symbol,
+            expiry: candidate.expiry,
+            strike: candidate.strike,
+            optType: candidate.type,
+            tradingSymbol: candidate.tradingSymbol || null,
+          }).catch(() => null);
+      if (resolved) watchAngelOptionContracts([resolved]);
+    }
+  } catch { /* non-fatal */ }
   return { ...res, levels: lv };
 }
 
@@ -1135,15 +1164,126 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
   });
 }
 
+const _contractResolveAttemptedAt = new Map();
+
+async function _ensureOpenContractsSubscribed(liveOpen = [], paperOpen = []) {
+  if (!angelFeedEnabled()) return 0;
+  const now = Date.now();
+  const toWatch = [];
+
+  for (const p of liveOpen) {
+    if (p?.token && p?.exchange) {
+      toWatch.push({
+        token: p.token,
+        exchange: p.exchange,
+        tradingSymbol: p.tradingSymbol,
+        underlying: p.underlying,
+        expiry: p.expiry,
+        strike: p.strike,
+        optType: p.optType,
+      });
+    }
+  }
+
+  for (const t of paperOpen) {
+    const key = `${t.underlying}|${t.expiry}|${Math.round(Number(t.strike) || 0)}|${t.optType}`;
+    const metaTok = t.token || t.sourceMeta?.token;
+    const metaExch = t.exchange || t.sourceMeta?.exchange || (t.underlying === 'SENSEX' ? 'BFO' : 'NFO');
+    const metaSym = t.tradingSymbol || t.sourceMeta?.tradingSymbol || null;
+    if (metaTok) {
+      toWatch.push({
+        token: metaTok,
+        exchange: metaExch,
+        tradingSymbol: metaSym,
+        underlying: t.underlying,
+        expiry: t.expiry,
+        strike: t.strike,
+        optType: t.optType,
+      });
+      continue;
+    }
+    const lastTry = _contractResolveAttemptedAt.get(key) || 0;
+    if (now - lastTry < 15_000) continue;
+    _contractResolveAttemptedAt.set(key, now);
+    try {
+      const c = await resolveAngelOptionContract({
+        underlying: t.underlying,
+        expiry: t.expiry,
+        strike: t.strike,
+        optType: t.optType,
+        tradingSymbol: metaSym,
+      });
+      if (c) {
+        if (!t.tradingSymbol && c.tradingSymbol) t.tradingSymbol = c.tradingSymbol;
+        toWatch.push(c);
+      }
+    } catch { /* scrip master may still be loading */ }
+  }
+
+  if (toWatch.length > 0) {
+    return watchAngelOptionContracts(toWatch);
+  }
+  return 0;
+}
+
 export async function nseFnoStatus() {
   const cfg = loadNseFnoConfig();
   const state = loadNseFnoState();
   const globalCfg = loadConfig();
   const paper = getPaperSummary();
-  const paperOpen = (paper?.open || []).filter(t => t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
+  const rawPaperOpen = (paper?.open || []).filter(t => t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
   const paperClosedToday = (paper?.closedToday || []).filter(t => t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
-  const liveOpen = (state.livePositions || []).filter(p => p.status === 'OPEN' || p.status === 'UNKNOWN');
+  const rawLiveOpen = (state.livePositions || []).filter(p => p.status === 'OPEN' || p.status === 'UNKNOWN');
   const liveClosed = (state.livePositions || []).filter(p => p.status === 'CLOSED').slice(-30).reverse();
+
+  // Ensure open live & paper contracts stay subscribed on Angel One WebSocket 2.0
+  await _ensureOpenContractsSubscribed(rawLiveOpen, rawPaperOpen).catch(() => {});
+
+  const now = Date.now();
+  const liveOpen = rawLiveOpen.map(p => {
+    const ws = getAngelContractTick({
+      underlying: p.underlying,
+      expiry: p.expiry,
+      strike: p.strike,
+      optType: p.optType,
+      tradingSymbol: p.tradingSymbol,
+    }, 60_000);
+    const ltp = Number(ws?.ltp) > 0 ? Number(ws.ltp) : (Number(p.lastLtp) > 0 ? Number(p.lastLtp) : Number(p.entryPrice));
+    const livePnl = r2((p.bookedPnlINR || 0) + (ltp - Number(p.entryPrice || 0)) * Number(p.qty || 0));
+    return {
+      ...p,
+      lastLtp: ltp,
+      tickSource: ws?.ltp > 0 ? 'angel-ws' : (p.tickSource || 'last'),
+      tickAgeMs: ws?.receivedAt ? Math.max(0, now - ws.receivedAt) : null,
+      livePnlINR: livePnl,
+    };
+  });
+
+  const paperOpen = rawPaperOpen.map(t => {
+    const tradingSymbol = t.tradingSymbol || t.sourceMeta?.tradingSymbol || null;
+    const ws = getAngelContractTick({
+      underlying: t.underlying,
+      expiry: t.expiry,
+      strike: t.strike,
+      optType: t.optType,
+      tradingSymbol,
+    }, 60_000);
+    const ltp = Number(ws?.ltp) > 0 ? Number(ws.ltp) : (Number(t.lastPrice) > 0 ? Number(t.lastPrice) : Number(t.entry));
+    const qty = Number(t.qty || 1);
+    const lotSize = Number(t.lotSize || 1);
+    const livePnl = r2((ltp - Number(t.entry || 0)) * qty * lotSize);
+    return {
+      ...t,
+      tradingSymbol,
+      lastPrice: ltp,
+      tickSource: ws?.ltp > 0 ? 'angel-ws' : (t.tickSource || 'chain'),
+      tickAgeMs: ws?.receivedAt ? Math.max(0, now - ws.receivedAt) : null,
+      unrealizedPnl: livePnl,
+    };
+  });
+
+  const niftyTick = getAngelTick('NIFTY', 60_000);
+  const sensexTick = getAngelTick('SENSEX', 60_000);
 
   return {
     ok: true,
@@ -1161,6 +1301,10 @@ export async function nseFnoStatus() {
     liveDayRealizedPnlINR: livePositionsDayRealizedPnl(state),
     lastRunAt: state.lastRunAt,
     lastDecision: state.lastDecision,
+    spotTicks: {
+      NIFTY: niftyTick || null,
+      SENSEX: sensexTick || null,
+    },
     liveOpen,
     liveClosed,
     paperOpen,
@@ -1211,7 +1355,16 @@ export function nseFnoStreamHandler(req, res) {
     hasPending = true;
   });
 
-  // Initial snapshot immediately on connect
+  // Ensure any open LIVE & PAPER option contracts are subscribed immediately
+  try {
+    const stNow = loadNseFnoState();
+    const liveOpen = (stNow.livePositions || []).filter(p => p.status === 'OPEN' || p.status === 'UNKNOWN');
+    const paperOpen = (getPaperSummary()?.open || []).filter(t => t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
+    _ensureOpenContractsSubscribed(liveOpen, paperOpen).catch(() => {});
+  } catch { /* non-fatal */ }
+
+  // Initial snapshot immediately on connect (after quick idle-spot kick if needed)
+  refreshAngelSpotTicksIfIdle(2000).catch(() => {});
   const snap = getAngelHubSnapshot(-1);
   writeEvent('snapshot', {
     angel: angelPublicStatus(),
@@ -1220,6 +1373,7 @@ export function nseFnoStreamHandler(req, res) {
     asOf: Date.now(),
   });
 
+  // Ultrafast 100ms tick flush (10Hz when ticks are flowing, silent when idle)
   const flushTimer = setInterval(() => {
     if (dead) return;
     if (hasPending) {
@@ -1232,8 +1386,17 @@ export function nseFnoStreamHandler(req, res) {
         asOf: Date.now(),
       });
     }
-  }, 250);
+  }, 100);
   if (flushTimer.unref) flushTimer.unref();
+
+  // Keep NIFTY & SENSEX spot ultra-fresh during live hours even if WS briefly pauses
+  const spotTimer = setInterval(() => {
+    if (dead) return;
+    if (isNseMarketOpen() || isNseOpen()) {
+      refreshAngelSpotTicksIfIdle(1800).catch(() => {});
+    }
+  }, 1_500);
+  if (spotTimer.unref) spotTimer.unref();
 
   const pingTimer = setInterval(() => {
     if (dead) return;
@@ -1249,6 +1412,7 @@ export function nseFnoStreamHandler(req, res) {
   function cleanup() {
     dead = true;
     clearInterval(flushTimer);
+    clearInterval(spotTimer);
     clearInterval(pingTimer);
     unsub();
   }

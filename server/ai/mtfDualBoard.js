@@ -2570,7 +2570,7 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     ? Math.round(_winRates.reduce((s, v) => s + v, 0) / _winRates.length)
     : null;
   const cryptoPulse = isUsdtPerpDesk
-    ? buildCryptoMarketPulse(trimmed, metalsRowsAll, rows)
+    ? buildCryptoMarketPulse(trimmed, metalsRowsAll, [...autoPoolRows, ...rows])
     : null;
 
   const payload = {
