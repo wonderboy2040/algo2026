@@ -259,7 +259,8 @@ import { flagMatrixSnapshot, applyFlagChange } from './championChallenger.js';
 import { latencyRecorder } from './lib/latencyStats.js';
 import { mtfAutoTick, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, symbolLeverageFor, computeWallet95Deployment, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
 import { evaluateFastExitTripwire, evaluateAdverseProtectiveExit } from './tradeGuards.js';
-import { startSniper, stopSniper, sniperStatus } from './sniperEntryEngine.js';
+import { startSniper, stopSniper, sniperStatus, setSniperTriggerHandler } from './sniperEntryEngine.js';
+import { runCryptoAutoAudit, formatAuditMarkdownBrief } from './cryptoAutoAudit.js';
 // v21.29.0 [R2 RISK ARM] — arm blockers / typed override / SAFE preset.
 import { RISK_ACK_PHRASE, evaluateLiveArmRisk, evaluateLiveArmConfigPatch, describeDeskArmState } from './riskArm.js';
 // v21.26.0 AI SUPER INTELLIGENCE — per-trade tick agent. Owns only routing /
@@ -2541,6 +2542,21 @@ export function registerAITradingRoutes(app, deps) {
     }
   });
 
+  // Shared Antigravity + OpenMausBot live forensic audit endpoint
+  app.get('/api/ai/mtf-auto/audit', (req, res) => {
+    try {
+      const limit = Number(req.query?.limit) || 5;
+      const report = runCryptoAutoAudit({ limit, sniperStatus: sniperStatus() });
+      if (String(req.query?.format || '').toLowerCase() === 'markdown') {
+        return res.type('text/markdown').send(formatAuditMarkdownBrief(report));
+      }
+      res.set('Cache-Control', 'no-store');
+      return res.json({ ok: true, ...report });
+    } catch (e) {
+      jsonError(res, 500, 'mtf auto audit failed', e);
+    }
+  });
+
   // v21.37.0 [ENTRY SNIPER]: standalone toggle — does NOT touch mtf-auto
   // enabled state. Only flips cfg.sniperMode + starts/stops the WS listener.
   app.post('/api/ai/mtf-auto/sniper/toggle', (req, res) => {
@@ -4696,6 +4712,9 @@ export function registerAITradingRoutes(app, deps) {
         source: 'fast-3s',
       });
       for (const tr of (deepMon?.trades || [])) {
+        if (tr.ltp > 0 && (tr.execMarket === 'FUTURES' || tr.ccy === 'USDT')) {
+          paperQuotes[`FUTURES|${tr.symbol}`] = { price: tr.ltp, ts: Date.now(), src: 'coindcx-fut-rt' };
+        }
         if (tr.trailedStopLoss > 0 && (tr.executionMode === 'PAPER' || tr.paperId != null)) {
           // v21.23.13 [HINT-DOMAIN FIX]: deep-monitor rows `market:'CRYPTO'`
           // carry karte hain jabki unka paper-mirror row `market:'FUTURES'`
@@ -4960,6 +4979,8 @@ export function registerAITradingRoutes(app, deps) {
       })();
       return _deepTickInFlight;
     };
+
+  setSniperTriggerHandler(() => onAutoTradeDeepTick());
 
   startSignalRecheckLoop({
     getSignals,

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "smartai-crypto-auditor": {
+      "command": "node",
+      "args": [
+        "E:/Algo Deepseek/algo/scripts/algo-auditor-mcp.mjs"
+      ],
+      "env": {
+        "SMARTAI_DATA_DIR": "E:/Algo Deepseek/algo/server/data"
+      }
+    }
+  }
+}

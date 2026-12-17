@@ -484,6 +484,7 @@ export function openPaperTrade(input) {
       return {
         entry: lad.entry,
         stopLoss: lad.stopLoss,
+        initialStopLoss: lad.stopLoss,
         target1: t1 ? lad.targets[0] : null,
         target2: t2 ? lad.targets[t1 ? 1 : 0] : null,
         precision: lad.precision,
@@ -659,7 +660,8 @@ export function evaluatePaper(quotes, events = [], byMarket = null) {
     // "exit quality" numbers hain jo manual-trade tracker dikhata hai:
     // trade ne kitna diya (MFE) vs kitna maanga (MAE) vs kitna capture
     // hua (netPnl/R). Har tick par update — zero extra fetch.
-    const _risk0 = Math.abs(Number(t.entry) - Number(t.stopLoss)) || null;
+    const anchorSl = Number(t.initialStopLoss) > 0 ? Number(t.initialStopLoss) : Number(t.stopLoss);
+    const _risk0 = Math.abs(Number(t.entry) - anchorSl) || null;
     if (t.mfePrice == null || (isLong ? p > t.mfePrice : p < t.mfePrice)) t.mfePrice = _roundForTrade(p, t);
     if (t.maePrice == null || (isLong ? p < t.maePrice : p > t.maePrice)) t.maePrice = _roundForTrade(p, t);
     if (_risk0) {
@@ -679,8 +681,14 @@ export function evaluatePaper(quotes, events = [], byMarket = null) {
         // level pe book hota tha → violent bars pe systematically flattered
         // track-record.
         const slFill = isLong ? Math.min(p, t.stopLoss) : Math.max(p, t.stopLoss);
-        _closePart(t, t.remainingQty, slFill, 'SL_HIT');
-        events.push({ type: 'PAPER_CLOSE', symbol: t.symbol, direction: t.direction, price: slFill, pnl: t.realizedPnl, pnlNet: t.netPnl ?? null, note: 'Paper trade SL hit' });
+        const isProfitTrailClose = Boolean(
+          t.slTrailedAt
+          && Number(t.initialStopLoss) > 0
+          && (isLong ? (t.stopLoss > t.entry && slFill > t.entry) : (t.stopLoss < t.entry && slFill < t.entry))
+        );
+        const slReason = isProfitTrailClose ? 'TRAILED_SL_PROFIT_BOOKED' : 'SL_HIT';
+        _closePart(t, t.remainingQty, slFill, slReason);
+        events.push({ type: 'PAPER_CLOSE', symbol: t.symbol, direction: t.direction, price: slFill, pnl: t.realizedPnl, pnlNet: t.netPnl ?? null, note: isProfitTrailClose ? 'Paper trade profit-trailed SL booked' : 'Paper trade SL hit' });
         changed = true; continue;
       }
       if (hitT2) {

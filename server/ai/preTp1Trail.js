@@ -279,7 +279,7 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   const armedNormal = peakCoveredFee && peakR >= armR;
   const armedDefensive = peakCoveredFee && trendAdverse && peakR >= defensiveArmR;
   const armedRaw = armedNormal || armedDefensive;
-  const ageBlocked = Boolean(minAgeMs > 0 && ageMs != null && ageMs < minAgeMs && peakR < Math.max(0.85, armR + 0.15));
+  const ageBlocked = Boolean(minAgeMs > 0 && ageMs != null && ageMs < minAgeMs && peakR < Math.max(1.35, armR + 0.35));
   const armed = armedRaw && !ageBlocked;
 
   const noLossSl = isLong

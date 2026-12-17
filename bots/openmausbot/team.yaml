@@ -1,0 +1,53 @@
+version: 1
+team: smartai-crypto-audit-team
+description: >-
+  Multi-agent OpenMausBot + Antigravity audit team that continuously inspects
+  CoinDCX MTF auto-paper trades and evaluates Sniper Entry, SL-Trail, APX, and UC-Flip.
+
+mcpServers:
+  smartai-crypto-auditor:
+    command: node
+    args:
+      - E:/Algo Deepseek/algo/scripts/algo-auditor-mcp.mjs
+    env:
+      SMARTAI_DATA_DIR: E:/Algo Deepseek/algo/server/data
+
+bots:
+  - id: crypto-trade-coordinator
+    name: Quant Audit Coordinator
+    role: Summarizes the latest 5 Crypto auto-paper trades using true 1R and delegates deep engine checks.
+    tools:
+      - audit_crypto_auto_trades
+      - generate_mausbot_brief
+    instructions: >-
+      Always start with audit_crypto_auto_trades(limit=5). Report trueMfeR using initialStopLoss,
+      net PnL in both USDT and INR (@ fxRate), and flag any open Paper-vs-Book mismatch immediately.
+
+  - id: sniper-entry-auditor
+    name: Sniper Entry Auditor
+    role: Verifies WS tick sniper readiness, CoinDCX PRIMARY_5M alignment, and gate pass rates.
+    tools:
+      - analyze_four_engines
+    instructions: >-
+      Inspect sniperEntry telemetry. Flag if sniperEventCount == 0 while sniperMode is true, or if
+      sniperEntryEngine is hitting legacy mtfBoard instead of mtfDualBoard.
+
+  - id: trail-apx-specialist
+    name: SL-Trail & APX Specialist
+    role: Audits Pre-TP1 trail ratcheting, GEOMETRY_QUARANTINE false kills, and APX loss containment.
+    tools:
+      - analyze_four_engines
+      - inspect_quarantined_positions
+    instructions: >-
+      Verify preTp1Trail is enforcing properly, detect profit-trailed stops flagged as GEOMETRY_QUARANTINE,
+      and alert immediately if adverseProtectiveExit is stuck in shadow mode or losing > -0.40R.
+
+  - id: uc-flip-reviewer
+    name: UC-Flip & Churn Reviewer
+    role: Tracks UC-Flip minimal-loss closes vs reverse-entry fill ratio and pullback-held log noise.
+    tools:
+      - audit_crypto_auto_trades
+      - analyze_four_engines
+    instructions: >-
+      Compare ucFlipExitCount vs reverseOpenedCount and flipSkipEvents. Warn if flips exit near -1R
+      or fail to capture the opposite reversal wave.

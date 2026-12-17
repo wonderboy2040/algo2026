@@ -931,7 +931,7 @@ function _sanitizeCfg(cfg) {
   out.scoreCalibration = normalizeGuardMode(cfg.scoreCalibration, 'off');
   out.runnerAfterTp2 = normalizeGuardMode(cfg.runnerAfterTp2, 'off');
   out.stallExit = normalizeGuardMode(cfg.stallExit, 'off');
-  // v21.46.x [ADVERSE-PROTECTIVE EXIT] — shadow default (observe, don't act).
+  // v21.46.x [ADVERSE-PROTECTIVE EXIT] — shadow baseline; runtime config enables 'enforce'.
   out.adverseProtectiveExit = normalizeGuardMode(cfg.adverseProtectiveExit, 'shadow');
   // v21.46.x [FAST-EXIT TRIPWIRE] — shadow default (detect-only, no early close).
   out.fastExitLane = normalizeGuardMode(cfg.fastExitLane, 'shadow');
@@ -1869,7 +1869,7 @@ export function clusterGuardMode() { return _guardMode('clusterGuard', 'CLUSTER_
 export function scoreCalibrationMode() { return _guardMode('scoreCalibration', 'SCORE_CALIBRATION', 'off'); }
 export function runnerAfterTp2Mode() { return _guardMode('runnerAfterTp2', 'RUNNER_AFTER_TP2', 'off'); }
 export function stallExitMode() { return _guardMode('stallExit', 'STALL_EXIT', 'off'); }
-// v21.46.x [ADVERSE-PROTECTIVE EXIT] — SHADOW default (observe `wouldExit`).
+// v21.46.x [ADVERSE-PROTECTIVE EXIT] — SHADOW baseline (runtime config enforces).
 export function adverseProtectiveExitMode() { return _guardMode('adverseProtectiveExit', 'ADVERSE_PROTECTIVE_EXIT', 'shadow'); }
 // v21.46.x [FAST-EXIT TRIPWIRE] — SHADOW default (detect-only).
 export function fastExitLaneMode() { return _guardMode('fastExitLane', 'FAST_EXIT_LANE', 'shadow'); }
@@ -3043,7 +3043,7 @@ function _loadState() {
     for (const b of _state.book) {
       if (b.status !== 'OPEN') continue;
       const err = ticketGeometryError({
-        side: b.side, entry: b.entry, stopLoss: b.stopLoss, t1: b.t1, t2: b.t2,
+        side: b.side, entry: b.entry, stopLoss: b.stopLoss, initialStopLoss: b.initialStopLoss, t1: b.t1, t2: b.t2,
       });
       if (!err) continue;
       b.status = 'CLOSED';
@@ -3068,6 +3068,20 @@ function _logEvent(kind, text, extra = null) {
   st.events.push({ at: Date.now(), kind, text, ...(extra ? { extra } : {}) });
   if (st.events.length > MAX_EVENTS) st.events = st.events.slice(-MAX_EVENTS);
   _persistState();
+}
+
+export function recordSniperEvent(kind, text, extra = null) {
+  return _logEvent(kind || 'sniper-trigger', text, extra);
+}
+
+const _lastPullbackHeldLogAt = new Map();
+function _logPullbackHeldOnce(symbol, side, text, now = Date.now()) {
+  const k = `${String(symbol || '').toUpperCase()}|${String(side || '').toUpperCase()}`;
+  const prev = _lastPullbackHeldLogAt.get(k) || 0;
+  if (now - prev < 180_000) return false;
+  _lastPullbackHeldLogAt.set(k, now);
+  _logEvent('pullback-held', text);
+  return true;
 }
 
 /**
@@ -3870,24 +3884,29 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
     // the >=75 evidence floor, and must not sit on an explicitly unstable
     // closed bar (unknown stability stays fail-open).
     const reverseScoreFloor = Math.max(75, Number(cfg?.minScore) || 75);
+    const timingAct = String(boardRow?.trendFollow?.entryTiming?.action || '').toUpperCase();
+    const timingFlipSafe = Boolean(
+      boardRow?.dualAligned === true
+      && timingAct !== 'WAIT_ANCHOR'
+      && !boardRow?.trendFollow?.entryTiming?.isLateOrExhausted,
+    );
     const reverseReady = Boolean(
       boardRow
       && normalizeSide(boardRow.side) === side
       && boardRow.directionVerified === true
       && boardRow.ensembleSignalAvailable !== false
-      && boardRow.autoEligible === true
+      && (boardRow.autoEligible === true || timingFlipSafe)
       && boardRow.counterTrend !== true
       && boardRow.counterHtf !== true
       && !boardRow.trapVeto
       && !boardRow.zoneWallVeto
-      && !boardRow.reversalRisk
+      && (!boardRow.reversalRisk || boardRow.dualAligned === true)
       && boardRow.trigger?.opposingFlow !== true
       && !boardRow.trendFollowConflict
       && !boardRow.trendFollow?.isChop
       && !boardRow.trendFollow?.counterAnchor
       && !boardRow.trendFollow?.entryTiming?.isLateOrExhausted
-      && boardRow.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK'
-      && boardRow.trendFollow?.entryTiming?.action !== 'WAIT_ANCHOR'
+      && timingAct !== 'WAIT_ANCHOR'
       && (boardRow.triggerFired === true || Number(boardRow.superScore) >= reverseScoreFloor)
       && boardRow.barConfirmation?.stable !== false
       && boardRow.signalStability?.stable !== false
@@ -4411,7 +4430,7 @@ export async function mtfAutoTick(p = {}) {
       const _pbCls = classifyPullbackVsReversal({ side: b.side, boardRow: effRow, minPakkaScore: Number(cfg.pullbackReversalMinScore) || 65 });
       const flipConfirmed = (pullbackReversalGateMode() === 'enforce') ? _pbCls.confirmed : revByRow;
       if (_pbCls.verdict === 'PULLBACK') {
-        _logEvent('pullback-held', `🛡 PULLBACK HELD ${b.symbol} ${b.side} — board flicked ${oppSide} but not a confirmed reversal (score ${effRow?.superScore ?? '—'} · HTF ${effRow?.htfBias ?? '—'}) — holding, SL trail manages it (gate=${pullbackReversalGateMode()})`);
+        _logPullbackHeldOnce(b.symbol, b.side, `🛡 PULLBACK HELD ${b.symbol} ${b.side} — board flicked ${oppSide} but not a confirmed reversal (score ${effRow?.superScore ?? '—'} · HTF ${effRow?.htfBias ?? '—'}) — holding, SL trail manages it (gate=${pullbackReversalGateMode()})`, now);
       }
 
       const effectiveCurSl = (() => {
@@ -7068,7 +7087,7 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     // is verifiable from the status API, not just from logs.
     bookAudit: {
       geometryViolations: st.book.filter((b) => Boolean(ticketGeometryError({
-        side: b.side, entry: b.entry, stopLoss: b.stopLoss, t1: b.t1, t2: b.t2,
+        side: b.side, entry: b.entry, stopLoss: b.stopLoss, initialStopLoss: b.initialStopLoss, t1: b.t1, t2: b.t2,
       }))).length,
       quarantined: st.book.filter((b) => b.closeReason === 'GEOMETRY_QUARANTINE').length,
       openRows: st.book.filter((b) => b.status === 'OPEN').length,
@@ -7289,7 +7308,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   const _pbClsSA = classifyPullbackVsReversal({ side, boardRow: effRow, minPakkaScore: Number(cfg.pullbackReversalMinScore) || 65 });
   const flipConfirmed = (pullbackReversalGateMode() === 'enforce') ? _pbClsSA.confirmed : revByRow;
   if (_pbClsSA.verdict === 'PULLBACK') {
-    _logEvent('pullback-held', `🛡 PULLBACK HELD ${b.symbol} ${side} — board flicked ${oppSide} but not a confirmed reversal (score ${effRow?.superScore ?? '—'} · HTF ${effRow?.htfBias ?? '—'}) — holding, SL trail manages it (super-agent lane, gate=${pullbackReversalGateMode()})`);
+    _logPullbackHeldOnce(b.symbol, side, `🛡 PULLBACK HELD ${b.symbol} ${side} — board flicked ${oppSide} but not a confirmed reversal (score ${effRow?.superScore ?? '—'} · HTF ${effRow?.htfBias ?? '—'}) — holding, SL trail manages it (super-agent lane, gate=${pullbackReversalGateMode()})`, now);
   }
 
   const tickAgeMs = Number(input.tickAgeMs);
@@ -7844,19 +7863,23 @@ export function markAutoTradeSuperAgentIdle({ symbol, market = null, reason = 'T
  *
  * @returns {string|null} error text (null = geometry OK)
  */
-export function ticketGeometryError({ side, entry, stopLoss, t1, t2 } = {}) {
+export function ticketGeometryError({ side, entry, stopLoss, initialStopLoss = null, t1, t2 } = {}) {
   const e = Number(entry);
   const sl = Number(stopLoss);
+  const initSl = Number(initialStopLoss);
   const a = Number(t1);
   const b = Number(t2);
   if (!(e > 0) || !(sl > 0)) return `entry/SL missing (entry ${entry} · SL ${stopLoss})`;
-  const tol = Math.max(1e-9, Math.abs(e - sl) * 1e-4);
+  const tol = Math.max(1e-9, Math.abs(e - (initSl > 0 ? initSl : sl)) * 1e-4);
+  const checkSl = initSl > 0 ? initSl : sl;
   if (side === 'LONG') {
-    if (!(sl < e - tol)) return `LONG stop ${sl} is not below entry ${e}`;
+    if (!(checkSl < e - tol)) return `LONG stop ${checkSl} is not below entry ${e}`;
+    if (initSl > 0 && sl < initSl - tol) return `LONG trailed stop ${sl} loosened below initial ${initSl}`;
     if (a > 0 && !(a > e)) return `LONG T1 ${a} is not above entry ${e}`;
     if (a > 0 && b > 0 && !(b >= a)) return `LONG T2 ${b} is below T1 ${a}`;
   } else if (side === 'SHORT') {
-    if (!(sl > e + tol)) return `SHORT stop ${sl} is not above entry ${e}`;
+    if (!(checkSl > e + tol)) return `SHORT stop ${checkSl} is not above entry ${e}`;
+    if (initSl > 0 && sl > initSl + tol) return `SHORT trailed stop ${sl} loosened above initial ${initSl}`;
     if (a > 0 && !(a < e)) return `SHORT T1 ${a} is not below entry ${e}`;
     if (a > 0 && b > 0 && !(b <= a)) return `SHORT T2 ${b} is above T1 ${a}`;
   } else {
@@ -8226,6 +8249,7 @@ export function __resetMtfAutoForTests(seed = null) {
   _bootPersistenceReady = true;
   if (_bootPersistenceTimer) { clearTimeout(_bootPersistenceTimer); _bootPersistenceTimer = null; }
   _lastBoardRowSeenMap.clear(); // v21.23.10: board-rotation snapshot cache bhi module state hai
+  _lastPullbackHeldLogAt.clear();
   _superAgentExitLocks.clear();
   _superAgentRuntime.clear();
   _superAgentLastPersistAt = 0;
