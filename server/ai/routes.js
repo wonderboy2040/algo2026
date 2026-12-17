@@ -138,6 +138,7 @@ import {
   closeNseFnoLivePosition,
   watchNseFnoLivePositions,
   nseFnoStreamHandler,
+  ensureNseFnoSniperArmed,
 } from './nseFnoEngine.js';
 import {
   angelConnect,
@@ -4567,7 +4568,8 @@ export function registerAITradingRoutes(app, deps) {
   // v21.53: start Angel One real-time WebSocket 2.0 feed automatically if configured
   try { startAngelFeed(); } catch { /* non-fatal */ }
 
-  // v21.52: NSE F&O Weekly Strong Trade Board — Auto Live/Paper Loop (20s) + Live Watcher (10s)
+  // v21.52: NSE F&O Weekly Strong Trade Board — Auto Live/Paper Loop (20s) + Live/Paper Guard Watcher (3s) + Sniper WS hook
+  try { ensureNseFnoSniperArmed(depsForSignals(), sendTelegram); } catch { /* non-fatal */ }
   const nseFnoAutoLoop = setInterval(async () => {
     try {
       await nseFnoAutoTick(depsForSignals(), sendTelegram);
@@ -4577,9 +4579,9 @@ export function registerAITradingRoutes(app, deps) {
 
   const nseFnoWatchLoop = setInterval(async () => {
     try {
-      await watchNseFnoLivePositions(sendTelegram);
+      await watchNseFnoLivePositions(sendTelegram, depsForSignals());
     } catch { /* non-fatal */ }
-  }, 10 * 1000);
+  }, 3 * 1000);
   if (nseFnoWatchLoop.unref) nseFnoWatchLoop.unref();
 
   // v21.16.0 MTF AUTO-LINK loop — 60s. Dual-TF board banao (board + 45s row

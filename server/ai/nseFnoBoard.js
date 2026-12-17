@@ -1253,6 +1253,12 @@ function applyLiveAngelOverlay(payload) {
 }
 
 let _boardCache = { at: 0, promise: null, data: null };
+export function getCachedNseFnoBoard(maxAgeMs = 45_000) {
+  if (_boardCache.data && (Date.now() - _boardCache.at) <= maxAgeMs) {
+    return applyLiveAngelOverlay(_boardCache.data);
+  }
+  return null;
+}
 function _boardCacheTtl() {
   try {
     return (isNseOpen() || isNseMarketOpen()) && angelFeedEnabled() ? 5_000 : 10_000;

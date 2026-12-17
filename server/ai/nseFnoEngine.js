@@ -38,9 +38,14 @@ import {
 } from './angelOne.js';
 import { fetchNSEOptionChain, fetchBSEOptionChain, isNseOpen } from './data.js';
 import { getOptionsDesk, daysToExpiry } from './optionsDesk.js';
-import { buildNseFnoBoard, computeOptionCostEstimate, NSE_FNO_INDICES } from './nseFnoBoard.js';
-import { openPaperTrade, getPaperSummary } from '../intraday/paperTrading.js';
+import { buildNseFnoBoard, getCachedNseFnoBoard, computeOptionCostEstimate, NSE_FNO_INDICES } from './nseFnoBoard.js';
+import * as paperMod from '../intraday/paperTrading.js';
+import { evaluatePreTp1NoLossTrail } from './preTp1Trail.js';
+import { evaluateAdverseProtectiveExit } from './tradeGuards.js';
 import { isNseMarketOpen, istDayKey, istMinutes, freshEntriesAllowedFor } from '../intraday/time.js';
+
+const openPaperTrade = (...args) => paperMod.openPaperTrade(...args);
+const getPaperSummary = (...args) => paperMod.getPaperSummary(...args);
 
 const CFG_FILE = 'nse-fno-config.json';
 const STATE_FILE = 'nse-fno-state.json';
@@ -89,6 +94,11 @@ export const DEFAULT_NSE_FNO_CFG = {
   cooldownMin: 15,
   productType: 'INTRADAY', // 'INTRADAY' | 'MARGIN' (-> CARRYFORWARD on Angel One)
   trailEnabled: true,
+  sniperMode: true,             // 🎯 SNIPER ON — tick-by-tick Angel WS entry & fast exit monitor
+  preTp1Trail: 'enforce',       // 🔒 SL-TRAIL ON — 'enforce' | 'off' (pre-TP1 no-loss + stepped profit trail)
+  adverseProtectiveExit: 'shadow', // ⚪ APX OFF ('shadow') | 🛡 APX ON ('enforce')
+  ucFlipReverse: true,          // 🔁 UC-FLIP ON — confirmed opposite Strong Signal flips & reverses
+  profitBookPerLotINR: 600,     // 💰 Manual Profit Book ₹/lot (0 = OFF, default ₹600/lot in ₹500–700 zone)
 };
 
 function defaultState(day = istDateStr()) {
@@ -197,7 +207,29 @@ export function updateNseFnoConfig(patch = {}) {
 
   if (typeof patch.requireStrongBoard === 'boolean') next.requireStrongBoard = patch.requireStrongBoard;
   if (typeof patch.allowPaperOnModelChain === 'boolean') next.allowPaperOnModelChain = patch.allowPaperOnModelChain;
-  if (typeof patch.trailEnabled === 'boolean') next.trailEnabled = patch.trailEnabled;
+  if (typeof patch.sniperMode === 'boolean') next.sniperMode = patch.sniperMode;
+  if (typeof patch.ucFlipReverse === 'boolean') next.ucFlipReverse = patch.ucFlipReverse;
+  if (patch.preTp1Trail !== undefined) {
+    const pt = String(patch.preTp1Trail).trim().toLowerCase();
+    const on = pt === 'enforce' || pt === 'on' || pt === 'true' || patch.preTp1Trail === true;
+    next.preTp1Trail = on ? 'enforce' : 'off';
+    next.trailEnabled = on;
+  } else if (typeof patch.trailEnabled === 'boolean') {
+    next.trailEnabled = patch.trailEnabled;
+    next.preTp1Trail = patch.trailEnabled ? 'enforce' : 'off';
+  }
+  if (patch.adverseProtectiveExit !== undefined) {
+    const apx = String(patch.adverseProtectiveExit).trim().toLowerCase();
+    next.adverseProtectiveExit = (apx === 'enforce' || apx === 'on' || apx === 'true' || patch.adverseProtectiveExit === true)
+      ? 'enforce'
+      : 'shadow';
+  }
+  if (patch.profitBookPerLotINR != null) {
+    const pv = Number(patch.profitBookPerLotINR);
+    if (Number.isFinite(pv)) {
+      next.profitBookPerLotINR = pv <= 0 ? 0 : Math.max(50, Math.min(100_000, Math.round(pv)));
+    }
+  }
   if (patch.productType === 'INTRADAY' || patch.productType === 'MARGIN') next.productType = patch.productType;
 
   if (patch.mode === 'paper') {
@@ -614,7 +646,7 @@ async function _openLiveOption(candidate, lots, cfg, state) {
   };
   state.livePositions.push(pos);
   state.liveEntriesToday += 1;
-  state.cooldowns[`${candidate.symbol}|${candidate.type}`] = Date.now();
+  state.cooldowns[`live:${candidate.symbol}|${candidate.type}`] = Date.now();
   pushEvent(state, {
     kind: 'LIVE_OPEN',
     symbol: candidate.symbol,
@@ -680,7 +712,7 @@ export async function executeNseFnoOrder(deps, reqBody = {}, sendTelegram = null
     const res = await _openPaperOption(candidate, fillLtp, lots, 'nse-fno-paper');
     if (res.ok) {
       state.paperEntriesToday += 1;
-      state.cooldowns[`${candidate.symbol}|${candidate.type}`] = Date.now();
+      state.cooldowns[`paper:${candidate.symbol}|${candidate.type}`] = Date.now();
       pushEvent(state, {
         kind: 'PAPER_OPEN',
         symbol: candidate.symbol,
@@ -698,19 +730,186 @@ export async function executeNseFnoOrder(deps, reqBody = {}, sendTelegram = null
   });
 }
 
+let _lastBoardSnapshot = null;
+const _flipCooldown = new Map();       // underlying -> last UC-FLIP timestamp
+const _paperPeakMap = new Map();       // paperId -> peak option LTP
+const _liveSlModifiedAt = new Map();   // livePosId -> last Angel SL modify ts
+
+function _liveBoardForGuards(maxAgeMs = 45_000) {
+  const cached = typeof getCachedNseFnoBoard === 'function' ? getCachedNseFnoBoard(maxAgeMs) : null;
+  if (cached) return cached;
+  if (_lastBoardSnapshot && (Date.now() - Number(_lastBoardSnapshot.asOf || 0)) <= maxAgeMs) {
+    return _lastBoardSnapshot;
+  }
+  return null;
+}
+
+function _computeFnoGuardContext({
+  entryPrice, sl, initialSl, initialRisk, peakPrice, lotSize, lots, underlying, optType, openedAt,
+}, ltp, boardSnap, dteNow) {
+  const risk = Math.max(0.5, Number(initialRisk) || Math.abs(entryPrice - (initialSl || sl)) || entryPrice * 0.15);
+  const peak = Math.max(Number(peakPrice) || entryPrice, entryPrice, ltp);
+  const currentR = (ltp - entryPrice) / risk;
+  const peakR = (peak - entryPrice) / risk;
+  const qtyUnits = Math.max(1, Number(lotSize || 1) * Number(lots || 1));
+  const perLotPnlINR = r2((ltp - entryPrice) * Math.max(1, Number(lotSize || 1))) || 0;
+  const costEst = computeOptionCostEstimate({
+    venue: underlying === 'SENSEX' ? 'BSE' : 'NSE',
+    entry: entryPrice,
+    target: ltp,
+    lotSize: qtyUnits,
+    perLotRisk: risk * qtyUnits,
+  });
+  const unitFee = (Number(costEst?.estCostPerLotINR) || 0) / qtyUnits;
+  const feeFloor = entryPrice + unitFee + 0.35;
+
+  const idx = boardSnap?.indices?.[underlying];
+  const ml = idx?.marketLab;
+  const tf = ml?.trendFollow;
+  const spotTick = getAngelTick(underlying, 30_000)?.ltp || idx?.spot || null;
+  const optDir = optType === 'PE' ? -1 : 1;
+  const mlDir = tf?.dir ?? ml?.dir ?? 0;
+  const st5Dir = ml?.indicators?.superTrend5m?.dir ?? 0;
+  const vwap = ml?.vwap ?? null;
+  const spotContra = Boolean(
+    spotTick && vwap && (
+      (optDir === 1 && spotTick < vwap && st5Dir === -1) ||
+      (optDir === -1 && spotTick > vwap && st5Dir === 1)
+    ),
+  );
+  const boardFlipped = Boolean((mlDir === -optDir && !tf?.isChop) || spotContra);
+
+  const oppType = optType === 'PE' ? 'CE' : 'PE';
+  const flipCandidate = Array.isArray(boardSnap?.trades)
+    ? boardSnap.trades.find(c =>
+        c.symbol === underlying &&
+        c.type === oppType &&
+        c.strongBoardQualified === true &&
+        (c.fusedScore ?? 0) >= 80,
+      ) || null
+    : null;
+
+  return {
+    risk,
+    peak,
+    currentR,
+    peakR,
+    perLotPnlINR,
+    feeFloor,
+    boardFlipped,
+    flipCandidate,
+    ageMs: openedAt ? Math.max(0, Date.now() - Number(openedAt)) : 0,
+    volClass: dteNow === 0 ? 'HIGH' : 'NORMAL',
+  };
+}
+
+function _evaluateFnoExitAndTrail({ cfg, ctx, posLike, ltp, istMin, dteNow }) {
+  const profitTargetPerLot = Number(cfg.profitBookPerLotINR) || 0;
+  const trailOn = cfg.preTp1Trail !== 'off' && cfg.trailEnabled !== false;
+  const minFlipScore = cfg.mode === 'live' ? Math.max(80, Number(cfg.minAiScore) || 80) : Math.max(75, Number(cfg.minAiScore) || 80);
+
+  let exitReason = null;
+  let flipCandidate = null;
+  let apxVerdict = null;
+
+  if (dteNow === 0 && istMin >= 14 * 60 + 30) {
+    exitReason = 'Expiry-day auto square-off 14:30 IST';
+  } else if (istMin >= 15 * 60 + 15) {
+    exitReason = 'Intraday square-off 15:15 IST';
+  } else if (profitTargetPerLot > 0 && ctx.perLotPnlINR >= profitTargetPerLot) {
+    exitReason = `PROFIT_BOOK ₹${profitTargetPerLot}/lot hit (₹${ctx.perLotPnlINR}/lot)`;
+  } else if (posLike.target2 > 0 && ltp >= posLike.target2) {
+    exitReason = 'TARGET-2 hit';
+  } else if (posLike.sl > 0 && ltp <= posLike.sl) {
+    exitReason = posLike.trailing ? 'Trailing STOP-LOSS hit' : 'STOP-LOSS hit';
+  } else if (
+    cfg.ucFlipReverse !== false &&
+    ctx.flipCandidate &&
+    (ctx.flipCandidate.fusedScore ?? 0) >= minFlipScore &&
+    ctx.boardFlipped &&
+    ctx.ageMs >= 60_000 &&
+    ctx.currentR >= -0.45 &&
+    ctx.currentR <= 0.25 &&
+    (Date.now() - (_flipCooldown.get(posLike.underlying) || 0)) > 15 * 60_000
+  ) {
+    exitReason = 'UC_FLIP_REVERSE';
+    flipCandidate = ctx.flipCandidate;
+  } else {
+    apxVerdict = evaluateAdverseProtectiveExit({
+      mode: cfg.adverseProtectiveExit || 'shadow',
+      side: 'LONG',
+      currentR: ctx.currentR,
+      peakR: ctx.peakR,
+      contraTier: ctx.boardFlipped ? 2 : 0,
+      contraReason: ctx.boardFlipped ? 'Index Market-Lab & VWAP flipped' : null,
+      boardFlipped: ctx.boardFlipped,
+      adverseThresholdR: -0.35,
+      neverGreenThresholdR: -0.22,
+    });
+    if (apxVerdict.shouldExit && ctx.ageMs >= 45_000) {
+      exitReason = `APX Guard cut (${apxVerdict.reason} @ ${apxVerdict.currentR}R)`;
+    }
+  }
+
+  let proposedSl = null;
+  let trailKind = null;
+  if (!exitReason && trailOn) {
+    const pre = evaluatePreTp1NoLossTrail({
+      mode: 'enforce',
+      side: 'LONG',
+      entry: posLike.entryPrice,
+      ltp,
+      peakPrice: ctx.peak,
+      initialStopLoss: posLike.initialSl,
+      currentStopLoss: posLike.sl,
+      risk: ctx.risk,
+      feeFloor: ctx.feeFloor,
+      volClass: ctx.volClass,
+      momentumState: 'STEADY',
+      minArmR: 0.35,
+      openedAt: posLike.openedAt,
+      minAgeMs: 25_000,
+      now: Date.now(),
+    });
+    let candSl = (pre.applied && pre.proposedSl > posLike.sl + 0.4) ? r2(pre.proposedSl) : null;
+    if (candSl) trailKind = 'PRE_TP1_LOCK';
+    if (ctx.peakR >= 1.5 && ctx.risk > 0) {
+      const runnerSl = r2(Math.max(posLike.entryPrice + 0.3 * ctx.risk, ctx.peak - 0.75 * ctx.risk));
+      if (runnerSl > posLike.sl + 0.5 && (!candSl || runnerSl > candSl)) {
+        candSl = runnerSl;
+        trailKind = 'TRAIL';
+      }
+    }
+    if (candSl && candSl < ltp * 0.995 && candSl > posLike.sl + 0.4) {
+      proposedSl = candSl;
+    }
+  }
+
+  return { exitReason, flipCandidate, apxVerdict, proposedSl, trailKind };
+}
+
 /**
- * Watches OPEN LIVE F&O positions (Angel One SmartAPI + live WS tick feed).
+ * Watches BOTH OPEN LIVE & PAPER F&O positions (Angel One SmartAPI + live WS tick feed):
+ * enforces Manual Profit Book (₹/lot), SL-TRAIL (preTp1Trail), APX, UC-FLIP & EOD square-off.
  */
-export async function watchNseFnoLivePositions(sendTelegram = null) {
+export async function watchNseFnoLivePositions(sendTelegram = null, deps = null) {
   return _withLock(async () => {
     const cfg = loadNseFnoConfig();
     const state = loadNseFnoState();
     const open = (state.livePositions || []).filter(p => p.status === 'OPEN');
-    if (open.length === 0) return [];
+    const paperOpen = (getPaperSummary()?.open || []).filter(t => t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
+    if (open.length === 0 && paperOpen.length === 0) return [];
+
+    // Ensure open live & paper option contracts stay subscribed to Angel WS 2.0 ticks
+    await _ensureOpenContractsSubscribed(open, paperOpen).catch(() => {});
 
     const today = todayIST();
     const closures = [];
     let dirty = false;
+    const boardSnap = _liveBoardForGuards(45_000) || (deps && (isNseMarketOpen() || isNseOpen())
+      ? await buildNseFnoBoard(deps, { force: false }).catch(() => null)
+      : null);
+    if (boardSnap) _lastBoardSnapshot = boardSnap;
 
     const stale = open.filter(p => p.day !== today);
     if (stale.length > 0 && angelConnected()) {
@@ -750,6 +949,7 @@ export async function watchNseFnoLivePositions(sendTelegram = null) {
 
     const activeToday = (state.livePositions || []).filter(p => p.status === 'OPEN' && p.day === today);
     const istMin = istMinutes();
+    const pendingFlips = [];
 
     for (const p of activeToday) {
       const slFill = await _checkAngelSlAlreadyFilled(p.slOrderId);
@@ -777,6 +977,7 @@ export async function watchNseFnoLivePositions(sendTelegram = null) {
 
       p.lastLtp = r2(ltp);
       p.lastQuoteAt = Date.now();
+      p.tickSource = q?.source || p.tickSource || 'chain';
       p.peakPrice = r2(Math.max(Number(p.peakPrice) || p.entryPrice, ltp));
       dirty = true;
 
@@ -845,48 +1046,45 @@ export async function watchNseFnoLivePositions(sendTelegram = null) {
         }
       }
 
-      if (cfg.trailEnabled && p.initialRisk > 0) {
-        const gainR = (p.peakPrice - p.entryPrice) / p.initialRisk;
-        if (gainR >= 1.5) {
-          const trailSl = r2(Math.max(p.entryPrice + 0.3 * p.initialRisk, p.peakPrice - 0.75 * p.initialRisk));
-          if (trailSl > p.sl + 0.5) {
-            if (p.slOrderId) {
-              await angelCancelOrder(p.slOrderId, 'STOPLOSS').catch(() => {});
-              p.slOrderId = null;
-            }
-            try {
-              const newSl = await angelPlaceFnoOrder({
-                underlying: p.underlying,
-                expiry: p.expiry,
-                strike: p.strike,
-                optType: p.optType,
-                tradingSymbol: p.tradingSymbol,
-                token: p.token,
-                exchange: p.exchange,
-                lotSize: p.lotSize,
-                side: 'BUY',
-                lots: p.lots,
-                quantity: p.qty,
-                kind: 'SL',
-                triggerPrice: trailSl,
-                productType: cfg.productType || 'INTRADAY',
-              });
-              p.slOrderId = newSl?.orderId || null;
-            } catch { /* watcher guards */ }
-            p.sl = trailSl;
-            p.trailing = 'TRAIL';
-            pushEvent(state, { kind: 'LIVE_TRAIL', symbol: p.underlying, contract: p.tradingSymbol, sl: trailSl, reason: `SL trailed to ₹${trailSl}` });
+      const dteNow = p.expiry ? daysToExpiry(p.expiry) : p.dte;
+      const ctx = _computeFnoGuardContext(p, ltp, boardSnap, dteNow);
+      const decision = _evaluateFnoExitAndTrail({ cfg, ctx, posLike: p, ltp, istMin, dteNow });
+      p.apxWouldExit = Boolean(decision.apxVerdict?.wouldExit);
+
+      if (decision.proposedSl && (!p.sl || decision.proposedSl > p.sl + 0.4)) {
+        const lastMod = _liveSlModifiedAt.get(p.id) || 0;
+        if (Date.now() - lastMod >= 8_000) {
+          _liveSlModifiedAt.set(p.id, Date.now());
+          if (p.slOrderId) {
+            await angelCancelOrder(p.slOrderId, 'STOPLOSS').catch(() => {});
+            p.slOrderId = null;
           }
+          try {
+            const newSl = await angelPlaceFnoOrder({
+              underlying: p.underlying,
+              expiry: p.expiry,
+              strike: p.strike,
+              optType: p.optType,
+              tradingSymbol: p.tradingSymbol,
+              token: p.token,
+              exchange: p.exchange,
+              lotSize: p.lotSize,
+              side: 'BUY',
+              lots: p.lots,
+              quantity: p.qty,
+              kind: 'SL',
+              triggerPrice: decision.proposedSl,
+              productType: cfg.productType || 'INTRADAY',
+            });
+            p.slOrderId = newSl?.orderId || null;
+          } catch { /* watcher still guards */ }
+          p.sl = decision.proposedSl;
+          p.trailing = decision.trailKind || 'TRAIL';
+          pushEvent(state, { kind: 'LIVE_TRAIL', symbol: p.underlying, contract: p.tradingSymbol, sl: decision.proposedSl, reason: `${p.trailing} moved SL to ₹${decision.proposedSl}` });
         }
       }
 
-      const dteNow = p.expiry ? daysToExpiry(p.expiry) : p.dte;
-      let exitReason = null;
-      if (dteNow === 0 && istMin >= 14 * 60 + 30) exitReason = 'Expiry-day auto square-off 14:30 IST';
-      else if (istMin >= 15 * 60 + 15) exitReason = 'Intraday square-off 15:15 IST';
-      else if (p.target2 > 0 && ltp >= p.target2) exitReason = 'TARGET-2 hit';
-      else if (p.sl > 0 && ltp <= p.sl) exitReason = p.trailing ? 'Trailing STOP-LOSS hit' : 'STOP-LOSS hit';
-
+      const exitReason = decision.exitReason;
       if (!exitReason) continue;
 
       const doubleCheckSl = await _checkAngelSlAlreadyFilled(p.slOrderId);
@@ -894,11 +1092,12 @@ export async function watchNseFnoLivePositions(sendTelegram = null) {
         const px = doubleCheckSl.price || p.sl;
         const remPnl = (px - p.entryPrice) * p.qty;
         const gross = r2((p.bookedPnlINR || 0) + remPnl);
+        const cost = computeOptionCostEstimate({ venue: p.underlying === 'SENSEX' ? 'BSE' : 'NSE', entry: p.entryPrice, target: px, lotSize: p.qty, perLotRisk: 1000 });
         p.status = 'CLOSED';
         p.closedAt = Date.now();
         p.closePrice = px;
         p.pnlINR = gross;
-        p.netPnlINR = gross;
+        p.netPnlINR = r2(gross - cost.estCostPerLotINR);
         p.closeReason = 'Angel One SL-L executed';
         p.slOrderId = null;
         closures.push({ contract: p.tradingSymbol, pnlINR: p.netPnlINR, reason: p.closeReason });
@@ -941,16 +1140,121 @@ export async function watchNseFnoLivePositions(sendTelegram = null) {
         p.pnlINR = gross;
         p.netPnlINR = r2(gross - cost.estCostPerLotINR);
         p.closeReason = exitReason;
-        pushEvent(state, { kind: 'LIVE_CLOSE', symbol: p.underlying, contract: p.tradingSymbol, closePrice: closePx, pnlINR: p.netPnlINR, reason: exitReason });
+        pushEvent(state, {
+          kind: exitReason.startsWith('PROFIT_BOOK') ? 'LIVE_PROFIT_BOOK' : exitReason === 'UC_FLIP_REVERSE' ? 'LIVE_UC_FLIP' : 'LIVE_CLOSE',
+          symbol: p.underlying,
+          contract: p.tradingSymbol,
+          closePrice: closePx,
+          pnlINR: p.netPnlINR,
+          reason: exitReason,
+        });
         closures.push({ contract: p.tradingSymbol, pnlINR: p.netPnlINR, reason: exitReason });
+        if (exitReason === 'UC_FLIP_REVERSE' && decision.flipCandidate && cfg.enabled && cfg.mode === 'live') {
+          pendingFlips.push({ mode: 'live', candidate: decision.flipCandidate, lots: p.initialLots || p.lots || cfg.lotsPerTrade || 1, underlying: p.underlying });
+        }
       } catch (e) {
         pushEvent(state, { kind: 'WATCH_ERROR', symbol: p.underlying, contract: p.tradingSymbol, reason: `Close failed: ${e?.message || e}` });
       }
     }
 
+    // Watch OPEN PAPER F&O trades with the SAME guards (Profit Book ₹/lot, SL-TRAIL, APX, UC-FLIP)
+    for (const t of paperOpen) {
+      const sym = String(t.tradingSymbol || t.sourceMeta?.tradingSymbol || t.symbol || '');
+      const q = await fetchLiveOptionContractQuote(t.underlying, t.strike, t.optType, t.expiry, sym || null);
+      const ltp = Number(q?.ltp) > 0 ? Number(q.ltp) : Number(t.lastPrice);
+      if (!Number.isFinite(ltp) || ltp <= 0) continue;
+
+      const prevPeak = Math.max(_paperPeakMap.get(t.id) || Number(t.entry) || 0, Number(t.mfePrice) || 0, ltp);
+      _paperPeakMap.set(t.id, prevPeak);
+      const posLike = {
+        underlying: t.underlying,
+        entryPrice: Number(t.entry),
+        sl: Number(t.stopLoss),
+        initialSl: Number(t.initialStopLoss ?? t.stopLoss),
+        initialRisk: Math.max(0.5, Math.abs(Number(t.entry) - Number(t.initialStopLoss ?? t.stopLoss))),
+        peakPrice: prevPeak,
+        target1: Number(t.target1 || 0),
+        target2: Number(t.target2 || 0),
+        lotSize: Number(t.lotSize || (t.underlying === 'SENSEX' ? 20 : 75)),
+        lots: Number(t.qty || 1),
+        optType: t.optType,
+        trailing: t.slTrailedAt ? 'TRAIL' : null,
+        openedAt: t.openedAt ? Date.parse(String(t.openedAt)) || Number(t.openedAt) : Date.now(),
+      };
+      const dteNow = t.expiry ? daysToExpiry(t.expiry) : (t.sourceMeta?.dte ?? null);
+      const ctx = _computeFnoGuardContext(posLike, ltp, boardSnap, dteNow);
+      const decision = _evaluateFnoExitAndTrail({ cfg, ctx, posLike, ltp, istMin, dteNow });
+
+      if (decision.exitReason && typeof paperMod.closePaperTrade === 'function') {
+        const tag = decision.exitReason.startsWith('PROFIT_BOOK')
+          ? 'PROFIT_BOOK'
+          : decision.exitReason === 'UC_FLIP_REVERSE'
+            ? 'UC_FLIP'
+            : decision.exitReason.startsWith('APX')
+              ? 'APX_CUT'
+              : 'FNO_GUARD';
+        const closed = paperMod.closePaperTrade(t.id, { [t.symbol]: { price: ltp, ts: Date.now() } }, tag);
+        if (closed?.ok) {
+          _paperPeakMap.delete(t.id);
+          const pnlNet = closed.trade?.netPnl ?? closed.trade?.realizedPnl ?? r2((ltp - posLike.entryPrice) * posLike.lotSize * posLike.lots);
+          dirty = true;
+          pushEvent(state, {
+            kind: tag === 'PROFIT_BOOK' ? 'PAPER_PROFIT_BOOK' : tag === 'UC_FLIP' ? 'PAPER_UC_FLIP' : 'PAPER_CLOSE',
+            symbol: t.underlying,
+            contract: t.label || t.symbol,
+            closePrice: ltp,
+            pnlINR: pnlNet,
+            reason: decision.exitReason,
+          });
+          closures.push({ contract: t.label || t.symbol, pnlINR: pnlNet, reason: decision.exitReason });
+          if (decision.exitReason === 'UC_FLIP_REVERSE' && decision.flipCandidate && cfg.enabled && cfg.mode === 'paper') {
+            pendingFlips.push({ mode: 'paper', candidate: decision.flipCandidate, lots: posLike.lots || cfg.lotsPerTrade || 1, underlying: t.underlying });
+          }
+        }
+        continue;
+      }
+
+      if (decision.proposedSl && typeof paperMod.updatePaperTradeStopLoss === 'function') {
+        const tr = paperMod.updatePaperTradeStopLoss(t.id, decision.proposedSl, 'INDIA');
+        if (tr?.updated) {
+          dirty = true;
+          pushEvent(state, {
+            kind: 'PAPER_TRAIL',
+            symbol: t.underlying,
+            contract: t.label || t.symbol,
+            sl: decision.proposedSl,
+            reason: `${decision.trailKind || 'SL-TRAIL'} moved paper SL to ₹${decision.proposedSl}`,
+          });
+        }
+      }
+    }
+
+    for (const fl of pendingFlips) {
+      _flipCooldown.set(fl.underlying, Date.now());
+      if (fl.mode === 'live') {
+        const revRes = await _openLiveOption(fl.candidate, fl.lots, cfg, state).catch(() => null);
+        if (revRes?.ok) {
+          state.autoTradesToday += 1;
+          dirty = true;
+          pushEvent(state, { kind: 'LIVE_UC_FLIP_OPEN', symbol: fl.underlying, contract: fl.candidate.name, entry: revRes.position.entryPrice, reason: `UC-FLIP reversed into ${fl.candidate.type}` });
+        }
+      } else {
+        const fq = await fetchLiveOptionContractQuote(fl.candidate.symbol, fl.candidate.strike, fl.candidate.type, fl.candidate.expiry, fl.candidate.tradingSymbol);
+        const fLtp = Number(fq?.ltp) || Number(fl.candidate.ltp) || Number(fl.candidate.entry);
+        if (fLtp > 0) {
+          const pRev = await _openPaperOption(fl.candidate, fLtp, fl.lots, 'nse-fno-uc-flip').catch(() => null);
+          if (pRev?.ok) {
+            state.paperEntriesToday += 1;
+            dirty = true;
+            pushEvent(state, { kind: 'PAPER_UC_FLIP_OPEN', symbol: fl.underlying, contract: fl.candidate.name, entry: pRev.levels.entry, reason: `UC-FLIP reversed into ${fl.candidate.type}` });
+          }
+        }
+      }
+    }
+
     if (dirty) saveNseFnoState(state);
     if (typeof sendTelegram === 'function' && closures.length > 0) {
-      sendTelegram(`⚡ <b>NSE F&O ANGEL ONE EXIT</b>\n${closures.map(c => `• ${c.contract} — ${c.reason}: ₹${c.pnlINR >= 0 ? '+' : ''}${c.pnlINR}`).join('\n')}`).catch(() => {});
+      sendTelegram(`⚡ <b>NSE F&O EXIT</b>\n${closures.map(c => `• ${c.contract} — ${c.reason}: ₹${(c.pnlINR ?? 0) >= 0 ? '+' : ''}${c.pnlINR ?? 0}`).join('\n')}`).catch(() => {});
     }
     return closures;
   });
@@ -969,11 +1273,12 @@ export async function closeNseFnoLivePosition(positionId, reason = 'Manual F&O s
       const px = slFill.price || p.sl;
       const remPnl = (px - p.entryPrice) * p.qty;
       const gross = r2((p.bookedPnlINR || 0) + remPnl);
+      const cost = computeOptionCostEstimate({ venue: p.underlying === 'SENSEX' ? 'BSE' : 'NSE', entry: p.entryPrice, target: px, lotSize: p.qty, perLotRisk: 1000 });
       p.status = 'CLOSED';
       p.closedAt = Date.now();
       p.closePrice = px;
       p.pnlINR = gross;
-      p.netPnlINR = gross;
+      p.netPnlINR = r2(gross - cost.estCostPerLotINR);
       p.closeReason = 'Angel One SL already executed';
       p.slOrderId = null;
       pushEvent(state, { kind: 'LIVE_CLOSE', symbol: p.underlying, contract: p.tradingSymbol, pnlINR: p.netPnlINR, reason: p.closeReason });
@@ -1045,8 +1350,9 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
     if (istMin < 9 * 60 + 20) {
       return { ok: true, idle: 'pre-0920-noise-filter', mode: cfg.mode };
     }
-    if (state.autoTradesToday >= cfg.dailyMaxTrades) {
-      return { ok: true, idle: 'daily-quota-done', tradesToday: state.autoTradesToday };
+    const modeEntriesToday = cfg.mode === 'live' ? state.liveEntriesToday : state.paperEntriesToday;
+    if (modeEntriesToday >= cfg.dailyMaxTrades) {
+      return { ok: true, idle: 'daily-quota-done', tradesToday: modeEntriesToday, mode: cfg.mode };
     }
 
     if (cfg.mode === 'live') {
@@ -1061,6 +1367,7 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
 
     state.lastRunAt = Date.now();
     const board = await buildNseFnoBoard(deps, { force: !!opts?.force });
+    if (board) _lastBoardSnapshot = board;
     const trades = Array.isArray(board?.trades) ? board.trades : [];
 
     const paperOpen = getPaperSummary()?.open || [];
@@ -1098,7 +1405,7 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       );
       if (dupSym) return false;
 
-      const lastCd = Number(state.cooldowns?.[`${c.symbol}|${c.type}`]) || 0;
+      const lastCd = Number(state.cooldowns?.[`${cfg.mode}:${c.symbol}|${c.type}`]) || 0;
       if (lastCd && Date.now() - lastCd < cooldownMs) return false;
       return true;
     });
@@ -1142,7 +1449,7 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
     if (paperRes.ok) {
       state.autoTradesToday += 1;
       state.paperEntriesToday += 1;
-      state.cooldowns[`${pick.symbol}|${pick.type}`] = Date.now();
+      state.cooldowns[`paper:${pick.symbol}|${pick.type}`] = Date.now();
       state.lastDecision = { at: Date.now(), action: 'ENTERED_PAPER', contract: pick.name, score: pick.fusedScore, entry: paperRes.levels.entry };
       pushEvent(state, {
         kind: 'AUTO_PAPER_OPEN',
@@ -1421,7 +1728,78 @@ export function nseFnoStreamHandler(req, res) {
   req.on('error', cleanup);
 }
 
+let _sniperUnsub = null;
+const _sniperLastWatch = new Map();
+let _sniperLastEntryAt = 0;
+
+/**
+ * Arms tick-by-tick Angel WS 2.0 listener when SNIPER ON:
+ *   • Open live/paper F&O contract ticks immediately evaluate Profit Book, SL-TRAIL, APX, & SL
+ *   • Cached Strong Board entries fire instantly when live WS premium lands in entry band
+ */
+export function ensureNseFnoSniperArmed(deps, sendTelegram = null) {
+  if (_sniperUnsub) return true;
+  _sniperUnsub = subscribeAngelTicks((key, tick) => {
+    try {
+      const cfg = loadNseFnoConfig();
+      if (cfg.sniperMode === false) return;
+      if (!(isNseMarketOpen() || isNseOpen())) return;
+      const ltp = Number(tick?.ltp);
+      if (!(ltp > 0)) return;
+      const now = Date.now();
+      const kUp = String(key || '').toUpperCase();
+
+      // 1. Contract tick matching an open LIVE or PAPER F&O trade -> fast profit book / trail / SL
+      const state = loadNseFnoState();
+      const liveOpen = (state.livePositions || []).filter(p => p.status === 'OPEN');
+      const paperOpen = (getPaperSummary()?.open || []).filter(t => t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
+      const matchedOpen = liveOpen.some(p =>
+        (p.tradingSymbol && `OPT:${String(p.tradingSymbol).toUpperCase()}` === kUp) ||
+        `${p.underlying}|${p.expiry}|${Math.round(Number(p.strike) || 0)}|${p.optType}` === kUp,
+      ) || paperOpen.some(t =>
+        (t.tradingSymbol && `OPT:${String(t.tradingSymbol).toUpperCase()}` === kUp) ||
+        `${t.underlying}|${t.expiry}|${Math.round(Number(t.strike) || 0)}|${t.optType}` === kUp,
+      );
+      if (matchedOpen) {
+        const lastW = _sniperLastWatch.get(kUp) || 0;
+        if (now - lastW >= 800) {
+          _sniperLastWatch.set(kUp, now);
+          void watchNseFnoLivePositions(sendTelegram, deps).catch(() => {});
+        }
+        return;
+      }
+
+      // 2. Auto-trade SNIPER entry check when armed & open slot free
+      if (!cfg.enabled) return;
+      if (now - _sniperLastEntryAt < 2_500) return;
+      const modeOpen = cfg.mode === 'live' ? liveOpen : paperOpen;
+      if (modeOpen.length >= cfg.maxOpenPositions) return;
+      const boardSnap = _liveBoardForGuards(25_000);
+      if (!boardSnap?.trades?.length) return;
+      const hitCand = boardSnap.trades.find(c => {
+        if (!cfg.underlyings?.[c.symbol]) return false;
+        if (cfg.mode === 'live' && (!c.strongBoardQualified || !c.liveEligibleNow)) return false;
+        const cKey = `${c.symbol}|${c.expiry}|${Math.round(Number(c.strike) || 0)}|${c.type}`;
+        const optSym = c.tradingSymbol ? `OPT:${String(c.tradingSymbol).toUpperCase()}` : '';
+        if (kUp !== cKey && kUp !== optSym) return false;
+        return ltp <= Number(c.entry || ltp) * 1.03 && ltp >= Number(c.stopLoss || 0) * 1.02;
+      });
+      if (hitCand) {
+        _sniperLastEntryAt = now;
+        void nseFnoAutoTick(deps, sendTelegram).catch(() => {});
+      }
+    } catch { /* non-fatal tick guard */ }
+  });
+  return true;
+}
+
 export function __resetNseFnoEngineForTests() {
+  if (_sniperUnsub) { try { _sniperUnsub(); } catch { /* ignore */ } _sniperUnsub = null; }
+  _lastBoardSnapshot = null;
+  _flipCooldown.clear();
+  _paperPeakMap.clear();
+  _liveSlModifiedAt.clear();
+  _sniperLastWatch.clear();
   _lockChain = Promise.resolve();
   saveNseFnoConfig(DEFAULT_NSE_FNO_CFG);
   saveNseFnoState(defaultState(istDateStr()));

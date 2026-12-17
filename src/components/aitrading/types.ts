@@ -2559,6 +2559,11 @@ export interface NseFnoAutoConfig {
   cooldownMin: number;
   productType: 'INTRADAY' | 'MARGIN';
   trailEnabled: boolean;
+  sniperMode?: boolean;
+  preTp1Trail?: 'enforce' | 'off';
+  adverseProtectiveExit?: 'enforce' | 'shadow';
+  ucFlipReverse?: boolean;
+  profitBookPerLotINR?: number;
 }
 
 export interface NseFnoLivePosition {

@@ -26,6 +26,7 @@ import {
 } from '../../utils/soundAlert';
 import { AngelOnePanel } from '../aitrading/AngelOnePanel';
 import { PaperTradePanel } from '../intraday/PaperTradePanel';
+import type { LiveQuote } from '../intraday/types';
 import { LuxAlgoQuantPanel } from '../aitrading/LuxAlgoQuantPanel';
 import type {
   AngelLiveTick,
@@ -506,6 +507,8 @@ export function NseFnoTab() {
   const [chainData, setChainData] = useState<OptionsDesk | null>(null);
   const [paperRefreshKey, setPaperRefreshKey] = useState(0);
   const [draft, setDraft] = useState<Partial<NseFnoAutoConfig>>({});
+  const [profitBookInput, setProfitBookInput] = useState<string>('600');
+  const profitEditingRef = useRef(false);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getFnoSoundEnabled());
   const [lastSignalAlert, setLastSignalAlert] = useState<string | null>(null);
   const alertedStrongKeysRef = useRef<Set<string>>(new Set());
@@ -532,6 +535,9 @@ export function NseFnoTab() {
         if (sJson?.ok) {
           setStatus(sJson);
           setDraft(prev => (Object.keys(prev).length === 0 ? sJson.config : prev));
+          if (!profitEditingRef.current && sJson.config?.profitBookPerLotINR != null) {
+            setProfitBookInput(String(sJson.config.profitBookPerLotINR));
+          }
         }
       }
       if (aRes.ok) {
@@ -664,6 +670,46 @@ export function NseFnoTab() {
   const armedLive = activeMode === 'live' && !!cfg?.liveArmedAt;
   const lots = Number(draft.lotsPerTrade ?? cfg?.lotsPerTrade ?? 1);
   const angelLiveFeed = angelStatus?.connected && angelStatus?.mode === 'angel' && angelStatus?.state === 'live';
+
+  const handlePatchConfig = useCallback(async (patch: Partial<NseFnoAutoConfig>, okMsg: string) => {
+    setBusyKey('patch');
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/auto/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) {
+        flash(false, j.error || 'Config update failed');
+      } else {
+        setStatus(prev => (prev ? { ...prev, config: j.config } : prev));
+        setDraft(j.config);
+        if (j.config?.profitBookPerLotINR != null) {
+          setProfitBookInput(String(j.config.profitBookPerLotINR));
+        }
+        flash(true, okMsg);
+        void loadAll(false);
+      }
+    } catch (e) {
+      flash(false, e instanceof Error ? e.message : 'Config update failed');
+    } finally {
+      setBusyKey(null);
+    }
+  }, [flash, loadAll]);
+
+  const handleSaveProfitBook = useCallback(async (valOverride?: number) => {
+    const rawNum = valOverride !== undefined ? valOverride : Number(profitBookInput);
+    const cleaned = !Number.isFinite(rawNum) || rawNum <= 0 ? 0 : Math.max(50, Math.min(100_000, Math.round(rawNum)));
+    profitEditingRef.current = false;
+    setProfitBookInput(String(cleaned));
+    await handlePatchConfig(
+      { profitBookPerLotINR: cleaned },
+      cleaned > 0
+        ? `💰 Profit Book target set: ₹${cleaned.toLocaleString('en-IN')}/lot (Auto Live + Paper close)`
+        : '💰 Manual Profit Book OFF — trades exit via SL/T1/T2 & Guards',
+    );
+  }, [profitBookInput, handlePatchConfig]);
 
   const handleToggleAuto = async () => {
     if (!cfg) return;
@@ -859,7 +905,38 @@ export function NseFnoTab() {
   }, [board]);
 
   const liveOpen = status?.liveOpen || [];
-  const paperOpen = status?.paperOpen || [];
+  const paperOpen = useMemo(() => status?.paperOpen || [], [status?.paperOpen]);
+
+  const sniperOn = cfg?.sniperMode !== false;
+  const slTrailOn = cfg?.preTp1Trail !== 'off' && cfg?.trailEnabled !== false;
+  const apxOn = cfg?.adverseProtectiveExit === 'enforce';
+  const ucFlipOn = cfg?.ucFlipReverse !== false;
+  const profitBookAmt = Number(cfg?.profitBookPerLotINR ?? 600);
+
+  const paperLivePrices = useMemo(() => {
+    const m: Record<string, LiveQuote> = {};
+    for (const t of paperOpen) {
+      const sym = String(t.symbol || '').toUpperCase();
+      if (!sym) continue;
+      const ws = lookupContractTick(liveTicks, {
+        tradingSymbol: String(t.tradingSymbol || (t.sourceMeta as { tradingSymbol?: string } | undefined)?.tradingSymbol || ''),
+        underlying: String(t.underlying || ''),
+        expiry: String(t.expiry || ''),
+        strike: Number(t.strike || 0),
+        optType: String(t.optType || ''),
+      });
+      const px = ws?.ltp ?? Number(t.lastPrice || 0);
+      if (px > 0) {
+        m[sym] = {
+          price: px,
+          change: ws?.change ?? 0,
+          ts: ws?.receivedAt ?? undefined,
+          src: ws?.ltp ? 'angel-ws' : 'chain',
+        };
+      }
+    }
+    return m;
+  }, [paperOpen, liveTicks]);
 
   return (
     <div className="space-y-4 pb-8" aria-label="NSE F&O Weekly Expiry Strong Trade Board">
@@ -1036,13 +1113,138 @@ export function NseFnoTab() {
               Risk &amp; Lots ({lots}L · {cfg?.minAiScore ?? 80}+)
               {configOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
             </button>
+
+            {/* CoinDCX-style Auto Live & Paper Smart Execution Guard Toggles */}
+            <button
+              type="button"
+              data-testid="fno-sniper-toggle"
+              disabled={busyKey === 'patch'}
+              onClick={() => void handlePatchConfig(
+                { sniperMode: !sniperOn },
+                !sniperOn ? '🎯 SNIPER ON — Angel WS live tick par instant entry + profit book active' : '🎯 SNIPER OFF — 20s/3s cycle active',
+              )}
+              className={`px-3 py-1.5 rounded-xl text-[11px] font-black tracking-wider border transition-all flex items-center gap-1.5 shadow-md cursor-pointer ${
+                sniperOn
+                  ? 'border-fuchsia-400 bg-fuchsia-500/25 text-fuchsia-100 hover:bg-fuchsia-500/35 shadow-fuchsia-500/20'
+                  : 'border-slate-500/50 bg-slate-700/40 text-slate-300'
+              } disabled:opacity-50`}
+              title="SNIPER — ON: Angel One WS live ticks par entry/exit turant fire hota hai"
+            >
+              🎯 {sniperOn ? 'SNIPER ON' : 'SNIPER OFF'}
+            </button>
+            <button
+              type="button"
+              data-testid="fno-sltrail-toggle"
+              disabled={busyKey === 'patch'}
+              onClick={() => void handlePatchConfig(
+                { preTp1Trail: slTrailOn ? 'off' : 'enforce' },
+                !slTrailOn ? '🔒 SL-TRAIL ON — Fee-breakeven & progressive profit lock active' : '🔓 SL-TRAIL OFF — trades initial SL par chalenge',
+              )}
+              className={`px-3 py-1.5 rounded-xl text-[11px] font-black tracking-wider border transition-all flex items-center gap-1 shadow-md cursor-pointer ${
+                slTrailOn
+                  ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
+                  : 'border-slate-500/50 bg-slate-700/40 text-slate-300'
+              } disabled:opacity-50`}
+              title="SL-TRAIL — ON: green F&O trades fee-breakeven + profit-lock pe trail hote hain"
+            >
+              {slTrailOn ? '🔒 SL-TRAIL ON' : '🔓 SL-TRAIL OFF'}
+            </button>
+            <button
+              type="button"
+              data-testid="fno-apx-toggle"
+              disabled={busyKey === 'patch'}
+              onClick={() => void handlePatchConfig(
+                { adverseProtectiveExit: apxOn ? 'shadow' : 'enforce' },
+                !apxOn ? '🛡 APX ON — Adverse trend flip hone par red trade bounded loss me early cut hoga' : '⚪ APX OFF — observe only; trade SL tak ride karega',
+              )}
+              className={`px-3 py-1.5 rounded-xl text-[11px] font-black tracking-wider border transition-all flex items-center gap-1 shadow-md cursor-pointer ${
+                apxOn
+                  ? 'border-rose-400 bg-rose-500/25 text-rose-100'
+                  : 'border-slate-500/50 bg-slate-700/40 text-slate-300'
+              } disabled:opacity-50`}
+              title="APX (Adverse Protective Exit) — ON: opposite trend reversal par early bounded loss cut"
+            >
+              {apxOn ? '🛡 APX ON' : '⚪ APX OFF'}
+            </button>
+            <button
+              type="button"
+              data-testid="fno-ucflip-toggle"
+              disabled={busyKey === 'patch'}
+              onClick={() => void handlePatchConfig(
+                { ucFlipReverse: !ucFlipOn },
+                !ucFlipOn ? '🔁 UC-FLIP ON — Opposite STRONG index flip par close + reverse entry active' : '⚪ UC-FLIP OFF — close-only, automatic reverse band',
+              )}
+              className={`px-3 py-1.5 rounded-xl text-[11px] font-black tracking-wider border transition-all flex items-center gap-1 shadow-md cursor-pointer ${
+                ucFlipOn
+                  ? 'border-violet-400 bg-violet-500/25 text-violet-100'
+                  : 'border-slate-500/50 bg-slate-700/40 text-slate-300'
+              } disabled:opacity-50`}
+              title="UC-FLIP — ON: strong opposite CE/PE flip confirm hone par exit + auto reverse"
+            >
+              {ucFlipOn ? '🔁 UC-FLIP ON' : '⚪ UC-FLIP OFF'}
+            </button>
           </div>
 
           <div className="flex items-center gap-3 text-[11px] font-mono text-slate-400">
-            <span>Today: <b className="text-slate-200">{status?.autoTradesToday ?? 0}/{cfg?.dailyMaxTrades ?? 6}</b></span>
+            <span>Today: <b className="text-slate-200">{activeMode === 'live' ? (status?.liveEntriesToday ?? 0) : (status?.paperEntriesToday ?? 0)}/{cfg?.dailyMaxTrades ?? 6}</b></span>
             <span>Live P&amp;L: <b className={(status?.liveDayRealizedPnlINR ?? 0) >= 0 ? 'text-emerald-300' : 'text-red-300'}>{fmtInr(status?.liveDayRealizedPnlINR ?? 0)}</b></span>
             <span>Last Scan: <b className="text-slate-300">{timeAgo(status?.lastRunAt)}</b></span>
           </div>
+        </div>
+
+        {/* NSE F&O ONLY — Manual Per-Lot Profit Book Auto-Close Bar */}
+        <div className="flex items-center justify-between gap-3 flex-wrap px-3 py-2.5 rounded-xl bg-emerald-950/25 border border-emerald-500/25 text-xs font-mono">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[11px] font-black text-emerald-300 tracking-wide uppercase">
+              💰 Manual Profit Book / Lot (Auto Live &amp; Paper):
+            </span>
+            <div className="flex items-center gap-1">
+              <span className="text-slate-400 font-bold">₹</span>
+              <input
+                type="number"
+                data-testid="fno-profit-book-input"
+                min={0}
+                max={100000}
+                step={50}
+                value={profitBookInput}
+                onFocus={() => { profitEditingRef.current = true; }}
+                onChange={e => setProfitBookInput(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Enter') void handleSaveProfitBook(); }}
+                className="quantum-input w-24 px-2 py-1 rounded-lg text-xs font-black text-emerald-200"
+              />
+              <button
+                type="button"
+                data-testid="fno-profit-book-apply"
+                disabled={busyKey === 'patch'}
+                onClick={() => void handleSaveProfitBook()}
+                className="px-2.5 py-1 rounded-lg text-[11px] font-black bg-emerald-500/25 hover:bg-emerald-500/35 text-emerald-100 border border-emerald-400/40 cursor-pointer"
+              >
+                Set Target
+              </button>
+            </div>
+            <div className="flex items-center gap-1 flex-wrap">
+              {[500, 600, 700, 1000, 0].map(preset => (
+                <button
+                  key={preset}
+                  type="button"
+                  disabled={busyKey === 'patch'}
+                  onClick={() => void handleSaveProfitBook(preset)}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-black border cursor-pointer ${
+                    profitBookAmt === preset
+                      ? 'bg-emerald-500/30 text-emerald-100 border-emerald-400/60'
+                      : 'bg-black/30 text-slate-400 border-white/10 hover:text-slate-200'
+                  }`}
+                >
+                  {preset === 0 ? 'OFF' : `₹${preset}`}
+                </button>
+              ))}
+            </div>
+          </div>
+          <span className="text-[10px] text-slate-300">
+            {profitBookAmt > 0
+              ? `Auto-close at +₹${profitBookAmt.toLocaleString('en-IN')}/lot · NIFTY (75): +${(profitBookAmt / 75).toFixed(2)} pts · SENSEX (20): +${(profitBookAmt / 20).toFixed(2)} pts`
+              : 'Manual ₹/lot Profit Book OFF — trades exit via SL / T1 / T2 & Guards'}
+          </span>
         </div>
 
         {status?.lastDecision?.reason && (
@@ -1278,6 +1480,11 @@ export function NseFnoTab() {
                       </div>
                       <div className="text-slate-400">
                         Entry {fmtInr(p.entryPrice)} · LTP <b className="text-cyan-300">{fmtInr(ltp)}</b> · SL <b className="text-red-300">{fmtInr(p.sl)}</b> · T2 <b className="text-emerald-300">{fmtInr(p.target2)}</b>
+                        {profitBookAmt > 0 && (
+                          <span className="ml-2 text-emerald-300/90">
+                            · Book {fmtInr((ltp - p.entryPrice) * (p.lotSize || 1))}/{fmtInr(profitBookAmt)} per lot
+                          </span>
+                        )}
                       </div>
                       <div className="text-[10px] text-slate-500">{p.slNote || (p.slOrderId ? `SL Order #${p.slOrderId}` : 'Watcher active')}</div>
                     </div>
@@ -1343,6 +1550,11 @@ export function NseFnoTab() {
                       </div>
                       <div className="text-slate-400">
                         Entry {fmtInr(entry)} · LTP <b className="text-cyan-300">{fmtInr(ltp)}</b> · SL <b className="text-red-300">{fmtInr(Number(t.stopLoss))}</b> · T2 <b className="text-emerald-300">{fmtInr(Number(t.target2))}</b>
+                        {profitBookAmt > 0 && (
+                          <span className="ml-2 text-emerald-300/90">
+                            · Book {fmtInr((ltp - entry) * lotSize)}/{fmtInr(profitBookAmt)} per lot
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
@@ -1441,7 +1653,7 @@ export function NseFnoTab() {
 
       <LuxAlgoQuantPanel desk="INDIA" />
 
-      <PaperTradePanel desk="INDIA" livePrices={{}} refreshKey={paperRefreshKey} />
+      <PaperTradePanel desk="INDIA" livePrices={paperLivePrices} refreshKey={paperRefreshKey} />
     </div>
   );
 }
