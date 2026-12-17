@@ -476,7 +476,7 @@ export async function getOptionsDesk(symbol = 'NIFTY') {
       if (rolled) chain = rolled;
     }
   }
-  let baseSpot = chain?.spot ?? quotes[sym]?.price ?? null;
+  const baseSpot = chain?.spot ?? quotes[sym]?.price ?? null;
   const liveSpot = liveSpotFor(sym, baseSpot);
   let spot = baseSpot ?? liveSpot?.price ?? null;
   // v21.46.0 [SINGLE-STOCK SPOT FALLBACK]: a non-index underlying whose NSE

@@ -1141,7 +1141,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     } finally {
       setBusy(false);
     }
-  }, [mode, holdMin, minScore, activeLeverage, walletDeployPct, effectiveWalletINR, deployed95WalletINR, liveFutMarginCcy, activeLiveRows, auto, liveExecEnabled, deskKey, market, notify, loadAuto, applyAutoStatus]);
+  }, [mode, holdMin, minScore, activeLeverage, walletDeployPct, deployPctInput, effectiveWalletINR, liveFutWalletINR, deployed95WalletINR, liveFutMarginCcy, activeLiveRows, auto, liveExecEnabled, superSizingOn, universeMode, deskKey, market, notify, loadAuto, applyAutoStatus]);
 
   /** v21.24.0 PHASE 0 — live entries pause/resume. Pause is instant; resume
    *  needs explicit confirmation because it re-arms real-money entries. */

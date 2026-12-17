@@ -69,7 +69,6 @@ export function entryWithLiveGuard(p) {
   }
 
   // All gates passed — shift SL/T1/T2 from live quote
-  const offset = liveQuote - planEntry;
   const entry = pRoundLadder(liveQuote);
   const sl = side === 'LONG' ? pRoundLadder(liveQuote - risk) : pRoundLadder(liveQuote + risk);
   const t1 = side === 'LONG' ? pRoundLadder(liveQuote + (planT1 - planEntry)) : pRoundLadder(liveQuote - (planEntry - planT1));

@@ -420,7 +420,8 @@ function _capMissMap(map, cap = 200) {
 export async function fetchYahooIntradayCandles(symbol, market) {
   const mkt = String(market || 'INDIA').toUpperCase();
   const key = `ltf:${mkt}:${symbol}`;
-  const hit = cacheGet(key, 120_000);
+  const liveTtl = (mkt === 'INDIA' && isNseOpen()) ? 30_000 : 120_000;
+  const hit = cacheGet(key, liveTtl);
   if (hit) return hit;
   const missAt = _ltfMiss.get(key);
   if (missAt != null && Date.now() - missAt < 60_000) return null;
@@ -908,7 +909,8 @@ export function resampleCandles(candlesIn, minutes) {
 const _ltf5mMiss = new Map();
 export async function fetchYahoo5mCandles(symbol) {
   const key = `ltf5m:INDIA:${symbol}`;
-  const hit = cacheGet(key, 120_000);
+  const liveTtl = isNseOpen() ? 25_000 : 120_000;
+  const hit = cacheGet(key, liveTtl);
   if (hit) return hit;
   const missAt = _ltf5mMiss.get(key);
   if (missAt != null && Date.now() - missAt < 60_000) return null;

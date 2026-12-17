@@ -13,11 +13,10 @@ import { dualAutoCandidates } from './mtfDualBoard.js';
 import { loadMtfAutoConfig } from './mtfAutoLink.js';
 
 const SYMBOLS = ['BTC', 'ETH', 'XAU', 'XAG'];
-const MARKETS = { BTC: 'CRYPTO', ETH: 'CRYPTO', XAU: 'METALS', XAG: 'METALS' };
 const INTERVAL = Number(process.argv[2]) || 10;
 
 // Previous state tracking
-let prevState = {};
+const prevState = {};
 
 function diffState(sym, row) {
   const key = sym;
@@ -82,7 +81,6 @@ function formatRow(sym, row, changes) {
 
 async function monitor() {
   const cfg = loadMtfAutoConfig();
-  const market = cfg.mode === 'INTRADAY' ? 'CRYPTO' : 'INDIA';
 
   // Fetch both markets
   const [cryptoBoard, metalsBoard] = await Promise.all([
@@ -118,7 +116,7 @@ async function monitor() {
   const header = `\n${'═'.repeat(100)}\n[${time}] 📊 MONITOR CYCLE | pinnedSticky=${cryptoBoard.counts?.pinnedSticky ?? 0} | auto-enabled=${cfg.enabled} | minScore=${cfg.minScore} | fresh=${cryptoBoard.asOf ? new Date(cryptoBoard.asOf).toLocaleTimeString() : '—'}\n${'═'.repeat(100)}`;
 
   let output = header;
-  let alerts = [];
+  const alerts = [];
 
   for (const sym of SYMBOLS) {
     const row = bySym.get(sym);

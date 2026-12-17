@@ -16,11 +16,9 @@
 // HONESTY: no fabricated 1ms feed. Entry latency = WebSocket
 // tick arrival + local eval (<5ms). True 1ms fill requires colocation.
 // ============================================================
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { subscribe as subscribeLiveFeed, getTick as _getTick } from '../liveFeed.js';
 import {
-  loadMtfAutoCfg, saveMtfAutoCfg,
+  loadMtfAutoCfg,
   _loadState as _loadMtfState, _saveState as _saveMtfState,
   DEFAULT_CFG,
 } from './mtfAutoEntry.js';
@@ -30,18 +28,8 @@ import {
   patientEntryEnabled, classifyEntry, pullbackLevelFor, levelTouched,
 } from './patientEntry.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CFG_FILE = () => path.join(_dataDir(), 'mtf-auto-config.json');
-
-function _dataDir() {
-  return process.env.SMARTAI_DATA_DIR
-    ? path.resolve(process.env.SMARTAI_DATA_DIR)
-    : path.resolve(__dirname, '..', 'data');
-}
-
 const SNIPER_TICK_COOLDOWN_MS = 150;
 const SNIPER_PENDING_TTL_MS = 90_000;
-const SNIPER_MAX_PENDING_PER_SYM = 1;
 const SNIPER_MAX_ACTIVE_PENDING = 12;
 
 let _running = false;
@@ -80,7 +68,7 @@ async function _loadBoards() {
   return boards;
 }
 
-function _passesEntryQuality({ entry, sl, side, notionalINR, depthUSD = null, spreadBps = null } = {}) {
+function _passesEntryQuality({ entry, sl, side: _side, notionalINR, depthUSD = null, spreadBps = null } = {}) {
   const m = (k, def) => { const cfg = _cfg(); const v = cfg?.[k]; return v != null ? v : def; };
   const spread = evaluateSpreadGate({
     spreadBps: spreadBps ?? 8, spreadHistory: [],
@@ -98,7 +86,7 @@ function _passesEntryQuality({ entry, sl, side, notionalINR, depthUSD = null, sp
   return { ok: true };
 }
 
-async function _sniperTick({ symbol, market, ltp, ts } = {}) {
+async function _sniperTick({ symbol, market: _market, ltp, ts: _ts } = {}) {
   if (!sniperModeEnabled()) return;
   const cfg = _cfg();
   if (!cfg.enabled) return;
@@ -234,7 +222,7 @@ async function _executeSniperEntry({ symbol, side, market, mode, entry, sl, t1, 
   } catch { /* never fatal */ }
 }
 
-function _cancelPending(k, reason) {
+function _cancelPending(k, _reason) {
   const p = _pending.get(k);
   if (!p) return;
   try { if (p.ttlTimer) clearTimeout(p.ttlTimer); } catch { /* timer already gone */ }
@@ -271,7 +259,7 @@ export function startSniper() {
 export function stopSniper() {
   if (_unsub) { try { _unsub(); } catch { /* already unsubscribed */ } _unsub = null; }
   _running = false;
-  for (const [k, p] of _pending) _cancelPending(k, 'stop');
+  for (const [k] of _pending) _cancelPending(k, 'stop');
   _pending.clear();
   _lastTickAt.clear();
 }

@@ -223,7 +223,16 @@ export function computeSuperSizingPlan({
   if (entry > 0 && riskDist > 0) {
     const rawR1 = rawT1 > 0 ? Math.abs(rawT1 - entry) / riskDist : 0;
     const rawR2 = rawT2 > 0 ? Math.abs(rawT2 - entry) / riskDist : 0;
-    const finalR1 = rawR1 >= 1.15 ? rawR1 : r1Mult;
+    let finalR1 = rawR1 >= 1.15 ? rawR1 : r1Mult;
+    // LuxAlgo Opposing Order Block / Dealing-Range Liquidity Magnet: pull T1 slightly inside OB supply/demand ceiling if >= 1.15R
+    const luxLs = signal?.luxQuant?.levelsSummary || signal?.luxQuant?.structure?.levelsSummary || signal?.luxSummary?.levelsSummary || null;
+    const obMagnet = isLong ? Number(luxLs?.tp1MagnetBull) : Number(luxLs?.tp1MagnetBear);
+    if (Number.isFinite(obMagnet) && ((isLong && obMagnet > entry) || (!isLong && obMagnet < entry))) {
+      const magR = Math.abs(obMagnet - entry) / riskDist;
+      if (magR >= 1.15 && magR < finalR1) {
+        finalR1 = magR;
+      }
+    }
     const finalR2 = Math.max(finalR1 + 0.5, rawR2 >= r2Mult ? rawR2 : r2Mult);
     target1 = +(isLong ? entry + riskDist * finalR1 : entry - riskDist * finalR1).toFixed(dp);
     target2 = +(isLong ? entry + riskDist * finalR2 : entry - riskDist * finalR2).toFixed(dp);

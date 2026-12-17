@@ -207,7 +207,8 @@ export async function fetchMetalsFapiCandles(base, resolution = '60', limit = 30
   // metals candles kabhi nahi aate the. Safe default '1h'.
   const interval = toFapiInterval(resolution) || '1h';
   const cacheKey = `met:${sym}:${interval}`;
-  const ttl = interval === '15m' ? 180_000 : 300_000;
+  // Fast real-time candles: 12s cache on 1m/5m/15m (matching crypto futures + WS live bar overlay)
+  const ttl = (interval === '1m' || interval === '5m' || interval === '15m') ? 12_000 : 30_000;
   const hit = _metalsKlineCache.get(cacheKey);
   if (hit && Date.now() - hit.at <= ttl) return hit.candles.slice();
   const url = `${METALS_FAPI_KLINES}?symbol=${sym}USDT&interval=${interval}&limit=${Math.max(60, Math.min(1000, limit))}`;
@@ -347,7 +348,7 @@ export async function fetchMetalsYahooCandles(base, resolution = '60', limit = 3
   if (Date.now() < _metalsYahooNegUntil) return null;
   const interval = toYahooInterval(resolution) || '1h';
   const cacheKey = `myh:${sym}:${interval}`;
-  const ttl = interval === '15m' || interval === '30m' ? 180_000 : 300_000;
+  const ttl = (interval === '1m' || interval === '5m' || interval === '15m') ? 12_000 : 30_000;
   const hit = _metalsYahooCache.get(cacheKey);
   if (hit && Date.now() - hit.at <= ttl) return hit.candles.slice();
   const f = _metalsYahooFetchImpl || ((u, o) => fetch(u, o));

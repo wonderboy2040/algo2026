@@ -286,9 +286,9 @@ async function _candlesFor(symbol, market, tf) {
       if (Array.isArray(fc) && fc.length >= 30) {
         return cxFutOverlayCandles(baseClean, tf, fc);
       }
-      // Binance fapi fallback (USDT-M futures)
+      // Binance fapi fallback (USDT-M futures) + sub-second WS forming bar overlay
       const bk = await fetchBinanceFutKlines(baseClean, tf, 240).catch(() => null);
-      if (Array.isArray(bk) && bk.length >= 30) return bk;
+      if (Array.isArray(bk) && bk.length >= 30) return cxFutOverlayCandles(baseClean, tf, bk);
       return null;
     }
 
@@ -950,10 +950,18 @@ export async function rawTfCandlesUsdt(symbol, tf, opts = {}) {
     }
   }
 
-  // Binance fapi fallback
+  // Binance fapi fallback + live WS forming bar overlay
   const bk = await fetchBinanceFutKlines(base, tf, 240).catch(() => null);
   if (Array.isArray(bk) && bk.length >= 30) {
-    return { candles: bk, ccy: 'USDT', src: 'binance-fut-usdt', fx: null, base };
+    return { candles: cxFutOverlayCandles(base, tf, bk), ccy: 'USDT', src: 'binance-fut-usdt', fx: null, base };
+  }
+  // Fast local 5m -> 15m resample fallback when direct 15m fetch is throttled
+  if (String(tf || '').toLowerCase() === '15m') {
+    const c5 = await rawTfCandlesUsdt(base, '5m', opts).catch(() => null);
+    const r15 = Array.isArray(c5?.candles) ? _resample(c5.candles, 15) : null;
+    if (Array.isArray(r15) && r15.length >= 30) {
+      return { candles: cxFutOverlayCandles(base, '15m', r15), ccy: 'USDT', src: `${c5.src || 'resample'}-15m`, fx: null, base };
+    }
   }
 
   return null;

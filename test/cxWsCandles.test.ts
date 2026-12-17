@@ -429,13 +429,13 @@ describe('v21.37.0 wiring pins — mtf.js + ultrafastVerifier.js (futures-only a
     expect(MTF_SRC).toContain('return { candles: cxFutOverlayCandles(base, tf, fc), ccy: \'USDT\', src: \'coindcx-fut-usdt\'');
   });
 
-  it('cxFutOverlayCandles call-site count: 8 (futures-only chain)', () => {
-    // v21.37.0: 8 call sites across the futures/metals chain:
+  it('cxFutOverlayCandles call-site count: 11 (futures-only chain + fallback WS overlays)', () => {
+    // v21.37.0 base (8) + Part 1 fallback WS overlays (+3):
     //   _metalsCandlesFor: fapi + comex (2)
-    //   _candlesFor CRYPTO/FUTURES: coindcx-fut + fetchBinanceFutKlines (2)
+    //   _candlesFor CRYPTO/FUTURES + GLOBALFUTURES: coindcx-fut + fetchBinanceFutKlines + global (3)
     //   chart refresh: cxFutOverlayCandles(sym, t, base) (1)
-    //   rawTfCandlesUsdt: binance-fapi-metals + yahoo-comex-metals + coindcx-fut-usdt (3)
-    expect((MTF_SRC.match(/cxFutOverlayCandles\(/g) || []).length).toBe(8);
+    //   rawTfCandlesUsdt: binance-fapi-metals + yahoo-comex-metals + coindcx-fut-usdt + binance-fut-usdt + resample-15m (5)
+    expect((MTF_SRC.match(/cxFutOverlayCandles\(/g) || []).length).toBe(11);
     // v21.37.0: cxSpotOverlayCandles and indiaOverlayCandles are GONE from mtf.js
     expect((MTF_SRC.match(/cxSpotOverlayCandles\(/g) || []).length).toBe(0);
     expect((MTF_SRC.match(/indiaOverlayCandles\(/g) || []).length).toBe(0);

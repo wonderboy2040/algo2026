@@ -595,7 +595,7 @@ export function evaluateFastExitTripwire({
   reversalDetected = false,           // board-flip / structure / closed-bar against
   shouldBookProfitNow = false,        // deep-monitor booked-profit close
   reversalGuardTier = 0,
-  reversalGuardReason = null,
+  reversalGuardReason: _reversalGuardReason = null,
   currentR = 0, peakR = 0,
   // the APX evaluation for this trade (already computed, shadow-or-enforce):
   apxWouldExit = false, apxMode = 'shadow',

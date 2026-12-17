@@ -12,13 +12,9 @@
 // Yahoo Finance COMPLETELY REMOVED from the India chain.
 // ============================================================
 
-import { listNseMcpTools, callNseMcpTool, nseMcpHealth, __noteNseMcpFail, __noteNseMcpSuccess } from './nseMcp.js';
+import { callNseMcpTool, nseMcpHealth, __noteNseMcpFail, __noteNseMcpSuccess } from './nseMcp.js';
 import { nseWindow } from '../inStream.js';
-import { isNseMarketOpen as isNseOpen } from '../intraday/time.js';
-import { computeIndicatorsFromCandles } from './lib/indicators.js';
-import { ensureAscending } from './lib/candles.js';
 
-const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 const num = (v) => (Number.isFinite(v) ? v : null);
 
 // ---------------- caches ----------------
@@ -37,8 +33,6 @@ const CANDLE_CACHE_MAX = 96;
 // ---------------- TV scanner cache ----------------
 
 const _tvCache = new Map();
-const TV_TTL_MS = 60_000;
-const TV_CACHE_MAX = 80;
 
 // ---------------- NSE direct API ----------------
 
@@ -81,7 +75,7 @@ async function nseFetch(path) {
 
 // ---------------- Groww SSE integration ----------------
 
-import { growwTick, subscribeSymbols as growwSubscribe, startGrowwStream } from './growwStream.js';
+import { growwTick, startGrowwStream } from './growwStream.js';
 
 // Kick off Groww stream lazily on first India data request
 let _growwStarted = false;
@@ -136,7 +130,7 @@ function _candlesCacheSet(key, candles) {
   }
 }
 
-function normalizeCandles(data, tf) {
+function normalizeCandles(data, _tf) {
   if (!data || typeof data !== 'object') return null;
 
   // Shape A: { candles: [{time, open, high, low, close, volume}, ...] }
@@ -169,10 +163,8 @@ function normalizeCandles(data, tf) {
   return null;
 }
 
-async function fetchNseCandlesDirect(symbol, tf, limit) {
+async function fetchNseCandlesDirect(symbol, _tf, limit) {
   // NSE candles endpoint
-  const tfMap = { '1m': '1', '5m': '5', '15m': '15', '1h': '60', '1d': '1' };
-  const nseTf = tfMap[tf] || '15';
   const url = `https://www.nseindia.com/api/historical/equity?symbol=${encodeURIComponent(symbol)}&from=${new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10)}&to=${new Date().toISOString().slice(0, 10)}`;
 
   try {

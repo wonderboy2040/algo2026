@@ -14,7 +14,7 @@ export function emaCross(closes) {
   return null;
 }
 
-export function rsiDivergence(closes, highs, lows) {
+export function rsiDivergence(closes) {
   if (closes.length < 30) return null;
   const rsiVals = rsiArr(closes, 14);
   if (rsiVals.length < 5) return null;
@@ -29,7 +29,7 @@ export function rsiDivergence(closes, highs, lows) {
   return null;
 }
 
-export function bollingerSqueeze(closes, highs, lows) {
+export function bollingerSqueeze(closes) {
   if (closes.length < 25) return null;
   const { upper, middle, lower } = bollinger(closes, 20, 2);
   if (!upper || !middle || !lower) return null;

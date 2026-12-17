@@ -1337,6 +1337,89 @@ export async function refreshAngelSpotTicksIfIdle(maxAgeMs = 1800) {
   return _spotRefreshInFlight;
 }
 
+let _histWarmupInFlight = null;
+const _histWarmupAt = new Map();
+
+function formatIstForAngelHist(ms) {
+  const d = new Date(ms + (330 + new Date(ms).getTimezoneOffset()) * 60_000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+/**
+ * Seeds Angel One SmartAPI 1-minute historical bars into `_minBars` so
+ * NSE F&O 5m/15m candles stay exchange-grade immediately after server boot,
+ * avoiding Yahoo delays while live WS ticks keep stitching bar-0 in 0ms.
+ */
+export async function warmupAngelIndexCandles(symbols = ['NIFTY', 'SENSEX']) {
+  if (process.env.VITEST === 'true' || !angelFeedEnabled() || !angelConnected()) return false;
+  if (!_session?.jwtToken || _session.dayIST !== istDayKey()) return false;
+  const now = Date.now();
+  const need = (symbols || []).filter(sym => {
+    const s = String(sym || '').toUpperCase();
+    if (!ANGEL_INDEX_TOKENS[s]) return false;
+    const curCount = _minBars.get(s)?.size || 0;
+    const lastTry = _histWarmupAt.get(s) || 0;
+    const cooldown = curCount >= 120 ? 120_000 : 30_000;
+    return curCount < 180 && (now - lastTry) > cooldown;
+  });
+  if (need.length === 0) return true;
+  if (_histWarmupInFlight) return _histWarmupInFlight;
+
+  _histWarmupInFlight = (async () => {
+    const today = istDayKey();
+    if (_minDay !== today) {
+      _minBars.clear();
+      _minDay = today;
+    }
+    const fromMs = now - 3 * 24 * 3600_000;
+    const fromdate = formatIstForAngelHist(fromMs);
+    const todate = formatIstForAngelHist(now);
+    let seededAny = false;
+    await Promise.allSettled(need.map(async (sym) => {
+      const s = String(sym).toUpperCase();
+      const info = ANGEL_INDEX_TOKENS[s];
+      _histWarmupAt.set(s, Date.now());
+      try {
+        const res = await angelPrivate('/rest/secure/angelbroking/historical/v1/getCandleData', {
+          method: 'POST',
+          body: {
+            exchange: info.exch,
+            symboltoken: info.token,
+            interval: 'ONE_MINUTE',
+            fromdate,
+            todate,
+          },
+        });
+        if (!Array.isArray(res) || res.length === 0) return;
+        let symMap = _minBars.get(s);
+        if (!symMap) {
+          symMap = new Map();
+          _minBars.set(s, symMap);
+        }
+        for (const row of res.slice(-450)) {
+          if (!Array.isArray(row) || row.length < 5) continue;
+          const tMs = Date.parse(String(row[0]));
+          const o = Number(row[1]), h = Number(row[2]), l = Number(row[3]), c = Number(row[4]), v = Number(row[5]) || 0;
+          if (!Number.isFinite(tMs) || !(o > 0) || !(h > 0) || !(l > 0) || !(c > 0)) continue;
+          const bucketSec = Math.floor(tMs / 60_000) * 60;
+          // Preserve live WS ticks if already captured for the current forming minute
+          if (!symMap.has(bucketSec)) {
+            symMap.set(bucketSec, { time: bucketSec * 1000, open: o, high: h, low: l, close: c, volume: v });
+          }
+        }
+        seededAny = true;
+      } catch { /* non-fatal — WS + fallback handles */ }
+    }));
+    return seededAny;
+  })().finally(() => { _histWarmupInFlight = null; });
+  return _histWarmupInFlight;
+}
+
 export function restartAngelFeed() {
   stopAngelFeed();
   clearAngelTickCache();

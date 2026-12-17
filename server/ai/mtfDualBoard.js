@@ -523,6 +523,20 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     const st = lq.structure || {};
     const sess = lq.session || {};
     const edge = lq.edge || null;
+    const fk = lq.fakeout || st.fakeout || null;
+    const stZone = st.zone ?? st.dealingRange?.zone ?? null;
+    const stEqPct = st.eqPct ?? st.dealingRange?.posPct ?? null;
+    const stInOte = Boolean(st.inOte || (typeof stZone === 'string' && stZone.includes('OTE')));
+    const stEvent = st.event ?? st.swingEvent?.type ?? st.internalEvent?.type ?? null;
+    const stObBull = Boolean(st.obBull ?? st.bullOb?.inRetest);
+    const stObBear = Boolean(st.obBear ?? st.bearOb?.inRetest);
+    const stFvgBull = Boolean(st.fvgBull ?? (st.activeBullFvg && Math.abs(st.activeBullFvg.distPct ?? 9) <= 0.8));
+    const stFvgBear = Boolean(st.fvgBear ?? (st.activeBearFvg && Math.abs(st.activeBearFvg.distPct ?? 9) <= 0.8));
+    const sessSweepSide = sess.sweepSide ?? (
+      (sess.pdhPdlSweep === 'PDL_BULL_SWEEP' || sess.fakeoutSide === 'BEAR_TRAP') ? 'BULL'
+        : ((sess.pdhPdlSweep === 'PDH_BEAR_SWEEP' || sess.fakeoutSide === 'BULL_TRAP') ? 'BEAR' : null)
+    );
+    const sessSweepEvent = sess.sweepEvent ?? sess.pdhPdlSweep ?? sess.fakeoutSide ?? null;
     const swingOpp = Boolean(st.swingDir && st.swingDir === -dir);
     const zStretched = Boolean(ch.isStretched && ((dir === 1 && (ch.zScore ?? 0) >= 1.95) || (dir === -1 && (ch.zScore ?? 0) <= -1.95)));
     let luxDelta = 0;
@@ -537,7 +551,7 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     } else if (st.mtfAligned && st.swingDir === dir && !ch.isStretched) {
       const b = (ch.r2Trend ?? 0) >= 0.45 ? 3 : 2;
       luxDelta += b;
-      luxReasons.push(`Structure+MTF ${st.event || 'ALIGN'}${ch.r2Trend != null ? ` R²=${ch.r2Trend}` : ''}`);
+      luxReasons.push(`Structure+MTF ${stEvent || 'ALIGN'}${ch.r2Trend != null ? ` R²=${ch.r2Trend}` : ''}`);
       drivers.push(`📐 LuxAlgo Structure+Channel${ch.r2Trend != null ? ` R²=${ch.r2Trend}` : ''} (+${b})`);
     } else if (swingOpp && !st.mtfAligned) {
       luxDelta -= 3;
@@ -545,23 +559,36 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
       gates.push('⚠ LuxAlgo counter-swing structure mismatch (−3)');
     }
 
-    const inFavorableZone = (dir === 1 && ((st.eqPct ?? 50) <= 45 || st.inOte))
-      || (dir === -1 && ((st.eqPct ?? 50) >= 55 || st.inOte));
-    const obFvgMatch = (dir === 1 && (st.obBull || st.fvgBull)) || (dir === -1 && (st.obBear || st.fvgBear));
-    if (inFavorableZone && obFvgMatch) {
-      luxDelta += 2;
-      luxReasons.push(st.inOte ? 'OTE + OB/FVG' : `${st.zone || 'Zone'} + OB/FVG`);
-      drivers.push(`📐 LuxAlgo ${st.inOte ? 'OTE' : st.zone} + OB/FVG (+2)`);
+    if (fk?.detected) {
+      if ((dir === 1 && fk.kind === 'BULL_TRAP') || (dir === -1 && fk.kind === 'BEAR_TRAP')) {
+        luxDelta -= 4;
+        cap = cap == null ? 74 : Math.min(cap, 74);
+        luxReasons.push(`Trap ${fk.kind}`);
+        gates.push(`🪤 LuxAlgo ${fk.kind} fakeout chase — anti-trap cap ≤74`);
+      } else if ((dir === 1 && fk.kind === 'BEAR_TRAP') || (dir === -1 && fk.kind === 'BULL_TRAP')) {
+        luxDelta += 2;
+        luxReasons.push(`Reclaim ${fk.kind}`);
+        drivers.push(`⚡ LuxAlgo Sweep Reclaim ${fk.kind} (+2)`);
+      }
     }
 
-    if ((dir === 1 && sess.sweepSide === 'BULL') || (dir === -1 && sess.sweepSide === 'BEAR')) {
+    const inFavorableZone = (dir === 1 && ((stEqPct ?? 50) <= 45 || stInOte))
+      || (dir === -1 && ((stEqPct ?? 50) >= 55 || stInOte));
+    const obFvgMatch = (dir === 1 && (stObBull || stFvgBull)) || (dir === -1 && (stObBear || stFvgBear));
+    if (inFavorableZone && obFvgMatch) {
       luxDelta += 2;
-      luxReasons.push(sess.sweepEvent || 'Session Sweep');
-      drivers.push(`⚡ LuxAlgo ${sess.sweepEvent || 'ORB/PD Sweep'} (+2)`);
-    } else if ((dir === 1 && sess.sweepSide === 'BEAR') || (dir === -1 && sess.sweepSide === 'BULL')) {
+      luxReasons.push(stInOte ? 'OTE + OB/FVG' : `${stZone || 'Zone'} + OB/FVG`);
+      drivers.push(`📐 LuxAlgo ${stInOte ? 'OTE' : stZone} + OB/FVG (+2)`);
+    }
+
+    if ((dir === 1 && sessSweepSide === 'BULL') || (dir === -1 && sessSweepSide === 'BEAR')) {
+      luxDelta += 2;
+      luxReasons.push(sessSweepEvent || 'Session Sweep');
+      drivers.push(`⚡ LuxAlgo ${sessSweepEvent || 'ORB/PD Sweep'} (+2)`);
+    } else if ((dir === 1 && sessSweepSide === 'BEAR') || (dir === -1 && sessSweepSide === 'BULL')) {
       luxDelta -= 2;
-      luxReasons.push(`Opposing ${sess.sweepEvent || 'Sweep'}`);
-      gates.push(`⚠ LuxAlgo opposing ${sess.sweepEvent || 'session sweep'} (−2)`);
+      luxReasons.push(`Opposing ${sessSweepEvent || 'Sweep'}`);
+      gates.push(`⚠ LuxAlgo opposing ${sessSweepEvent || 'session sweep'} (−2)`);
     }
 
     if (ch.squeezeFired && st.swingDir === dir) {
@@ -590,15 +617,17 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
       scoreAdj: boundedLuxAdj,
       swingDir: st.swingDir ?? 0,
       mtfAligned: Boolean(st.mtfAligned),
-      event: st.event ?? null,
-      zone: st.zone ?? null,
-      eqPct: st.eqPct ?? null,
-      inOte: Boolean(st.inOte),
+      event: stEvent,
+      zone: stZone,
+      eqPct: stEqPct,
+      inOte: stInOte,
       r2Trend: ch.r2Trend ?? null,
       zScore: ch.zScore ?? null,
       squeezeOn: Boolean(ch.squeezeOn),
       squeezeFired: Boolean(ch.squeezeFired),
-      sweepEvent: sess.sweepEvent ?? null,
+      sweepEvent: sessSweepEvent,
+      fakeoutKind: fk?.detected ? fk.kind : null,
+      levelsSummary: lq.levelsSummary || st.levelsSummary || null,
       edgeVerdict: edge?.verdict ?? null,
       edgeN: edge?.n ?? 0,
       winRatePct: edge?.winRatePct ?? null,

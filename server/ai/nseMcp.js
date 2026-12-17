@@ -33,7 +33,7 @@ let _sessionId = null;
 let _sessionInflight = null;
 let _tools = null;
 let _toolsAt = 0;
-let _toolCache = new Map(); // toolName -> { at, result }
+const _toolCache = new Map(); // toolName -> { at, result }
 let _lastWarnAt = 0;
 
 function warnOnce(msg, detail) {

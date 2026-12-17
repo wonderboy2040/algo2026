@@ -4,7 +4,7 @@
 // API routes for the ultrafast multi-bot coordination system
 // ============================================================
 
-import { MultiBotCoordinator, createUltrafastCoordinator } from './coordinator.js';
+import { createUltrafastCoordinator } from './coordinator.js';
 import { loadBotState, appendEvent } from './botState.js';
 
 // Singleton coordinator instance
@@ -115,11 +115,8 @@ async function handleSignals(req, res, botRunnerInstance, coord) {
 /**
  * Register routes on an Express app
  */
-export function registerMultiBotRoutes(app, botRunnerInstance, STRATEGIES = null) {
+export function registerMultiBotRoutes(app, botRunnerInstance, _STRATEGIES = null) {
   const coord = getCoordinator();
-  
-  // Use provided STRATEGIES or fall back to reading from botRunnerInstance
-  const strategies = STRATEGIES || {};
   
   // Get multi-bot status
   app.get('/api/bots/multi/status', (req, res) => {

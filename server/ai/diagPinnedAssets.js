@@ -185,7 +185,7 @@ async function main() {
     const deepSide = row.deepEnsemble?.side;
 
     let verdict = '✅ SAFE';
-    let reasons = [];
+    const reasons = [];
 
     // Direction mismatch check
     if (side && ctxDir && trigDir && ctxDir !== 0 && trigDir !== 0 && ctxDir !== trigDir) {

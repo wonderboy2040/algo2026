@@ -42,8 +42,10 @@ interface VisionVerdict {
 
 const TFS = ['5m', '15m', '1h', '1d'] as const;
 type Tf = typeof TFS[number];
-const REFRESH_MS = 60_000;                       // anchor re-fetch (forming bar rides the live tick)
-const METALS_REFRESH_MS = 5_000;                  // v21.36.9: METALS tracks 3s REST floor + 1s WS
+const FAST_5M_REFRESH_MS = 15_000;               // ultra-fast 5m candle anchor (forming bar still ticks live in 0ms)
+const MID_15M_REFRESH_MS = 25_000;
+const SLOW_TF_REFRESH_MS = 45_000;
+const METALS_REFRESH_MS = 5_000;                 // v21.36.9: METALS tracks 3s REST floor + 1s WS
 const TF_MS: Record<Tf, number> = { '5m': 300_000, '15m': 900_000, '1h': 3_600_000, '1d': 86_400_000 };
 const LIVE_SANITY_PCT = 0.05;
 
@@ -151,21 +153,28 @@ export const CandleChart = memo(function CandleChart({
     }
   }, [symbol, market, compact]);
 
+  const refreshMs = market === 'METALS'
+    ? METALS_REFRESH_MS
+    : tf === '5m'
+      ? FAST_5M_REFRESH_MS
+      : tf === '15m'
+        ? MID_15M_REFRESH_MS
+        : SLOW_TF_REFRESH_MS;
+
   useEffect(() => {
     aliveRef.current = true;
     setLoading(true);
     void load(tf);
-    const intervalMs = market === 'METALS' ? METALS_REFRESH_MS : REFRESH_MS;
     const t = setInterval(() => {
       if (document.hidden) return; // D16: hidden tab → skip (battery/API budget)
       void load(tf);
-    }, intervalMs);
+    }, refreshMs);
     // v21.1.0: ref OBJECT ko local const me capture karke cleanup me use
     // karte hain — cleanup-time .current read pe exhaustive-deps warning
     // aati thi (ref identity stable hai, semantics same).
     const seqRef = reqSeq;
     return () => { aliveRef.current = false; seqRef.current++; clearInterval(t); };
-  }, [tf, load, market]);
+  }, [tf, load, refreshMs]);
 
   const H = compact ? 150 : 210;
   const W = 100; // viewBox width % — scales with container
@@ -191,7 +200,7 @@ export const CandleChart = memo(function CandleChart({
     return { candles: liveCandles, levels, min, max };
   }, [liveCandles, plan, ltp]);
 
-  // LuxAlgo lightweight visual overlay: 25-bar Linear Regression Channel + newest unmitigated FVG box
+  // LuxAlgo lightweight visual overlay: 25-bar Linear Regression Channel + FVG 50% + Volumetric OB + Swing H/L + PDH/PDL
   const luxOverlay = useMemo(() => {
     if (!showLux || !view || view.candles.length < 25) return null;
     const cs = view.candles;
@@ -215,6 +224,11 @@ export const CandleChart = memo(function CandleChart({
     const yStartMid = intercept;
     const yEndMid = intercept + slope * (winN - 1);
 
+    // Average bar range for lightweight OB displacement check
+    let avgRange = 0;
+    for (let i = Math.max(0, n - 20); i < n - 1; i++) avgRange += Math.max(0, cs[i].high - cs[i].low);
+    avgRange = avgRange / Math.max(1, Math.min(19, n - 1));
+
     // Latest unmitigated FVG inside visible bars
     let fvg: { dir: 1 | -1; startIdx: number; top: number; bottom: number } | null = null;
     for (let i = Math.max(0, n - 40); i <= n - 3; i++) {
@@ -229,8 +243,59 @@ export const CandleChart = memo(function CandleChart({
         if (!mit) fvg = { dir: -1, startIdx: i, top: a.low, bottom: c.high };
       }
     }
-    return { start, end: n - 1, yStartMid, yEndMid, sd, fvg };
-  }, [showLux, view]);
+
+    // Latest unmitigated Order Block (opposing candle before >=1.15x displacement)
+    let ob: { dir: 1 | -1; startIdx: number; top: number; bottom: number } | null = null;
+    for (let i = Math.max(0, n - 45); i <= n - 3; i++) {
+      const b = cs[i], imp = cs[i + 1];
+      const impRange = imp.high - imp.low;
+      if (avgRange > 0 && impRange < avgRange * 1.15) continue;
+      if (b.close < b.open && imp.close > b.high) {
+        let mit = false;
+        for (let k = i + 2; k < n; k++) if (cs[k].low < b.low) { mit = true; break; }
+        if (!mit) ob = { dir: 1, startIdx: i, top: Math.max(b.open, b.close), bottom: b.low };
+      } else if (b.close > b.open && imp.close < b.low) {
+        let mit = false;
+        for (let k = i + 2; k < n; k++) if (cs[k].high > b.high) { mit = true; break; }
+        if (!mit) ob = { dir: -1, startIdx: i, top: b.high, bottom: Math.min(b.open, b.close) };
+      }
+    }
+
+    // Latest confirmed Swing High & Swing Low pivots (3-bar fractal on closed bars)
+    let swHigh: { idx: number; price: number } | null = null;
+    let swLow: { idx: number; price: number } | null = null;
+    for (let i = Math.max(1, n - 50); i <= n - 3; i++) {
+      if (cs[i].high > cs[i - 1].high && cs[i].high >= cs[i + 1].high) swHigh = { idx: i, price: cs[i].high };
+      if (cs[i].low < cs[i - 1].low && cs[i].low <= cs[i + 1].low) swLow = { idx: i, price: cs[i].low };
+    }
+
+    // Prior Day High / Low from visible bars of immediately preceding calendar session
+    let pdh: number | null = null;
+    let pdl: number | null = null;
+    const tzOffsetMs = market === 'INDIA' ? 19_800_000 : 0; // IST vs UTC
+    const dayKey = (t: number) => {
+      const ms = t > 1e11 ? t : t * 1000;
+      return Math.floor((ms + tzOffsetMs) / 86_400_000);
+    };
+    const lastDay = dayKey(cs[n - 1].time);
+    let prevDay: number | null = null;
+    for (let i = n - 2; i >= 0; i--) {
+      const dk = dayKey(cs[i].time);
+      if (dk < lastDay) { prevDay = dk; break; }
+    }
+    if (prevDay != null) {
+      let hi = -Infinity, lo = Infinity;
+      for (let i = 0; i < n; i++) {
+        if (dayKey(cs[i].time) === prevDay) {
+          if (cs[i].high > hi) hi = cs[i].high;
+          if (cs[i].low < lo) lo = cs[i].low;
+        }
+      }
+      if (Number.isFinite(hi) && Number.isFinite(lo)) { pdh = hi; pdl = lo; }
+    }
+
+    return { start, end: n - 1, yStartMid, yEndMid, sd, fvg, ob, swHigh, swLow, pdh, pdl };
+  }, [showLux, view, market]);
 
   const lvlColor = (name: string) => name === 'SL' ? '#f87171' : name === 'ENTRY' ? '#e2e8f0'
     : name === 'LTP' ? '#fbbf24' : '#34d399';
@@ -312,11 +377,11 @@ export const CandleChart = memo(function CandleChart({
         {!loading && err && <span className="text-[9px] text-amber-500/80" title={err}>⚠ {err}</span>}
         {candles && (
           <span className="ml-auto text-[9px] text-slate-600 font-mono">
-            {liveCandles?.length ?? candles.length} bars · {tf} · {Number(ltp) > 0 ? 'live tick' : 'refresh 60s'}
+            {liveCandles?.length ?? candles.length} bars · {tf} · {Number(ltp) > 0 ? 'live tick' : `refresh ${Math.round(refreshMs / 1000)}s`}
           </span>
         )}
         <button onClick={() => setShowLux(s => !s)}
-          title="LuxAlgo On-Chart Overlays (Regression Channel ±2σ + Unmitigated FVG Equilibrium)"
+          title="LuxAlgo On-Chart Overlays (Regression ±2σ, FVG 50%, Order Block, Swing H/L, PDH/PDL)"
           className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${showLux ? 'bg-indigo-500/20 text-indigo-200 border-indigo-400/40' : 'bg-slate-800/40 text-slate-400 border-slate-700/40'}`}>
           📐 Lux
         </button>
@@ -352,6 +417,36 @@ export const CandleChart = memo(function CandleChart({
                 const fCol = luxOverlay.fvg.dir === 1 ? '#34d399' : '#f87171';
                 out.push(<rect key="lux-fvg" x={fx} y={Math.min(yTop, yBot)} width={Math.max(1, W - 1 - fx)} height={Math.max(0.8, Math.abs(yBot - yTop))} fill={fCol} opacity={0.12} />);
                 out.push(<line key="lux-fvg-mid" x1={fx} y1={(yTop + yBot) / 2} x2={W - 1} y2={(yTop + yBot) / 2} stroke={fCol} strokeWidth={0.2} strokeDasharray="0.8 0.8" opacity={0.55} />);
+              }
+              if (luxOverlay.ob) {
+                const ox = 1 + luxOverlay.ob.startIdx * cw;
+                const yTop = y(luxOverlay.ob.top);
+                const yBot = y(luxOverlay.ob.bottom);
+                const oCol = luxOverlay.ob.dir === 1 ? '#38bdf8' : '#fb7185';
+                out.push(<rect key="lux-ob" x={ox} y={Math.min(yTop, yBot)} width={Math.max(1, W - 1 - ox)} height={Math.max(0.9, Math.abs(yBot - yTop))} fill={oCol} opacity={0.1} stroke={oCol} strokeWidth={0.18} strokeDasharray="0.9 0.7" />);
+                out.push(<text key="lux-ob-lbl" x={ox + 0.6} y={Math.min(yTop, yBot) + 3.2} fill={oCol} fontSize="2.6" fontWeight="700" opacity={0.85}>{luxOverlay.ob.dir === 1 ? 'OB+' : 'OB-'}</text>);
+              }
+              if (luxOverlay.swHigh) {
+                const sx = 1 + luxOverlay.swHigh.idx * cw + cw / 2;
+                const sy = y(luxOverlay.swHigh.price);
+                out.push(<line key="lux-swh" x1={sx} y1={sy} x2={W - 1} y2={sy} stroke="#fda4af" strokeWidth={0.2} strokeDasharray="1.1 0.9" opacity={0.65} />);
+                out.push(<text key="lux-swh-t" x={W - 9} y={sy - 0.8} fill="#fda4af" fontSize="2.5" fontWeight="700" opacity={0.85}>SwH</text>);
+              }
+              if (luxOverlay.swLow) {
+                const sx = 1 + luxOverlay.swLow.idx * cw + cw / 2;
+                const sy = y(luxOverlay.swLow.price);
+                out.push(<line key="lux-swl" x1={sx} y1={sy} x2={W - 1} y2={sy} stroke="#67e8f9" strokeWidth={0.2} strokeDasharray="1.1 0.9" opacity={0.65} />);
+                out.push(<text key="lux-swl-t" x={W - 9} y={sy + 3} fill="#67e8f9" fontSize="2.5" fontWeight="700" opacity={0.85}>SwL</text>);
+              }
+              if (luxOverlay.pdh != null && luxOverlay.pdh >= min && luxOverlay.pdh <= max) {
+                const py = y(luxOverlay.pdh);
+                out.push(<line key="lux-pdh" x1={1} y1={py} x2={W - 1} y2={py} stroke="#f59e0b" strokeWidth={0.22} strokeDasharray="0.6 0.9" opacity={0.7} />);
+                out.push(<text key="lux-pdh-t" x={1.6} y={py - 0.8} fill="#fbbf24" fontSize="2.6" fontWeight="700" opacity={0.9}>PDH</text>);
+              }
+              if (luxOverlay.pdl != null && luxOverlay.pdl >= min && luxOverlay.pdl <= max) {
+                const py = y(luxOverlay.pdl);
+                out.push(<line key="lux-pdl" x1={1} y1={py} x2={W - 1} y2={py} stroke="#f59e0b" strokeWidth={0.22} strokeDasharray="0.6 0.9" opacity={0.7} />);
+                out.push(<text key="lux-pdl-t" x={1.6} y={py + 3} fill="#fbbf24" fontSize="2.6" fontWeight="700" opacity={0.9}>PDL</text>);
               }
             }
             for (let i = 0; i < n; i++) {

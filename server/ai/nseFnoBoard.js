@@ -63,6 +63,7 @@ import {
   getAngelWeeklyOptionContracts,
   watchAngelOptionContracts,
   resolveAngelOptionContract,
+  warmupAngelIndexCandles,
 } from './angelOne.js';
 
 export const NSE_FNO_INDICES = ['NIFTY', 'SENSEX'];
@@ -1089,11 +1090,30 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
       else if (orbAligned || trendAligned || stratAligned) d = 1;
       if (tf?.isChop) d -= 6;
       const ch = marketLab?.luxQuant?.channel;
+      const ls = marketLab?.luxQuant?.structure;
+      const sess = marketLab?.luxQuant?.session;
+      const fk = marketLab?.luxQuant?.fakeout || ls?.fakeout;
       if (ch?.available) {
         if (mlAligned && (ch.r2Trend ?? 0) >= 0.40 && !ch.isStretched) d += 2;
         if (ch.isStretched && !ch.squeezeFired && ((sideSign === 1 && (ch.zScore ?? 0) >= 1.9) || (sideSign === -1 && (ch.zScore ?? 0) <= -1.9))) {
           d -= 4;
         }
+      }
+      if (ls?.available) {
+        const z = String(ls.dealingRange?.zone || '');
+        if (sideSign === 1 && (z === 'DISCOUNT_OTE' || z === 'EXTREME_DISCOUNT') && (mlAligned || st5Dir === 1)) d += 2;
+        else if (sideSign === -1 && (z === 'PREMIUM_OTE' || z === 'EXTREME_PREMIUM') && (mlAligned || st5Dir === -1)) d += 2;
+        else if (sideSign === 1 && z === 'EXTREME_PREMIUM' && !ch?.squeezeFired) d -= 3;
+        else if (sideSign === -1 && z === 'EXTREME_DISCOUNT' && !ch?.squeezeFired) d -= 3;
+      }
+      if (sess?.available) {
+        if (sideSign === 1 && sess.ibState === 'IB_BULL_EXPANSION') d += 1;
+        else if (sideSign === -1 && sess.ibState === 'IB_BEAR_EXPANSION') d += 1;
+        else if ((sideSign === 1 && sess.ibState === 'IB_BEAR_EXPANSION') || (sideSign === -1 && sess.ibState === 'IB_BULL_EXPANSION')) d -= 2;
+      }
+      if (fk?.detected) {
+        if ((sideSign === 1 && fk.kind === 'BULL_TRAP') || (sideSign === -1 && fk.kind === 'BEAR_TRAP')) d -= 4;
+        else if ((sideSign === 1 && fk.kind === 'BEAR_TRAP') || (sideSign === -1 && fk.kind === 'BULL_TRAP')) d += 2;
       }
     }
     return d;
@@ -1146,6 +1166,11 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   else if (mlAligned && marketLab?.triggerName) marketLabReasons.push(`Trigger: ${marketLab.triggerName}`);
   if (tf?.strategies5m?.topDrivers?.length) {
     marketLabReasons.push(`Strategies: ${tf.strategies5m.topDrivers.slice(0, 2).map(d => d.name).join(' + ')}`);
+  }
+  if (marketLab?.luxQuant?.fakeout?.detected) {
+    marketLabReasons.push(`Lux Trap: ${marketLab.luxQuant.fakeout.kind}`);
+  } else if (marketLab?.luxQuant?.session?.ibState && marketLab.luxQuant.session.ibState !== 'FORMING') {
+    marketLabReasons.push(`IB60: ${marketLab.luxQuant.session.ibState}`);
   }
   marketLabReasons.push(`Est cost ₹${cost.estCostPerLotINR}/lot (${cost.costR}R)`);
 
@@ -1256,22 +1281,23 @@ export async function buildNseFnoBoard(deps, opts = {}) {
 
   _boardCache.promise = (async () => {
     try {
+      const useAngel = angelFeedEnabled();
+      const yahooBudgetMs = useAngel ? 3_500 : 6_000;
       const [optView, n5, s5, n15, s15, niftyDeskDirect, sensexDeskDirect] = await Promise.all([
         withBoardBudget(getOptionSignalsView(deps, NSE_FNO_INDICES), 3_500, null),
-        withBoardBudget(fetchYahoo5mCandles('NIFTY'), 6_000, null),
-        withBoardBudget(fetchYahoo5mCandles('SENSEX'), 6_000, null),
-        withBoardBudget(fetchYahooIntradayCandles('NIFTY', 'INDIA'), 6_000, null),
-        withBoardBudget(fetchYahooIntradayCandles('SENSEX', 'INDIA'), 6_000, null),
+        withBoardBudget(fetchYahoo5mCandles('NIFTY'), yahooBudgetMs, null),
+        withBoardBudget(fetchYahoo5mCandles('SENSEX'), yahooBudgetMs, null),
+        withBoardBudget(fetchYahooIntradayCandles('NIFTY', 'INDIA'), yahooBudgetMs, null),
+        withBoardBudget(fetchYahooIntradayCandles('SENSEX', 'INDIA'), yahooBudgetMs, null),
         withBoardBudget(getOptionsDesk('NIFTY'), 10_000, null),
         withBoardBudget(getOptionsDesk('SENSEX'), 10_000, null),
+        useAngel ? withBoardBudget(warmupAngelIndexCandles(NSE_FNO_INDICES), 2_500, null) : Promise.resolve(null),
       ]);
 
       const deskMap = {
         NIFTY: optView?.desks?.NIFTY || niftyDeskDirect || null,
         SENSEX: optView?.desks?.SENSEX || sensexDeskDirect || null,
       };
-
-      const useAngel = angelFeedEnabled();
       const nSpotTick = useAngel ? getAngelTick('NIFTY', 60_000) : null;
       const sSpotTick = useAngel ? getAngelTick('SENSEX', 60_000) : null;
       const n5Bars = useAngel ? getAngelStitchedBars('NIFTY', 5, n5) : n5;

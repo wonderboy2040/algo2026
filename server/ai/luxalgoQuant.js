@@ -38,6 +38,31 @@ const rPx = (v) => {
 };
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
+// Bounded FIFO closed-bar caches (<1ms hot path on live forming-bar ticks)
+const _STRUCT_CACHE_MAX = 160;
+const _structClosedCache = new Map();
+const _sessClosedCache = new Map();
+
+function closedPrefixKey(candles, extra = '') {
+  const n = candles.length;
+  if (n < 2) return '';
+  const f = candles[0];
+  const m = candles[n >> 1];
+  const p4 = candles[Math.max(0, n - 4)];
+  const p3 = candles[Math.max(0, n - 3)];
+  const p2 = candles[n - 2];
+  return `${extra}|${n}|${f.time}:${f.close}|${m.time}:${m.high}:${m.low}|${p4.high}:${p4.low}:${p4.close}|${p3.high}:${p3.low}:${p3.close}|${p2.time}:${p2.open}:${p2.high}:${p2.low}:${p2.close}:${p2.volume ?? 0}`;
+}
+
+function setBoundedCache(map, key, val) {
+  if (!key) return;
+  if (map.size >= _STRUCT_CACHE_MAX) {
+    const firstKey = map.keys().next().value;
+    if (firstKey !== undefined) map.delete(firstKey);
+  }
+  map.set(key, val);
+}
+
 function istParts(tsMs) {
   const t = Number(tsMs) > 1e12 ? Number(tsMs) : Number(tsMs) * 1000;
   const ist = new Date(t + (330 + new Date(t).getTimezoneOffset()) * 60_000);
@@ -67,7 +92,9 @@ export function computeLuxMarketStructure(candlesIn) {
     return { available: false, reason: 'insufficient candles' };
   }
   const n = candles.length;
-  const ltp = candles[n - 1].close;
+  const last = candles[n - 1];
+  const prevClosed = candles[n - 2];
+  const ltp = last.close;
   const atrVal = atr(candles, 14) || ltp * 0.005;
 
   const internal = swingStructure(candles, { strength: 2, lookback: 60 });
@@ -88,128 +115,163 @@ export function computeLuxMarketStructure(candlesIn) {
   const eq = equalLevels(candles, { tolerancePct: 0.14, lookback: Math.min(100, n) });
   const sweep = detectSweep(candles, 4);
 
-  // Unmitigated FVG stack (scan up to last 45 bars)
-  const fvgs = [];
-  const startScan = Math.max(0, n - 45);
-  for (let i = startScan; i <= n - 3; i++) {
-    const a = candles[i];
-    const b = candles[i + 1];
-    const c = candles[i + 2];
-    // Bullish 3-candle FVG: c.low > a.high
-    if (c.low > a.high) {
-      const top = c.low;
-      const bottom = a.high;
-      const gapPct = ((top - bottom) / ltp) * 100;
-      if (gapPct >= 0.03) {
+  // Memoize expensive closed-bar FVG, Volumetric OB, and closed Dealing Range scans
+  const cKey = closedPrefixKey(candles, 'ms');
+  let base = _structClosedCache.get(cKey);
+  if (!base) {
+    const baseFvgs = [];
+    const startScan = Math.max(0, n - 45);
+    for (let i = startScan; i <= n - 4; i++) {
+      const a = candles[i];
+      const b = candles[i + 1];
+      const c = candles[i + 2];
+      if (c.low > a.high) {
+        const top = c.low;
+        const bottom = a.high;
         let mitigated = false;
         let fillPct = 0;
-        for (let k = i + 3; k < n; k++) {
+        for (let k = i + 3; k < n - 1; k++) {
           if (candles[k].low <= bottom) { mitigated = true; fillPct = 100; break; }
           if (candles[k].low < top) {
             fillPct = Math.max(fillPct, ((top - candles[k].low) / (top - bottom)) * 100);
           }
         }
         if (!mitigated) {
-          const mid = (top + bottom) / 2;
-          fvgs.push({
-            dir: 1, type: 'bullish-fvg',
-            top: rPx(top), bottom: rPx(bottom), mid: rPx(mid),
-            fillPct: Math.round(fillPct),
-            distPct: r2(((ltp - mid) / ltp) * 100),
-            barAge: n - 1 - (i + 2),
-            bodyImpulseAtr: r2(Math.abs(b.close - b.open) / Math.max(atrVal, 1e-9)),
+          baseFvgs.push({
+            dir: 1, type: 'bullish-fvg', top, bottom, mid: (top + bottom) / 2,
+            fillPct, barAge: n - 1 - (i + 2), bodyImpulse: Math.abs(b.close - b.open),
           });
         }
       }
-    }
-    // Bearish 3-candle FVG: c.high < a.low
-    if (c.high < a.low) {
-      const top = a.low;
-      const bottom = c.high;
-      const gapPct = ((top - bottom) / ltp) * 100;
-      if (gapPct >= 0.03) {
+      if (c.high < a.low) {
+        const top = a.low;
+        const bottom = c.high;
         let mitigated = false;
         let fillPct = 0;
-        for (let k = i + 3; k < n; k++) {
+        for (let k = i + 3; k < n - 1; k++) {
           if (candles[k].high >= top) { mitigated = true; fillPct = 100; break; }
           if (candles[k].high > bottom) {
             fillPct = Math.max(fillPct, ((candles[k].high - bottom) / (top - bottom)) * 100);
           }
         }
         if (!mitigated) {
-          const mid = (top + bottom) / 2;
-          fvgs.push({
-            dir: -1, type: 'bearish-fvg',
-            top: rPx(top), bottom: rPx(bottom), mid: rPx(mid),
-            fillPct: Math.round(fillPct),
-            distPct: r2(((mid - ltp) / ltp) * 100),
-            barAge: n - 1 - (i + 2),
-            bodyImpulseAtr: r2(Math.abs(b.close - b.open) / Math.max(atrVal, 1e-9)),
+          baseFvgs.push({
+            dir: -1, type: 'bearish-fvg', top, bottom, mid: (top + bottom) / 2,
+            fillPct, barAge: n - 1 - (i + 2), bodyImpulse: Math.abs(b.close - b.open),
           });
         }
       }
+    }
+
+    const volsClosed = candles.slice(Math.max(0, n - 40), n - 1).map(c => Number(c.volume) || 0);
+    const avgVolClosed = volsClosed.reduce((s, v) => s + v, 0) / (volsClosed.length || 1) || 1;
+    const bodiesClosed = candles.slice(Math.max(0, n - 40), n - 1).map(c => Math.abs(c.close - c.open));
+    const avgBodyClosed = bodiesClosed.reduce((s, v) => s + v, 0) / (bodiesClosed.length || 1) || 1e-9;
+
+    const baseObs = [];
+    for (let i = n - 2; i >= Math.max(2, n - 55); i--) {
+      const c = candles[i];
+      const body = c.close - c.open;
+      const volRatio = (Number(c.volume) || avgVolClosed) / avgVolClosed;
+      if (Math.abs(body) < 1.35 * avgBodyClosed) continue;
+      for (let j = i - 1; j >= Math.max(0, i - 5); j--) {
+        const prev = candles[j];
+        const prevBody = prev.close - prev.open;
+        const opposite = body > 0 ? prevBody < 0 : prevBody > 0;
+        if (!opposite) continue;
+        const dir = body > 0 ? 1 : -1;
+        const top = Math.max(prev.open, prev.close);
+        const bottom = Math.min(prev.open, prev.close);
+        let invalidated = false;
+        for (let k = i + 1; k < n - 1; k++) {
+          if ((dir === 1 && candles[k].close < bottom) || (dir === -1 && candles[k].close > top)) {
+            invalidated = true;
+            break;
+          }
+        }
+        if (!invalidated) {
+          baseObs.push({ dir, type: dir === 1 ? 'bullish-ob' : 'bearish-ob', top, bottom, mid: (top + bottom) / 2, volScore: r2(volRatio), barAge: n - 1 - j });
+        }
+        break;
+      }
+    }
+
+    const rStart = Math.max(0, n - 80);
+    let closedRangeHigh = -Infinity;
+    let closedRangeLow = Infinity;
+    for (let i = rStart; i < n - 1; i++) {
+      if (candles[i].high > closedRangeHigh) closedRangeHigh = candles[i].high;
+      if (candles[i].low < closedRangeLow) closedRangeLow = candles[i].low;
+    }
+
+    base = { baseFvgs, baseObs, closedRangeHigh, closedRangeLow };
+    setBoundedCache(_structClosedCache, cKey, base);
+  }
+
+  // O(K) live-bar FVG update (check live bar mitigation + freshly completed n-3 FVG)
+  const fvgs = [];
+  for (const bf of base.baseFvgs) {
+    const gapPct = ((bf.top - bf.bottom) / ltp) * 100;
+    if (gapPct < 0.03) continue;
+    let fillPct = bf.fillPct;
+    if (bf.dir === 1) {
+      if (last.low <= bf.bottom) continue;
+      if (last.low < bf.top) fillPct = Math.max(fillPct, ((bf.top - last.low) / (bf.top - bf.bottom)) * 100);
+      fvgs.push({
+        dir: 1, type: 'bullish-fvg',
+        top: rPx(bf.top), bottom: rPx(bf.bottom), mid: rPx(bf.mid),
+        fillPct: Math.round(fillPct),
+        distPct: r2(((ltp - bf.mid) / ltp) * 100),
+        barAge: bf.barAge,
+        bodyImpulseAtr: r2(bf.bodyImpulse / Math.max(atrVal, 1e-9)),
+      });
+    } else {
+      if (last.high >= bf.top) continue;
+      if (last.high > bf.bottom) fillPct = Math.max(fillPct, ((last.high - bf.bottom) / (bf.top - bf.bottom)) * 100);
+      fvgs.push({
+        dir: -1, type: 'bearish-fvg',
+        top: rPx(bf.top), bottom: rPx(bf.bottom), mid: rPx(bf.mid),
+        fillPct: Math.round(fillPct),
+        distPct: r2(((bf.mid - ltp) / ltp) * 100),
+        barAge: bf.barAge,
+        bodyImpulseAtr: r2(bf.bodyImpulse / Math.max(atrVal, 1e-9)),
+      });
+    }
+  }
+  if (n >= 3) {
+    const a = candles[n - 3], b = candles[n - 2], c = last;
+    if (c.low > a.high && ((c.low - a.high) / ltp) * 100 >= 0.03) {
+      const mid = (c.low + a.high) / 2;
+      fvgs.push({
+        dir: 1, type: 'bullish-fvg', top: rPx(c.low), bottom: rPx(a.high), mid: rPx(mid),
+        fillPct: 0, distPct: r2(((ltp - mid) / ltp) * 100), barAge: 0,
+        bodyImpulseAtr: r2(Math.abs(b.close - b.open) / Math.max(atrVal, 1e-9)),
+      });
+    } else if (c.high < a.low && ((a.low - c.high) / ltp) * 100 >= 0.03) {
+      const mid = (a.low + c.high) / 2;
+      fvgs.push({
+        dir: -1, type: 'bearish-fvg', top: rPx(a.low), bottom: rPx(c.high), mid: rPx(mid),
+        fillPct: 0, distPct: r2(((mid - ltp) / ltp) * 100), barAge: 0,
+        bodyImpulseAtr: r2(Math.abs(b.close - b.open) / Math.max(atrVal, 1e-9)),
+      });
     }
   }
   const activeBullFvg = fvgs.filter(f => f.dir === 1).sort((a, b) => Math.abs(a.distPct) - Math.abs(b.distPct))[0] || null;
   const activeBearFvg = fvgs.filter(f => f.dir === -1).sort((a, b) => Math.abs(a.distPct) - Math.abs(b.distPct))[0] || null;
   const nearestFvg = [...fvgs].sort((a, b) => Math.abs(a.distPct) - Math.abs(b.distPct))[0] || null;
 
-  // Volumetric Order Blocks (unmitigated blocks ranked by volume & proximity)
-  const vols = candles.slice(-40).map(c => Number(c.volume) || 0);
-  const avgVol = vols.reduce((s, v) => s + v, 0) / (vols.length || 1) || 1;
-  const bodies = candles.slice(-40).map(c => Math.abs(c.close - c.open));
-  const avgBody = bodies.reduce((s, v) => s + v, 0) / (bodies.length || 1) || 1e-9;
-
-  const obs = [];
-  for (let i = n - 2; i >= Math.max(2, n - 55); i--) {
-    const c = candles[i];
-    const body = c.close - c.open;
-    const volRatio = (Number(c.volume) || avgVol) / avgVol;
-    if (Math.abs(body) < 1.35 * avgBody) continue;
-    for (let j = i - 1; j >= Math.max(0, i - 5); j--) {
-      const prev = candles[j];
-      const prevBody = prev.close - prev.open;
-      const opposite = body > 0 ? prevBody < 0 : prevBody > 0;
-      if (!opposite) continue;
-      const dir = body > 0 ? 1 : -1;
-      const top = Math.max(prev.open, prev.close);
-      const bottom = Math.min(prev.open, prev.close);
-      let invalidated = false;
-      for (let k = i + 1; k < n - 1; k++) {
-        if ((dir === 1 && candles[k].close < bottom) || (dir === -1 && candles[k].close > top)) {
-          invalidated = true;
-          break;
-        }
-      }
-      if (!invalidated) {
-        const mid = (top + bottom) / 2;
-        const distPct = Math.abs(ltp - mid) / ltp * 100;
-        obs.push({
-          dir,
-          type: dir === 1 ? 'bullish-ob' : 'bearish-ob',
-          top: rPx(top),
-          bottom: rPx(bottom),
-          mid: rPx(mid),
-          volScore: r2(volRatio),
-          distPct: r2(distPct),
-          inRetest: distPct <= 0.75,
-          barAge: n - 1 - j,
-        });
-      }
-      break;
-    }
-  }
+  const obs = base.baseObs.map(o => {
+    const distPct = Math.abs(ltp - o.mid) / ltp * 100;
+    return {
+      dir: o.dir, type: o.type, top: rPx(o.top), bottom: rPx(o.bottom), mid: rPx(o.mid),
+      volScore: o.volScore, distPct: r2(distPct), inRetest: distPct <= 0.75, barAge: o.barAge,
+    };
+  });
   const bullOb = obs.filter(o => o.dir === 1).sort((a, b) => a.distPct - b.distPct)[0] || null;
   const bearOb = obs.filter(o => o.dir === -1).sort((a, b) => a.distPct - b.distPct)[0] || null;
 
-  // Swing-anchored Dealing Range (Premium / Discount / OTE)
-  const rangeCandles = candles.slice(-Math.min(n, 80));
-  let rangeHigh = -Infinity;
-  let rangeLow = Infinity;
-  for (const c of rangeCandles) {
-    if (c.high > rangeHigh) rangeHigh = c.high;
-    if (c.low < rangeLow) rangeLow = c.low;
-  }
+  const rangeHigh = Math.max(base.closedRangeHigh, last.high);
+  const rangeLow = Math.min(base.closedRangeLow, last.low);
   const span = Math.max(rangeHigh - rangeLow, 1e-9);
   const posPct = r1(((ltp - rangeLow) / span) * 100);
   let pdZone = 'EQUILIBRIUM';
@@ -222,6 +284,57 @@ export function computeLuxMarketStructure(candlesIn) {
   const swingDir = swing?.bias ?? 0;
   const mtfAligned = internalDir !== 0 && swingDir !== 0 && internalDir === swingDir;
 
+  // Fakeout / Sweep Trap Detector (EQH/EQL or swing liquidity grab + rejection close back inside)
+  const fakeout = (() => {
+    const lastRange = Math.max(last.high - last.low, 1e-9);
+    const upperWickFrac = (last.high - Math.max(last.open, last.close)) / lastRange;
+    const lowerWickFrac = (Math.min(last.open, last.close) - last.low) / lastRange;
+    const eqHighLevel = eq?.eqh || null;
+    const eqLowLevel = eq?.eql || null;
+    if ((eqHighLevel && (last.high > eqHighLevel || prevClosed.high > eqHighLevel) && ltp < eqHighLevel && upperWickFrac >= 0.25)
+      || (sweep?.type === 'BSL_SWEEP' && upperWickFrac >= 0.30)) {
+      return {
+        detected: true,
+        kind: 'BULL_TRAP',
+        sweptLevel: rPx(eqHighLevel || sweep?.level || last.high),
+        reason: 'Upside sweep failed & closed back inside liquidity',
+      };
+    }
+    if ((eqLowLevel && (last.low < eqLowLevel || prevClosed.low < eqLowLevel) && ltp > eqLowLevel && lowerWickFrac >= 0.25)
+      || (sweep?.type === 'SSL_SWEEP' && lowerWickFrac >= 0.30)) {
+      return {
+        detected: true,
+        kind: 'BEAR_TRAP',
+        sweptLevel: rPx(eqLowLevel || sweep?.level || last.low),
+        reason: 'Downside sweep reclaimed & closed back inside liquidity',
+      };
+    }
+    return { detected: false, kind: null, sweptLevel: null, reason: null };
+  })();
+
+  // Sniper FVG 50% entry anchors + opposing Order Block / Dealing-Range TP1 magnets
+  const bullMagnetCandidates = [
+    bearOb?.bottom > ltp ? bearOb.bottom * 0.9992 : null,
+    eq?.eqh > ltp ? eq.eqh * 0.9992 : null,
+    rangeHigh > ltp ? rangeHigh * 0.9992 : null,
+  ].filter(v => Number.isFinite(v) && v > ltp);
+  const bearMagnetCandidates = [
+    bullOb?.top < ltp ? bullOb.top * 1.0008 : null,
+    eq?.eql < ltp ? eq.eql * 1.0008 : null,
+    rangeLow < ltp ? rangeLow * 1.0008 : null,
+  ].filter(v => Number.isFinite(v) && v < ltp);
+  const tp1MagnetBull = bullMagnetCandidates.length ? rPx(Math.min(...bullMagnetCandidates)) : null;
+  const tp1MagnetBear = bearMagnetCandidates.length ? rPx(Math.max(...bearMagnetCandidates)) : null;
+
+  const levelsSummary = {
+    fvgEntry50Bull: activeBullFvg && activeBullFvg.mid <= ltp * 1.004 ? activeBullFvg.mid : null,
+    fvgEntry50Bear: activeBearFvg && activeBearFvg.mid >= ltp * 0.996 ? activeBearFvg.mid : null,
+    tp1MagnetBull,
+    tp1MagnetBear,
+    structSlBull: bullOb ? rPx(bullOb.bottom * 0.9985) : (activeBullFvg ? rPx(activeBullFvg.bottom * 0.9985) : null),
+    structSlBear: bearOb ? rPx(bearOb.top * 1.0015) : (activeBearFvg ? rPx(activeBearFvg.top * 1.0015) : null),
+  };
+
   return {
     available: true,
     internalDir,
@@ -232,6 +345,8 @@ export function computeLuxMarketStructure(candlesIn) {
     eqh: eq?.eqh ? rPx(eq.eqh) : null,
     eql: eq?.eql ? rPx(eq.eql) : null,
     sweep,
+    fakeout,
+    levelsSummary,
     unmitigatedFvgCount: fvgs.length,
     activeBullFvg,
     activeBearFvg,
@@ -267,53 +382,103 @@ export function computeSessionLiquidityLevels(candlesIn, market = 'CRYPTO') {
   const lastInfo = partFn(last.time);
   const currentDay = lastInfo.day;
 
-  const todayBars = [];
-  const prevDays = new Map();
-  for (const c of candles) {
-    const info = partFn(c.time);
-    if (info.day === currentDay) todayBars.push({ ...c, mins: info.mins });
-    else {
-      if (!prevDays.has(info.day)) prevDays.set(info.day, []);
-      prevDays.get(info.day).push({ ...c, mins: info.mins });
+  const sKey = closedPrefixKey(candles, `${isIndia ? 'IN' : 'CR'}:${currentDay}`);
+  let sBase = _sessClosedCache.get(sKey);
+  if (!sBase) {
+    let closedPdh = null;
+    let closedPdl = null;
+    const prevDays = new Map();
+    const closedToday = [];
+    for (let i = 0; i < candles.length - 1; i++) {
+      const c = candles[i];
+      const info = partFn(c.time);
+      if (info.day === currentDay) closedToday.push({ ...c, mins: info.mins });
+      else {
+        if (!prevDays.has(info.day)) prevDays.set(info.day, []);
+        prevDays.get(info.day).push(c);
+      }
     }
+    const sortedPrevKeys = [...prevDays.keys()].sort();
+    const prevDayKey = sortedPrevKeys[sortedPrevKeys.length - 1] || null;
+    const prevDayBars = prevDayKey ? prevDays.get(prevDayKey) : [];
+    if (prevDayBars.length > 0) {
+      closedPdh = rPx(Math.max(...prevDayBars.map(b => b.high)));
+      closedPdl = rPx(Math.min(...prevDayBars.map(b => b.low)));
+    }
+    const ext = (arr) => arr.length
+      ? { hi: Math.max(...arr.map(b => b.high)), lo: Math.min(...arr.map(b => b.low)), any: true }
+      : { hi: null, lo: null, any: false };
+    if (isIndia) {
+      sBase = {
+        pdh: closedPdh,
+        pdl: closedPdl,
+        orb: ext(closedToday.filter(b => b.mins >= 9 * 60 + 15 && b.mins < 9 * 60 + 30)),
+        ib: ext(closedToday.filter(b => b.mins >= 9 * 60 + 15 && b.mins < 10 * 60 + 15)),
+        orbCompletedClosed: closedToday.some(b => b.mins >= 9 * 60 + 30),
+        ibCompletedClosed: closedToday.some(b => b.mins >= 10 * 60 + 15),
+      };
+    } else {
+      sBase = {
+        pdh: closedPdh,
+        pdl: closedPdl,
+        asia: ext(closedToday.filter(b => b.mins >= 0 && b.mins < 8 * 60)),
+        london: ext(closedToday.filter(b => b.mins >= 8 * 60 && b.mins < 13 * 60)),
+      };
+    }
+    setBoundedCache(_sessClosedCache, sKey, sBase);
   }
-  const sortedPrevKeys = [...prevDays.keys()].sort();
-  const prevDayKey = sortedPrevKeys[sortedPrevKeys.length - 1] || null;
-  const prevDayBars = prevDayKey ? prevDays.get(prevDayKey) : [];
 
-  let pdh = null;
-  let pdl = null;
-  if (prevDayBars.length > 0) {
-    pdh = rPx(Math.max(...prevDayBars.map(b => b.high)));
-    pdl = rPx(Math.min(...prevDayBars.map(b => b.low)));
-  }
-
+  const pdh = sBase.pdh;
+  const pdl = sBase.pdl;
   let pdhPdlSweep = null;
+  let fakeoutSide = null;
   if (pdh != null && pdl != null) {
     const recent = candles.slice(-3);
-    if (recent.some(b => b.high > pdh) && ltp < pdh) pdhPdlSweep = 'PDH_BEAR_SWEEP';
-    else if (recent.some(b => b.low < pdl) && ltp > pdl) pdhPdlSweep = 'PDL_BULL_SWEEP';
-    else if (ltp > pdh) pdhPdlSweep = 'ABOVE_PDH_BREAKOUT';
+    if (recent.some(b => b.high > pdh) && ltp < pdh) {
+      pdhPdlSweep = 'PDH_BEAR_SWEEP';
+      fakeoutSide = 'BULL_TRAP';
+    } else if (recent.some(b => b.low < pdl) && ltp > pdl) {
+      pdhPdlSweep = 'PDL_BULL_SWEEP';
+      fakeoutSide = 'BEAR_TRAP';
+    } else if (ltp > pdh) pdhPdlSweep = 'ABOVE_PDH_BREAKOUT';
     else if (ltp < pdl) pdhPdlSweep = 'BELOW_PDL_BREAKDOWN';
     else pdhPdlSweep = 'INSIDE_PREV_DAY';
   }
 
+  const mergeLiveRange = (baseExt, inWindow) => {
+    let hi = baseExt.hi;
+    let lo = baseExt.lo;
+    let any = baseExt.any;
+    if (inWindow) {
+      hi = hi == null ? last.high : Math.max(hi, last.high);
+      lo = lo == null ? last.low : Math.min(lo, last.low);
+      any = true;
+    }
+    return { hi: any && hi != null ? rPx(hi) : null, lo: any && lo != null ? rPx(lo) : null, any };
+  };
+
   if (isIndia) {
-    const orbBars = todayBars.filter(b => b.mins >= 9 * 60 + 15 && b.mins < 9 * 60 + 30);
-    const ibBars = todayBars.filter(b => b.mins >= 9 * 60 + 15 && b.mins < 10 * 60 + 15);
-    const orbHigh = orbBars.length ? rPx(Math.max(...orbBars.map(b => b.high))) : null;
-    const orbLow = orbBars.length ? rPx(Math.min(...orbBars.map(b => b.low))) : null;
-    const ibHigh = ibBars.length ? rPx(Math.max(...ibBars.map(b => b.high))) : null;
-    const ibLow = ibBars.length ? rPx(Math.min(...ibBars.map(b => b.low))) : null;
-    const orbCompleted = todayBars.some(b => b.mins >= 9 * 60 + 30);
+    const orbM = mergeLiveRange(sBase.orb, lastInfo.mins >= 9 * 60 + 15 && lastInfo.mins < 9 * 60 + 30);
+    const ibM = mergeLiveRange(sBase.ib, lastInfo.mins >= 9 * 60 + 15 && lastInfo.mins < 10 * 60 + 15);
+    const orbHigh = orbM.hi;
+    const orbLow = orbM.lo;
+    const ibHigh = ibM.hi;
+    const ibLow = ibM.lo;
+    const orbCompleted = sBase.orbCompletedClosed || lastInfo.mins >= 9 * 60 + 30;
     let orbState = 'FORMING';
     if (orbCompleted && orbHigh != null && orbLow != null) {
       if (ltp > orbHigh) orbState = 'ORB_BULL_BREAK';
       else if (ltp < orbLow) orbState = 'ORB_BEAR_BREAK';
-      else orbState = 'ORB_INSIDE';
+      else {
+        orbState = 'ORB_INSIDE';
+        if (!fakeoutSide) {
+          if (last.high > orbHigh && ltp <= orbHigh) fakeoutSide = 'BULL_TRAP';
+          else if (last.low < orbLow && ltp >= orbLow) fakeoutSide = 'BEAR_TRAP';
+        }
+      }
     }
     let ibState = 'FORMING';
-    if (ibBars.length && todayBars.some(b => b.mins >= 10 * 60 + 15)) {
+    if (ibM.any && (sBase.ibCompletedClosed || lastInfo.mins >= 10 * 60 + 15)) {
       if (ltp > ibHigh) ibState = 'IB_BULL_EXPANSION';
       else if (ltp < ibLow) ibState = 'IB_BEAR_EXPANSION';
       else ibState = 'IB_ROTATION';
@@ -325,6 +490,7 @@ export function computeSessionLiquidityLevels(candlesIn, market = 'CRYPTO') {
       pdh,
       pdl,
       pdhPdlSweep,
+      fakeoutSide,
       orbHigh,
       orbLow,
       orbState,
@@ -336,17 +502,23 @@ export function computeSessionLiquidityLevels(candlesIn, market = 'CRYPTO') {
   }
 
   // Crypto 24/7 UTC sessions: Asia (00-08), London (08-13), NY (13-21)
-  const asiaBars = todayBars.filter(b => b.mins >= 0 && b.mins < 8 * 60);
-  const londonBars = todayBars.filter(b => b.mins >= 8 * 60 && b.mins < 13 * 60);
-  const asiaHigh = asiaBars.length ? rPx(Math.max(...asiaBars.map(b => b.high))) : null;
-  const asiaLow = asiaBars.length ? rPx(Math.min(...asiaBars.map(b => b.low))) : null;
-  const londonHigh = londonBars.length ? rPx(Math.max(...londonBars.map(b => b.high))) : null;
-  const londonLow = londonBars.length ? rPx(Math.min(...londonBars.map(b => b.low))) : null;
+  const asiaM = mergeLiveRange(sBase.asia, lastInfo.mins >= 0 && lastInfo.mins < 8 * 60);
+  const londonM = mergeLiveRange(sBase.london, lastInfo.mins >= 8 * 60 && lastInfo.mins < 13 * 60);
+  const asiaHigh = asiaM.hi;
+  const asiaLow = asiaM.lo;
+  const londonHigh = londonM.hi;
+  const londonLow = londonM.lo;
   let asiaRangeBreak = 'NONE';
   if (asiaHigh != null && asiaLow != null && lastInfo.mins >= 8 * 60) {
     if (ltp > asiaHigh) asiaRangeBreak = 'ABOVE_ASIA_HIGH';
     else if (ltp < asiaLow) asiaRangeBreak = 'BELOW_ASIA_LOW';
-    else asiaRangeBreak = 'INSIDE_ASIA';
+    else {
+      asiaRangeBreak = 'INSIDE_ASIA';
+      if (!fakeoutSide) {
+        if (last.high > asiaHigh && ltp <= asiaHigh) fakeoutSide = 'BULL_TRAP';
+        else if (last.low < asiaLow && ltp >= asiaLow) fakeoutSide = 'BEAR_TRAP';
+      }
+    }
   }
   return {
     available: true,
@@ -355,6 +527,7 @@ export function computeSessionLiquidityLevels(candlesIn, market = 'CRYPTO') {
     pdh,
     pdl,
     pdhPdlSweep,
+    fakeoutSide,
     asiaHigh,
     asiaLow,
     londonHigh,
@@ -964,5 +1137,14 @@ export function buildLuxQuantBundle({ candles5m = [], candles15m = [], market = 
     session,
     channel,
     edge,
+    levelsSummary: structure?.levelsSummary || null,
+    fakeout: structure?.fakeout?.detected
+      ? structure.fakeout
+      : (session?.fakeoutSide ? {
+          detected: true,
+          kind: session.fakeoutSide,
+          sweptLevel: session.fakeoutSide === 'BULL_TRAP' ? (session.pdh ?? session.orbHigh ?? session.asiaHigh ?? null) : (session.pdl ?? session.orbLow ?? session.asiaLow ?? null),
+          reason: session.pdhPdlSweep || session.orbState || session.asiaRangeBreak || 'Session sweep fakeout',
+        } : { detected: false, kind: null, sweptLevel: null, reason: null }),
   };
 }
