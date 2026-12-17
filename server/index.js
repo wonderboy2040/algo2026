@@ -3450,7 +3450,7 @@ function startBot() {
     const botPath = path.resolve(__dirname, '..', 'telegram-bot', 'bot.mjs');
     console.log('[wealth-ai] Starting Telegram Bot (server-side child process).');
     _botProcess = fork(botPath, [], {
-      env: { ...process.env, BOT_ONLY: 'true' },
+      env: { ...process.env, BOT_ONLY: 'true', SMARTAI_PARENT_PID: String(process.pid) },
     });
     _botStartedAt = Date.now();
     _botProcess.on('error', (err) => {

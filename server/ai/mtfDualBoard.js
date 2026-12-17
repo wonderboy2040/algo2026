@@ -91,6 +91,8 @@ import { loadMtfRowLedger, saveMtfRowLedger } from './mtfRowLedgerStore.js';
 import { computeCryptoTrendFollow, buildCryptoMarketPulse } from './cryptoTrendEngine.js';
 import { getPerpIntelFor } from './perpIntel.js';
 
+let _lastForcedLedgerSaveAt = 0;
+
 // v21.25.2: 30-day MTF scorecard restart-safe. Pehle ledger sirf memory me
 // tha — server restart par 30d calibration zero ho jati thi aur phase0 audit
 // ka `mtf-row-ledger.json` permanently stale rehta tha.
@@ -2580,12 +2582,14 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
       latencyRecorder().record('tickToRow', Number(rec.latencyMs), { now, symbol: rec.symbol });
     }
   }
-  // v21.25.2: naya row ya resolution turant persist; MFE/MAE updates
+  // v21.25.2: naya row ya resolution turant persist (10s coalesce ke saath
+  // taaki 3MB ledger rapid scans par event-loop block na kare); MFE/MAE updates
   // store ke 30s throttle par. Read-only FS par best-effort no-op.
-  saveMtfRowLedger(getMtfLedgerSnapshot(), {
-    force: addedRows > 0 || resolveRes.resolvedNow > 0,
-    now,
-  });
+  const wantForceLedgerSave = addedRows > 0 || resolveRes.resolvedNow > 0;
+  const doForceSave = wantForceLedgerSave && (now - _lastForcedLedgerSaveAt >= 10_000);
+  if (saveMtfRowLedger(getMtfLedgerSnapshot(), { force: doForceSave, now }) && doForceSave) {
+    _lastForcedLedgerSaveAt = now;
+  }
   const directionScorecard = computeMtfDirectionScorecard({ windowDays: 30, now });
   // v21.25.0: explicit LONG→BUY / SHORT→SELL integrity strip for the whole board.
   const directionIntegrity = summarizeBoardDirectionIntegrity([

@@ -168,6 +168,8 @@ export function createSupervisor(opts = {}) {
     child: null,
     childStartedAt: 0,
     failsStreak: 0,
+    lastProbeFireAt: 0,
+    wakeGraceUntil: 0,
     restarts: 0,
     restartHistory: [],
     backoffDelayMs: knobs.backoffBaseMs,
@@ -552,6 +554,7 @@ export function createSupervisor(opts = {}) {
     const t = now();
     if (!state.child) { state.failsStreak = 0; return; } // restart gap — nothing to judge
     if (result.ok) {
+      state.wakeGraceUntil = 0;
       // v21.12.0: code-upgrade guard pehle — UP-announce/failed-streak
       // bookkeeping baad me (guard forceKill kar sakta hai).
       try { _checkCodeUpgrade(result); } catch { /* guard never fatal */ }
@@ -576,6 +579,11 @@ export function createSupervisor(opts = {}) {
         log(`[watchdog] probe OK wapas (fail-streak ${state.failsStreak} khatam)`);
       }
       state.failsStreak = 0;
+      return;
+    }
+    if (state.wakeGraceUntil > t) {
+      state.failsStreak = 0;
+      log(`[watchdog] wake grace active (${Math.round((state.wakeGraceUntil - t) / 1000)}s bacha) — probe ${result.why || 'fail'} ignore kiya`);
       return;
     }
     state.failsStreak++;
@@ -939,8 +947,31 @@ export function createSupervisor(opts = {}) {
     log('============================================================');
     _boot();
     if (knobs.probesOn) {
+      state.lastProbeFireAt = now();
       state.probeTimer = setInterval(() => {
-        probeOnce().then((r) => { try { onProbeResult(r); } catch { /* never fatal */ } }).catch(() => { /* probe never fatal */ });
+        const tickAt = now();
+        const gapMs = state.lastProbeFireAt > 0 ? (tickAt - state.lastProbeFireAt) : 0;
+        state.lastProbeFireAt = tickAt;
+        // Windows OS sleep/standby pauses BOTH supervisor and child timers. On wake,
+        // queued probes can fail/timeout during reconnect; reset streak + grant grace.
+        const sleepGapMs = Math.max(knobs.probeMs * 2.5, 55_000);
+        if (gapMs > sleepGapMs) {
+          state.failsStreak = 0;
+          state.wakeGraceUntil = tickAt + Math.max(35_000, knobs.probeMs + 15_000);
+          log(`[watchdog] OS sleep/suspend wake detected (${Math.round(gapMs / 1000)}s gap) — fail-streak reset + 35s wake grace.`);
+        }
+        const probeStartedAt = now();
+        probeOnce().then((r) => {
+          try {
+            const doneAt = now();
+            if (doneAt - probeStartedAt > sleepGapMs) {
+              state.failsStreak = 0;
+              state.wakeGraceUntil = doneAt + Math.max(35_000, knobs.probeMs + 15_000);
+              log(`[watchdog] OS sleep/suspend wake detected during probe (${Math.round((doneAt - probeStartedAt) / 1000)}s) — fail-streak reset + 35s wake grace.`);
+            }
+            onProbeResult(r);
+          } catch { /* never fatal */ }
+        }).catch(() => { /* probe never fatal */ });
       }, knobs.probeMs);
     }
     state.tickTimer = setInterval(_restartTick, 1000);

@@ -45,7 +45,7 @@ function warnOnce(msg, detail) {
 
 // ---------------- MCP JSON-RPC helpers ----------------
 
-async function mcpCall(method, params = {}, retry = true) {
+async function mcpCall(method, params = {}) {
   const headers = {
     'Content-Type': 'application/json',
     'Accept': 'application/json, text/event-stream',
@@ -83,11 +83,6 @@ async function mcpCall(method, params = {}, retry = true) {
       throw new Error(`NSE MCP ${method} error: ${msg}`);
     }
     return data.result;
-  } catch (err) {
-    if (retry && err.name === 'AbortError') {
-      return mcpCall(method, params, false);
-    }
-    throw err;
   } finally {
     clearTimeout(timeout);
   }
@@ -105,10 +100,10 @@ async function ensureSession() {
         protocolVersion: '2025-03-26',
         capabilities: {},
         clientInfo: { name: 'SmartAI-Trading-Suite', version: '21.37.0' },
-      }, false);
+      });
       _sessionId = result?.sessionId || null;
       if (_sessionId) {
-        try { await mcpCall('notifications/initialized', {}, false); } catch { /* optional MCP notification */ }
+        try { await mcpCall('notifications/initialized', {}); } catch { /* optional MCP notification */ }
         __noteNseMcpSuccess();
         return true;
       }
@@ -141,7 +136,7 @@ export async function listNseMcpTools(forceRefresh = false) {
     const sessionOk = await ensureSession();
     if (!sessionOk) return _tools || null;
 
-    const result = await mcpCall('tools/list', {}, false);
+    const result = await mcpCall('tools/list', {});
     _tools = result?.tools || null;
     _toolsAt = now;
     if (_tools) __noteNseMcpSuccess();
@@ -169,7 +164,7 @@ export async function callNseMcpTool(toolName, args = {}, ttlMs = 3000) {
     const result = await mcpCall('tools/call', {
       name: toolName,
       arguments: args,
-    }, false);
+    });
 
     const parsed = _parseToolResult(result);
     __noteNseMcpSuccess();
@@ -232,7 +227,8 @@ export async function nseMarketStatus() {
 
 // ---------------- Circuit breaker ----------------
 
-const _breaker = { fails: 0, openedAt: 0, backoffMs: 60_000 };
+const NSE_MCP_BACKOFF_STEPS_MS = [60_000, 300_000, 900_000, 1_800_000];
+const _breaker = { fails: 0, openedAt: 0, backoffMs: NSE_MCP_BACKOFF_STEPS_MS[0] };
 const BREAKER_FAILS = 2;
 
 export function nseMcpHealth() {
@@ -241,6 +237,7 @@ export function nseMcpHealth() {
   return {
     available: !isOpen,
     fails: _breaker.fails,
+    backoffMs: _breaker.backoffMs,
     sessionActive: !!_sessionId,
     toolsCached: !!_tools,
     toolsCount: _tools?.length || 0,
@@ -255,6 +252,7 @@ export function __resetNseMcpForTests() {
   _toolCache.clear();
   _breaker.fails = 0;
   _breaker.openedAt = 0;
+  _breaker.backoffMs = NSE_MCP_BACKOFF_STEPS_MS[0];
   _lastWarnAt = 0;
 }
 
@@ -262,6 +260,8 @@ export function __resetNseMcpForTests() {
 export function __noteNseMcpFail() {
   _breaker.fails++;
   if (_breaker.fails >= BREAKER_FAILS) {
+    const stepIdx = Math.min(_breaker.fails - BREAKER_FAILS, NSE_MCP_BACKOFF_STEPS_MS.length - 1);
+    _breaker.backoffMs = NSE_MCP_BACKOFF_STEPS_MS[stepIdx];
     _breaker.openedAt = Date.now();
   }
 }
@@ -270,4 +270,5 @@ export function __noteNseMcpFail() {
 export function __noteNseMcpSuccess() {
   _breaker.fails = 0;
   _breaker.openedAt = 0;
+  _breaker.backoffMs = NSE_MCP_BACKOFF_STEPS_MS[0];
 }

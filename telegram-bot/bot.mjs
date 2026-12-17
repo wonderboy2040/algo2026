@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { SiteApi } from './lib/api.mjs';
 import { COMMANDS } from './lib/commands.mjs';
 import { describeConfig, loadConfig, loadDotenv } from './lib/config.mjs';
-import { acquireLock } from './lib/lock.mjs';
+import { acquireLock, isProcessAlive } from './lib/lock.mjs';
 import { createLogger } from './lib/logger.mjs';
 import { createRouter } from './lib/router.mjs';
 import { JsonState } from './lib/state.mjs';
@@ -47,10 +47,12 @@ async function main() {
   let lock = null;
   let state = null;
   let shuttingDown = false;
+  let parentWatch = null;
 
   const shutdown = async (reason, code = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (parentWatch) { clearInterval(parentWatch); parentWatch = null; }
     logger.info('shutting down', { reason, code });
     try {
       state?.set('stoppedAt', Date.now());
@@ -59,6 +61,16 @@ async function main() {
     try { lock?.release(); } catch { /* best effort */ }
     process.exit(code);
   };
+
+  const parentPid = Number(process.env.SMARTAI_PARENT_PID || 0);
+  if (Number.isInteger(parentPid) && parentPid > 0 && parentPid !== process.pid) {
+    parentWatch = setInterval(() => {
+      if (!shuttingDown && !isProcessAlive(parentPid)) {
+        shutdown('parent-dead', 0).catch(() => process.exit(0));
+      }
+    }, 10_000);
+    if (typeof parentWatch.unref === 'function') parentWatch.unref();
+  }
 
   process.on('SIGTERM', () => { shutdown('sigterm', 0).catch(() => process.exit(0)); });
   process.on('SIGINT', () => { shutdown('sigint', 0).catch(() => process.exit(0)); });

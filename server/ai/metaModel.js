@@ -223,7 +223,7 @@ let _cache = { file: null, mtime: 0, model: null };
 
 export function loadMetaModel(modelsDir = MODELS_DIR) {
   try {
-    if (!fs.existsSync(modelsDir)) return null;
+    if (typeof modelsDir !== 'string' || !modelsDir || !fs.existsSync(modelsDir)) return null;
     const files = fs.readdirSync(modelsDir)
       .filter((f) => /^meta-.*\.json$/i.test(f))
       .sort();

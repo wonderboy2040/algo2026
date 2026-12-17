@@ -153,6 +153,7 @@ const _state = {
   _lastMemLogAt: 0,
   _lastLagLogAt: 0,
   _lastFlushAt: 0,
+  _lastWatchAt: 0,
   _hist: null,
   _watchTimer: null,
   _journalThisRun: false,
@@ -249,6 +250,9 @@ function _runTrims(where) {
 function _watchTick() {
   try {
     const now = _state.nowFn();
+    const prevWatchAt = _state._lastWatchAt || 0;
+    _state._lastWatchAt = now;
+    const watchElapsed = prevWatchAt > 0 ? (now - prevWatchAt) : 0;
     const m = _state.memFn();
     const rssMB = Math.round((m.rss || 0) / 1048576);
     const heapMB = Math.round((m.heapUsed || 0) / 1048576);
@@ -266,29 +270,41 @@ function _watchTick() {
     // event-loop lag bucket
     if (_state._hist) {
       try {
-        // v20.5.1 FIX (event-loop freeze false positives): perf_hooks
-        // monitorEventLoopDelay() returns a histogram whose .max and
-        // .mean are in NANOSECONDS, not milliseconds. The previous
-        // code stored them raw into loopLagMax and compared against
-        // lagWarnMs (4000 ms) — but treating ns as ms meant a real
-        // 4-microsecond lag tripped the alarm (false positive), and
-        // the display divided ns by 1000 → microseconds labeled as
-        // "seconds" → "180224.0s in the last 30s" flooded the console
-        // (impossible value; a 30s bucket can max be ~30s). Convert
-        // ns → ms here (÷1_000_000) so the threshold and display
-        // are both correct: 4ms real lag stays under the alarm; a
-        // 4-second freeze surfaces as "4.0s".
-        const NS_PER_MS = 1_000_000;
-        _state.loopLagMean = Math.round(_state._hist.mean / NS_PER_MS);
-        _state.loopLagMax = Math.round(_state._hist.max / NS_PER_MS);
-        if (_state.loopLagMax > _state.cfg.lagWarnMs && now - _state._lastLagLogAt > _state.cfg.lagLogThrottleMs) {
-          _state._lastLagLogAt = now;
-          _state.lagAlerts++;
+        // OS sleep/standby pauses process timers for minutes/hours; perf_hooks
+        // counts the wall-clock sleep duration as "event-loop delay" on wakeup.
+        // Detect wall-clock timer jumps (>2.5x the 60s cadence) and reset cleanly.
+        if (watchElapsed > 150_000) {
+          _state.loopLagMean = 0;
+          _state.loopLagMax = 0;
+          _state._hist.reset();
           try {
-            _state.log(`[selfheal] EVENT-LOOP FREEZE detected — worst lag ${(_state.loopLagMax / 1000).toFixed(1)}s in the last 30s (heavy sync work / frozen console / blocked stdout). Server abhi bhi zinda hai; agar browser me site atki hai to console window pe click karke Enter dabao (QuickEdit select-mode freeze).`);
+            _state.log(`[selfheal] OS sleep/suspend wake detected (${(watchElapsed / 1000).toFixed(1)}s pause) — lag histogram reset.`);
           } catch { /* noop */ }
+        } else {
+          // v20.5.1 FIX (event-loop freeze false positives): perf_hooks
+          // monitorEventLoopDelay() returns a histogram whose .max and
+          // .mean are in NANOSECONDS, not milliseconds. The previous
+          // code stored them raw into loopLagMax and compared against
+          // lagWarnMs (4000 ms) — but treating ns as ms meant a real
+          // 4-microsecond lag tripped the alarm (false positive), and
+          // the display divided ns by 1000 → microseconds labeled as
+          // "seconds" → "180224.0s in the last 30s" flooded the console
+          // (impossible value; a 30s bucket can max be ~30s). Convert
+          // ns → ms here (÷1_000_000) so the threshold and display
+          // are both correct: 4ms real lag stays under the alarm; a
+          // 4-second freeze surfaces as "4.0s".
+          const NS_PER_MS = 1_000_000;
+          _state.loopLagMean = Math.round(_state._hist.mean / NS_PER_MS);
+          _state.loopLagMax = Math.round(_state._hist.max / NS_PER_MS);
+          if (_state.loopLagMax > _state.cfg.lagWarnMs && now - _state._lastLagLogAt > _state.cfg.lagLogThrottleMs) {
+            _state._lastLagLogAt = now;
+            _state.lagAlerts++;
+            try {
+              _state.log(`[selfheal] EVENT-LOOP FREEZE detected — worst lag ${(_state.loopLagMax / 1000).toFixed(1)}s in the last 30s (heavy sync work / frozen console / blocked stdout). Server abhi bhi zinda hai; agar browser me site atki hai to console window pe click karke Enter dabao (QuickEdit select-mode freeze).`);
+            } catch { /* noop */ }
+          }
+          _state._hist.reset();
         }
-        _state._hist.reset();
       } catch { /* hist best-effort */ }
     }
   } catch { /* watchdog itself must never throw */ }
@@ -447,6 +463,7 @@ export function initSelfHeal(opts = {}) {
   } catch { _state._hist = null; }
 
   // watchdog: 60s cadence
+  _state._lastWatchAt = _state.nowFn();
   try {
     _state._watchTimer = setInterval(_watchTick, 60_000);
     if (typeof _state._watchTimer.unref === 'function') _state._watchTimer.unref();
@@ -517,7 +534,7 @@ export function __resetSelfHealForTests() {
     uncaught: 0, rejections: 0, memTrims: 0, memAlerts: 0, lagAlerts: 0,
     lastError: null, lastErrorAt: 0,
     memPressure: false, rssMB: 0, heapMB: 0, loopLagMean: 0, loopLagMax: 0,
-    _lastMemLogAt: 0, _lastLagLogAt: 0, _lastFlushAt: 0,
+    _lastMemLogAt: 0, _lastLagLogAt: 0, _lastFlushAt: 0, _lastWatchAt: 0,
     _hist: null, _watchTimer: null, _exitTimer: null, _journalThisRun: false, _bootReported: null, _prevTail: null,
     exitOnFatal: false, platformConstrained: false,
     _alertSink: null, _lastCrashAlertAt: 0, _lastRejectionAlertAt: 0,

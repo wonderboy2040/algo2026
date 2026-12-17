@@ -405,7 +405,7 @@ function _writeHeartbeat() {
 
 function _checkKillFlagFile() {
   try {
-    const flag = fs.existsSync(_state.killFlagFile);
+    const flag = typeof _state.killFlagFile === 'string' && _state.killFlagFile.length > 0 && fs.existsSync(_state.killFlagFile);
     if (flag && _state.killLevel === 0) {
       // v21.1.1 [audit B1]: persisted LEVEL verbatim restore karo. Pehle yahan
       // hard-coded L3 tha — restart par apni hi likhi hui {level:1} file bhi L3
@@ -445,7 +445,7 @@ function _persistKillFlag() {
   } catch { /* persist best-effort */ }
 }
 function _clearKillFlag() {
-  try { if (fs.existsSync(_state.killFlagFile)) fs.unlinkSync(_state.killFlagFile); } catch { /* alert send best-effort */ }
+  try { if (typeof _state.killFlagFile === 'string' && _state.killFlagFile.length > 0 && fs.existsSync(_state.killFlagFile)) fs.unlinkSync(_state.killFlagFile); } catch { /* alert send best-effort */ }
 }
 
 function _alertCall(msg) { if (_state.alertSink) try { _state.alertSink(msg); } catch { /* alert send best-effort */ } }

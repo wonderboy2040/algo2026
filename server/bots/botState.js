@@ -7,6 +7,21 @@
 
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __botStateDir = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_BOT_STATE_DIR = process.env.BOT_STATE_DIR
+  ? path.resolve(process.env.BOT_STATE_DIR)
+  : path.resolve(__botStateDir, '../../data/bots');
+
+function _safeExists(p) {
+  return typeof p === 'string' && p.length > 0 && fs.existsSync(p);
+}
+
+function _resolveStateDir(stateDir) {
+  if (stateDir === undefined) return DEFAULT_BOT_STATE_DIR;
+  return typeof stateDir === 'string' && stateDir.trim() ? stateDir : null;
+}
 
 /**
  * Load bot state from JSON file
@@ -16,8 +31,10 @@ import path from 'path';
  */
 export function loadBotState(stateDir, botId) {
   try {
-    const statePath = getStatePath(stateDir, botId);
-    if (!fs.existsSync(statePath)) return null;
+    const dir = _resolveStateDir(stateDir);
+    if (!dir) return null;
+    const statePath = getStatePath(dir, botId);
+    if (!_safeExists(statePath)) return null;
     const content = fs.readFileSync(statePath, 'utf8');
     return JSON.parse(content);
   } catch (e) {
@@ -37,9 +54,11 @@ export function saveBotState(stateDir, botId, state) {
     throw new Error('botId is required for saveBotState');
   }
   const cleanId = String(botId).trim();
-  const statePath = getStatePath(stateDir, cleanId);
+  const dirArg = _resolveStateDir(stateDir);
+  if (!dirArg) throw new Error('stateDir is required for saveBotState');
+  const statePath = getStatePath(dirArg, cleanId);
   const dir = path.dirname(statePath);
-  if (!fs.existsSync(dir)) {
+  if (!_safeExists(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
   const payload = { ...(state && typeof state === 'object' ? state : {}), bot: cleanId };
@@ -76,9 +95,11 @@ export function getEventsPath(stateDir, botId) {
  */
 export function appendEvent(stateDir, botId, event) {
   try {
-    const eventsPath = getEventsPath(stateDir, botId);
+    const dirArg = _resolveStateDir(stateDir);
+    if (!dirArg) return;
+    const eventsPath = getEventsPath(dirArg, botId);
     const dir = path.dirname(eventsPath);
-    if (!fs.existsSync(dir)) {
+    if (!_safeExists(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
     const record = {
@@ -101,8 +122,10 @@ export function appendEvent(stateDir, botId, event) {
  */
 export function readEvents(stateDir, botId, limit = 0) {
   try {
-    const eventsPath = getEventsPath(stateDir, botId);
-    if (!fs.existsSync(eventsPath)) return [];
+    const dir = _resolveStateDir(stateDir);
+    if (!dir) return [];
+    const eventsPath = getEventsPath(dir, botId);
+    if (!_safeExists(eventsPath)) return [];
     const content = fs.readFileSync(eventsPath, 'utf8');
     const events = content
       .trim()
@@ -192,8 +215,10 @@ export function clearOldAttempts(stateDir, botId, maxAgeMinutes = 1440) {
 
 export function killSwitchActive(stateDir, botId) {
   try {
-    if (fs.existsSync(path.join(stateDir, `STOP_${botId}`))) return true;
-    const state = loadBotState(stateDir, botId) || {};
+    const dir = _resolveStateDir(stateDir);
+    if (!dir) return false;
+    if (_safeExists(path.join(dir, `STOP_${botId}`))) return true;
+    const state = loadBotState(dir, botId) || {};
     return state.killSwitch === true;
   } catch {
     return false;
@@ -202,21 +227,22 @@ export function killSwitchActive(stateDir, botId) {
 
 /**
  * List all botIds that currently have an active kill switch (STOP_<botId> or state.killSwitch === true).
- * @param {string} stateDir - Base state directory
+ * @param {string} [stateDir] - Base state directory (defaults to Bot Lab state dir)
  * @returns {string[]}
  */
 export function activeKillSwitches(stateDir) {
   const out = new Set();
   try {
-    if (!fs.existsSync(stateDir)) return [];
-    const entries = fs.readdirSync(stateDir, { withFileTypes: true });
+    const dir = _resolveStateDir(stateDir);
+    if (!_safeExists(dir)) return [];
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const ent of entries) {
       if (!ent.isFile()) continue;
       if (ent.name.startsWith('STOP_') && ent.name !== 'STOP_ALL') {
         out.add(ent.name.slice(5));
       } else if (ent.name.endsWith('.json') && ent.name !== 'global_pause.json') {
         const botId = ent.name.slice(0, -5);
-        const st = loadBotState(stateDir, botId);
+        const st = loadBotState(dir, botId);
         if (st?.killSwitch === true) out.add(botId);
       }
     }
@@ -226,13 +252,15 @@ export function activeKillSwitches(stateDir) {
 
 /**
  * Check if global pause is active
- * @param {string} stateDir - Base state directory
+ * @param {string} [stateDir] - Base state directory (defaults to Bot Lab state dir)
  * @returns {boolean} True if global pause is active
  */
 export function globalPauseActive(stateDir) {
   try {
-    if (fs.existsSync(path.join(stateDir, 'STOP_ALL'))) return true;
-    const state = loadBotState(stateDir, 'global_pause') || {};
+    const dir = _resolveStateDir(stateDir);
+    if (!dir) return false;
+    if (_safeExists(path.join(dir, 'STOP_ALL'))) return true;
+    const state = loadBotState(dir, 'global_pause') || {};
     return state.globalPause === true;
   } catch {
     return false;
@@ -250,16 +278,18 @@ export function globalPauseActive(stateDir) {
 export function setKillSwitch(stateDir, botId, state, note) {
   const active = Boolean(state);
   try {
-    if (!fs.existsSync(stateDir)) {
-      fs.mkdirSync(stateDir, { recursive: true });
+    const dir = _resolveStateDir(stateDir);
+    if (!dir) return false;
+    if (!_safeExists(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
     }
-    const stopFile = path.join(stateDir, `STOP_${botId}`);
+    const stopFile = path.join(dir, `STOP_${botId}`);
     if (active) {
       fs.writeFileSync(stopFile, JSON.stringify({ bot: botId, note: note || '', at: Date.now() }), 'utf8');
-    } else if (fs.existsSync(stopFile)) {
+    } else if (_safeExists(stopFile)) {
       fs.unlinkSync(stopFile);
     }
-    const statePath = path.join(stateDir, `${botId}.json`);
+    const statePath = path.join(dir, `${botId}.json`);
     let stateData = {};
     try {
       const content = fs.readFileSync(statePath, 'utf8');

@@ -83,10 +83,12 @@ export function disableQuickEditMode(opts = {}) {
     };
 
     let child;
+    const spawnOpts = { stdio: ['ignore', 'pipe', 'pipe'] };
+    if (opts && opts.windowsHide === true) spawnOpts.windowsHide = true;
     try {
       child = spawnFn('powershell.exe', [
         '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', _PS_SCRIPT,
-      ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      ], spawnOpts);
     } catch (err) {
       done({ attempted: true, disabled: false, reason: `spawn-fail: ${String(err && err.message || err).slice(0, 80)}` });
       return;

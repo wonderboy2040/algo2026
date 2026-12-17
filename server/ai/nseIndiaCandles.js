@@ -95,7 +95,7 @@ export async function fetchNseMcpCandles(symbol, tf, limit = 300) {
   const cacheKey = `nse:${sym}:${tf}:${limit}`;
   const ttl = CANDLE_TTL_MS[tf] || 120_000;
   const hit = _candleCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < ttl) return hit.candles.slice();
+  if (hit && Date.now() - hit.at < ttl) return hit.candles ? hit.candles.slice() : null;
 
   // Try NSE MCP first
   const mcpResult = await callNseMcpTool('nse_candles', { symbol: sym, timeframe: tf, limit }, ttl);
