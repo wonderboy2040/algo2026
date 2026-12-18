@@ -390,7 +390,7 @@ export function holdingPositions(market) {
     });
   };
   try {
-    const j = loadJSON('ai-trading-journal.json', { entries: [], positions: [] });
+    const j = loadJSON('ai-trading-journal.json', { entries: [], positions: [] }, { readOnly: true });
     for (const p of (Array.isArray(j.positions) ? j.positions : [])) {
       if (p?.status !== 'OPEN' && p?.status !== 'UNKNOWN') continue;
       if (String(p.market || '').toUpperCase() !== mkt) continue;
@@ -398,7 +398,7 @@ export function holdingPositions(market) {
     }
   } catch { /* journal unreadable — pinning degrades */ }
   try {
-    const mt = loadJSON('manual-trades.json', { trades: [] });
+    const mt = loadJSON('manual-trades.json', { trades: [] }, { readOnly: true });
     for (const t of (Array.isArray(mt.trades) ? mt.trades : [])) {
       if (!t || t.status === 'CLOSED') continue;
       if (String(t.market || '').toUpperCase() !== mkt) continue;

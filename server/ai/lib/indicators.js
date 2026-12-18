@@ -121,13 +121,22 @@ export function bollinger(closes, period = 20, mult = 2) {
 }
 
 // ---------------- Stochastic ----------------
+// v21.52: Zero per-bar slice/map allocations (bitwise equivalent to naive).
 export function stochastic(candles, period = 14, smoothK = 3, smoothD = 3) {
   if (!Array.isArray(candles) || candles.length < period + smoothK + smoothD) return null;
   const raw = [];
   for (let i = period - 1; i < candles.length; i++) {
-    const win = candles.slice(i - period + 1, i + 1);
-    const hh = Math.max(...win.map(c => c.high));
-    const ll = Math.min(...win.map(c => c.low));
+    let hh = -Infinity;
+    let ll = Infinity;
+    for (let j = i - period + 1; j <= i; j++) {
+      const bar = candles[j];
+      const h = bar.high;
+      const l = bar.low;
+      if (Number.isNaN(h)) hh = NaN;
+      else if (h > hh) hh = h;
+      if (Number.isNaN(l)) ll = NaN;
+      else if (l < ll) ll = l;
+    }
     const c = candles[i].close;
     raw.push(hh > ll ? ((c - ll) / (hh - ll)) * 100 : 50);
   }
@@ -139,11 +148,14 @@ export function stochastic(candles, period = 14, smoothK = 3, smoothD = 3) {
   const win = raw.slice(-need);
   const kSeries = [];
   for (let i = smoothK - 1; i < win.length; i++) {
-    const seg = win.slice(i - smoothK + 1, i + 1);
-    kSeries.push(seg.reduce((s, v) => s + v, 0) / seg.length);
+    let s = 0;
+    for (let j = i - smoothK + 1; j <= i; j++) s += win[j];
+    kSeries.push(s / smoothK);
   }
-  const dSeg = kSeries.slice(-smoothD);
-  const d = dSeg.length === smoothD ? dSeg.reduce((s, v) => s + v, 0) / smoothD : k;
+  const dSegStart = Math.max(0, kSeries.length - smoothD);
+  let dSum = 0;
+  for (let i = dSegStart; i < kSeries.length; i++) dSum += kSeries[i];
+  const d = (kSeries.length - dSegStart) === smoothD ? dSum / smoothD : k;
   return { k, d };
 }
 
@@ -435,16 +447,27 @@ export function detectPatterns(candles) {
 }
 
 // ---------------- ATR percentile (how volatile is now vs recent) ----------------
+// v21.52: Single-pass O(N) Wilder ATR accumulation (bitwise equivalent to
+// prefix atr(candles.slice(0, end), period), zero slice/array churn).
 export function atrPercentile(candles, period = 14, lookback = 60) {
-  if (!Array.isArray(candles) || candles.length < lookback) return null;
-  const values = [];
-  for (let end = period + 1; end <= candles.length; end++) {
-    const v = atr(candles.slice(0, end), period);
-    if (v != null) values.push(v);
+  if (!Array.isArray(candles) || candles.length < lookback || candles.length < period + 1) return null;
+  let sum = 0;
+  for (let i = 1; i <= period; i++) {
+    const c = candles[i], p = candles[i - 1];
+    sum += Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
+  }
+  let a = sum / period;
+  const values = [a];
+  for (let i = period + 1; i < candles.length; i++) {
+    const c = candles[i], p = candles[i - 1];
+    const tr = Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
+    a = (a * (period - 1) + tr) / period;
+    values.push(a);
   }
   if (values.length < 10) return null;
   const current = values[values.length - 1];
-  const below = values.filter(v => v < current).length;
+  let below = 0;
+  for (let i = 0; i < values.length; i++) if (values[i] < current) below++;
   return (below / values.length) * 100;
 }
 
@@ -828,19 +851,39 @@ export function ttmSqueeze(candles, { period = 20, bbMult = 2.0, kcMult = 1.5 } 
 }
 
 // 4. Stochastic RSI (14, 14, 3, 3)
+// v21.52: Single-pass O(N) Wilder RSI accumulation (bitwise equivalent to
+// prefix rsi(closes.slice(0, i), rsiPeriod), zero slice allocations).
 export function stochRsi(closes, { rsiPeriod = 14, stochPeriod = 14 } = {}) {
   if (!Array.isArray(closes) || closes.length < rsiPeriod + stochPeriod + 3) return null;
+  let gain = 0, loss = 0;
+  for (let i = 1; i <= rsiPeriod; i++) {
+    const d = closes[i] - closes[i - 1];
+    if (d >= 0) gain += d; else loss -= d;
+  }
+  let avgGain = gain / rsiPeriod;
+  let avgLoss = loss / rsiPeriod;
   const rsiVals = [];
-  for (let i = rsiPeriod + 1; i <= closes.length; i++) {
-    const v = rsi(closes.slice(0, i), rsiPeriod);
+  const pushRsi = () => {
+    const v = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + (avgGain / avgLoss));
     if (v != null) rsiVals.push(v);
+  };
+  pushRsi();
+  for (let i = rsiPeriod + 1; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1];
+    avgGain = (avgGain * (rsiPeriod - 1) + Math.max(0, d)) / rsiPeriod;
+    avgLoss = (avgLoss * (rsiPeriod - 1) + Math.max(0, -d)) / rsiPeriod;
+    pushRsi();
   }
   if (rsiVals.length < stochPeriod) return null;
   const kRaw = [];
   for (let i = stochPeriod - 1; i < rsiVals.length; i++) {
-    const win = rsiVals.slice(i - stochPeriod + 1, i + 1);
-    const lo = Math.min(...win);
-    const hi = Math.max(...win);
+    let lo = Infinity, hi = -Infinity;
+    for (let j = i - stochPeriod + 1; j <= i; j++) {
+      const rv = rsiVals[j];
+      if (Number.isNaN(rv)) { lo = NaN; hi = NaN; break; }
+      if (rv < lo) lo = rv;
+      if (rv > hi) hi = rv;
+    }
     kRaw.push(hi > lo ? ((rsiVals[i] - lo) / (hi - lo)) * 100 : 50);
   }
   const k = kRaw.length >= 3 ? (kRaw[kRaw.length - 1] + kRaw[kRaw.length - 2] + kRaw[kRaw.length - 3]) / 3 : kRaw[kRaw.length - 1];
@@ -1665,12 +1708,25 @@ export function bollingerWidthPercentile(closes, { period = 20, lookback = 100 }
   const widths = [];
   const start = Math.max(period, closes.length - lookback);
   for (let end = start; end <= closes.length; end++) {
-    const bb = bollinger(closes.slice(0, end), period);
-    if (bb && Number.isFinite(bb.widthPct)) widths.push(bb.widthPct);
+    const winStart = end - period;
+    let sum = 0;
+    for (let j = winStart; j < end; j++) sum += closes[j];
+    const mid = sum / period;
+    let sq = 0;
+    for (let j = winStart; j < end; j++) {
+      const diff = closes[j] - mid;
+      sq += diff * diff;
+    }
+    const sd = Math.sqrt(sq / period);
+    const upper = mid + 2 * sd;
+    const lower = mid - 2 * sd;
+    const widthPct = mid > 0 ? ((upper - lower) / mid) * 100 : 0;
+    if (Number.isFinite(widthPct)) widths.push(widthPct);
   }
   if (widths.length < 20) return null;
   const cur = widths[widths.length - 1];
-  const below = widths.filter(w => w <= cur).length;
+  let below = 0;
+  for (let i = 0; i < widths.length; i++) if (widths[i] <= cur) below++;
   return Math.round((below / widths.length) * 100);
 }
 

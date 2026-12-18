@@ -58,7 +58,7 @@ function _cacheKeyOf(filename, fallback) {
   } catch { return String(filename); }
 }
 
-export function loadJSON(filename, fallback) {
+function _loadJSON(filename, fallback, cloneResult) {
   try {
     const p = path.join(DATA_DIR, filename);
     const key = _cacheKeyOf(filename, fallback);
@@ -71,7 +71,7 @@ export function loadJSON(filename, fallback) {
     }
     const hit = _loadCache.get(key);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      return structuredClone(hit.value); // v20.7.4 lesson: mtime+SIZE dono
+      return cloneResult ? structuredClone(hit.value) : hit.value; // v20.7.4 lesson: mtime+SIZE dono
     }
     const raw = fs.readFileSync(p, 'utf8');
     const parsed = JSON.parse(raw);
@@ -95,10 +95,23 @@ export function loadJSON(filename, fallback) {
       if (oldest !== undefined) _loadCache.delete(oldest);
     }
     _loadCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, value });
-    return structuredClone(value);
+    return cloneResult ? structuredClone(value) : value;
   } catch {
     return structuredClone(fallback);
   }
+}
+
+export function loadJSON(filename, fallback, opts) {
+  return _loadJSON(filename, fallback, !(opts && opts.readOnly === true));
+}
+
+/**
+ * v21.52: Non-mutating hot-path variant of loadJSON. Cache hits return the
+ * cached parsed object directly without running structuredClone() on large
+ * journals/configs (callers MUST NOT mutate the returned reference).
+ */
+export function loadJSONReadOnly(filename, fallback) {
+  return _loadJSON(filename, fallback, false);
 }
 
 // v21.37.0 [PERSISTENCE RETRY] — the classic silent state-loss vector: a

@@ -50,7 +50,7 @@ const GATE_TIGHTEN_MAX = 10;
 
 function loadGateOverride() {
   try {
-    const o = loadJSON(GATE_OVERRIDE_FILE, {});
+    const o = loadJSON(GATE_OVERRIDE_FILE, {}, { readOnly: true });
     if (o && Number.isFinite(Number(o.confAdd)) && Number(o.confAdd) > 0) {
       return { confAdd: Math.min(GATE_TIGHTEN_MAX, Math.round(Number(o.confAdd))), setAt: o.setAt || null, reason: o.reason || null };
     }

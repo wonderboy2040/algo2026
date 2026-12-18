@@ -726,7 +726,8 @@ function _save(file, obj) {
     // 100% zero-filled on a torn/crash write (143KB of 0x00 on disk,
     // every boot re-seeded day-count/cooldowns/book — the user's open
     // live-trade book silently reset).
-    const json = JSON.stringify(obj, null, 2);
+    // Compact JSON avoids ~45% whitespace overhead on ~400KB+ auto-book writes.
+    const json = JSON.stringify(obj);
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, json, 'utf8');
     fs.renameSync(tmp, file);

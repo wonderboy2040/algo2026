@@ -71,6 +71,9 @@ function hashEntry(e) {
 function load() {
   return loadJSON(LEDGER_FILE, { entries: [] });
 }
+function loadReadOnly() {
+  return loadJSON(LEDGER_FILE, { entries: [] }, { readOnly: true });
+}
 /**
  * v21.1.1 [audit A4]: boot-restore hook — durable.js ledger restore ke baad
  * call karta hai. Ledger har read pe disk se load() karta hai (module cache
@@ -79,7 +82,7 @@ function load() {
  */
 export function __reloadLedgerForBoot() {
   try {
-    const l = load();
+    const l = loadReadOnly();
     if (Array.isArray(l?.entries) && l.entries.length > 0) {
        
       console.log(`[ledger] boot-restore: ${l.entries.length} entries hydrated (durable)`);
@@ -251,7 +254,7 @@ export function markOutcome(entryId, outcome) {
  * @returns {{ok, entries, brokenAt: number|null, headHash}}
  */
 export function verifyLedger() {
-  const l = load();
+  const l = loadReadOnly();
   let prev = null;
   for (let i = 0; i < l.entries.length; i++) {
     const e = l.entries[i];
@@ -263,7 +266,7 @@ export function verifyLedger() {
 }
 
 export function ledgerStatus() {
-  const l = load();
+  const l = loadReadOnly();
   const withOutcome = l.entries.filter(e => e.outcome);
   const wins = withOutcome.filter(e => (e.outcome.r ?? 0) > 0).length;
   const losses = withOutcome.filter(e => (e.outcome.r ?? 0) <= 0).length;
@@ -282,7 +285,7 @@ export function ledgerStatus() {
 }
 
 export function recentEntries(n = 20) {
-  const l = load();
+  const l = loadReadOnly();
   return l.entries.slice(-Math.min(Math.max(n, 1), 100)).reverse().map(e => ({
     id: e.id, ts: e.ts, market: e.market, symbol: e.symbol, side: e.side,
     grade: e.grade, confidence: e.confidence, mode: e.mode,
@@ -299,7 +302,7 @@ export function recentEntries(n = 20) {
  * Feeds adaptiveWeights.js (Bayesian multipliers).
  */
 export function modelStats() {
-  const l = load();
+  const l = loadReadOnly();
   const stats = {};
   for (const e of l.entries) {
     if (!e.outcome || !e.votes) continue;

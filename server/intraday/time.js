@@ -8,16 +8,18 @@
 // from here so the session definition can never drift apart.
 // ============================================================
 
+const IST_OFFSET_MS = 19_800_000;
+const IST_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
 export function getISTParts(date = new Date()) {
-  const fmt = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata', hour12: false,
-    weekday: 'short', hour: '2-digit', minute: '2-digit',
-  }).formatToParts(date);
-  const get = t => fmt.find(p => p.type === t)?.value || '';
-  const hour = parseInt(get('hour'), 10) % 24;
-  const minute = parseInt(get('minute'), 10);
-  const wd = get('weekday');
-  return { hour, minute, weekday: wd };
+  const ms = date instanceof Date ? date.getTime() : new Date(date).getTime();
+  if (!Number.isFinite(ms)) return { hour: 0, minute: 0, weekday: '' };
+  const d = new Date(ms + IST_OFFSET_MS);
+  return {
+    hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(),
+    weekday: IST_WEEKDAYS[d.getUTCDay()],
+  };
 }
 
 // Minutes since IST midnight (e.g. 09:15 → 555).
@@ -69,8 +71,12 @@ export function isNseMarketOpen(date = new Date()) {
 }
 
 // YYYY-MM-DD in IST — day bucket key for persistence + counters.
+// v21.52: Pure UTC+05:30 arithmetic (identical to Intl 'Asia/Kolkata' for all
+// post-1947 dates; eliminates per-call ICU formatter allocations on hot loops).
 export function istDayKey(date = new Date()) {
-  return new Date(date).toLocaleDateString('sv-SE', { timeZone: 'Asia/Kolkata' });
+  const ms = date instanceof Date ? date.getTime() : new Date(date).getTime();
+  if (!Number.isFinite(ms)) return '';
+  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
 // Session phase: 'early' (09:15–09:45 opening range), 'full', 'power-hour' (14:30+).
@@ -106,7 +112,8 @@ export function dayKeyFor(market = 'INDIA', date = new Date()) {
   // hona chahiye, IST nahi (IST-midnight reset mid-US-session hota hai).
   const m = String(market).toUpperCase();
   if (m === 'CRYPTO' || m === 'FUTURES' || m === 'GLOBALFUTURES') {
-    return new Date(date).toLocaleDateString('sv-SE', { timeZone: 'UTC' });
+    const ms = date instanceof Date ? date.getTime() : new Date(date).getTime();
+    return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : '';
   }
   return istDayKey(date);
 }

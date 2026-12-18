@@ -56,7 +56,7 @@ const roundTick05 = (px) => {
 let _envDisabledForTests = false;
 
 function readSavedCreds() {
-  const saved = loadJSON(CREDS_FILE, null);
+  const saved = loadJSON(CREDS_FILE, null, { readOnly: true });
   if (saved && typeof saved === 'object' && saved.apiKey && saved.clientCode && saved.mpin && saved.totpSecret) {
     return {
       apiKey: String(saved.apiKey).trim(),
@@ -476,7 +476,7 @@ export async function loadAngelScripMaster(force = false) {
   const now = Date.now();
   if (!force && _scrips.data && now - _scrips.updatedAt < 20 * 3600_000) return _scrips.data;
   if (!force && !_scrips.data && process.env.VITEST !== 'true') {
-    const disk = loadJSON(SCRIP_CACHE_FILE, null);
+    const disk = loadJSON(SCRIP_CACHE_FILE, null, { readOnly: true });
     if (disk && Array.isArray(disk.fnoContracts) && disk.fnoContracts.length > 0 && now - Number(disk.updatedAt || 0) < 20 * 3600_000) {
       const rebuilt = buildScripIndexes(disk.fnoContracts, disk.equityList || []);
       _scrips = { data: rebuilt, updatedAt: Number(disk.updatedAt) || now, loading: null };
@@ -1441,7 +1441,7 @@ export function startAngelFeed() {
   // Hydrate disk-cached ScripMaster immediately (<30ms); defer 40MB CDN refresh
   // 15s on cold boot so initial NSE F&O and Crypto board scans get clean bandwidth.
   if (process.env.VITEST !== 'true' && !_scrips.data) {
-    const disk = loadJSON(SCRIP_CACHE_FILE, null);
+    const disk = loadJSON(SCRIP_CACHE_FILE, null, { readOnly: true });
     if (disk && Array.isArray(disk.fnoContracts) && disk.fnoContracts.length > 0 && Date.now() - Number(disk.updatedAt || 0) < 20 * 3600_000) {
       _scrips = { data: buildScripIndexes(disk.fnoContracts, disk.equityList || []), updatedAt: Number(disk.updatedAt), loading: null };
     } else {

@@ -81,24 +81,14 @@ const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 const roundTick05 = (v) => Math.max(0.05, Math.round((Number(v) || 0.05) * 20) / 20);
 
+const IST_OFFSET_MS = 19_800_000;
 function istTimeParts(tsMs) {
-  const d = new Date(tsMs);
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(d);
-  const map = {};
-  for (const p of parts) map[p.type] = p.value;
-  const hh = Number(map.hour) % 24;
-  const mm = Number(map.minute) || 0;
+  const n = Number(tsMs);
+  if (!Number.isFinite(n)) return { day: '1970-01-01', mins: 0 };
+  const d = new Date(n + IST_OFFSET_MS);
   return {
-    day: `${map.year}-${map.month}-${map.day}`,
-    mins: hh * 60 + mm,
+    day: d.toISOString().slice(0, 10),
+    mins: d.getUTCHours() * 60 + d.getUTCMinutes(),
   };
 }
 
@@ -1351,15 +1341,17 @@ export async function buildNseFnoBoard(deps, opts = {}) {
   _boardCache.promise = (async () => {
     try {
       const useAngel = angelFeedEnabled();
-      const yahooBudgetMs = useAngel ? 3_500 : 6_000;
+      const marketOpenNow = isNseOpen() || isNseMarketOpen();
+      const yahooBudgetMs = useAngel ? 3_000 : (marketOpenNow ? 5_000 : 3_000);
+      const deskBudgetMs = marketOpenNow ? 4_500 : 3_000;
       const [optView, n5, s5, n15, s15, niftyDeskDirect, sensexDeskDirect] = await Promise.all([
         withBoardBudget(getOptionSignalsView(deps, NSE_FNO_INDICES), 3_500, null),
         withBoardBudget(fetchYahoo5mCandles('NIFTY'), yahooBudgetMs, null),
         withBoardBudget(fetchYahoo5mCandles('SENSEX'), yahooBudgetMs, null),
         withBoardBudget(fetchYahooIntradayCandles('NIFTY', 'INDIA'), yahooBudgetMs, null),
         withBoardBudget(fetchYahooIntradayCandles('SENSEX', 'INDIA'), yahooBudgetMs, null),
-        withBoardBudget(getOptionsDesk('NIFTY'), 10_000, null),
-        withBoardBudget(getOptionsDesk('SENSEX'), 10_000, null),
+        withBoardBudget(getOptionsDesk('NIFTY'), deskBudgetMs, null),
+        withBoardBudget(getOptionsDesk('SENSEX'), deskBudgetMs, null),
         useAngel ? withBoardBudget(warmupAngelIndexCandles(NSE_FNO_INDICES), 2_500, null) : Promise.resolve(null),
       ]);
 

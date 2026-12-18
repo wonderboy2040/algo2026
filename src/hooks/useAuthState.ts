@@ -21,8 +21,9 @@ export type BackendStatus = 'checking' | 'live' | 'down';
 export type Theme = 'dark' | 'light';
 
 const HEARTBEAT_MS = 30_000;
+const HEARTBEAT_FAST_RETRY_MS = 1_000;
 const HEARTBEAT_RETRY_MS = 3_000;
-const HEARTBEAT_TIMEOUT_MS = 8_000;
+const HEARTBEAT_TIMEOUT_MS = 10_000;
 // Watchdog ke neeche server pehla request answer karne me ~45-60s leta hai.
 // Itne waqt me "SERVER DOWN" dikhana galat hai — page pehle 90s "CHECKING"
 // rehta hai, phir hi DOWN (server genuinely band ho to).
@@ -176,6 +177,20 @@ export function useAuthState() {
       const ctl = new AbortController();
       const kill = window.setTimeout(() => ctl.abort(), HEARTBEAT_TIMEOUT_MS);
       let next = HEARTBEAT_RETRY_MS;
+      const handleFailure = () => {
+        fails++;
+        if (wasLive) {
+          // v21.52: Immediate 1s re-probe on 1st transient stall; require 3
+          // consecutive fails before flipping header to "Server down".
+          if (fails >= 3) setBackend('down');
+          next = fails === 1 ? HEARTBEAT_FAST_RETRY_MS : HEARTBEAT_RETRY_MS;
+        } else if (Date.now() - startedAt < BOOT_GRACE_MS) {
+          setBackend('checking');
+          next = HEARTBEAT_RETRY_MS;
+        } else {
+          setBackend('down');
+        }
+      };
       try {
         const res = await fetch(`${getProxyBase()}/api/ping`, { signal: ctl.signal, cache: 'no-store' });
         if (cancelled) return;
@@ -191,23 +206,10 @@ export function useAuthState() {
             if (d && typeof d.v === 'string' && d.v) setServerVersion(d.v);
           } catch { /* ping shape change — ignore */ }
         } else {
-          // Server ne HTTP answer diya par healthy nahi — ye DOWN hai.
-          fails++;
-          setBackend('down');
+          handleFailure();
         }
       } catch {
-        if (!cancelled) {
-          fails++;
-          if (wasLive) {
-            // v21.26.7: ek transient timeout (heavy tick) badge ko turant
-            // DOWN na kare — 3s me recheck, do lagatar fail par DOWN.
-            if (fails >= 2) setBackend('down');
-          } else if (Date.now() - startedAt < BOOT_GRACE_MS) {
-            setBackend('checking');
-          } else {
-            setBackend('down');
-          }
-        }
+        if (!cancelled) handleFailure();
       } finally {
         inFlight = false;
         window.clearTimeout(kill);

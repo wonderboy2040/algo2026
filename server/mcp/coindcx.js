@@ -80,7 +80,7 @@ const TRADES_PAGE_LIMIT = 2000; // per-call limit for the documented endpoint
 
 // ---------------- credential store (server-side only) ----------------
 function loadCreds() {
-  return loadJSON(CREDS_FILE, null);
+  return loadJSON(CREDS_FILE, null, { readOnly: true });
 }
 function saveCreds(creds) {
   saveJSON(CREDS_FILE, creds);

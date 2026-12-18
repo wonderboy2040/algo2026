@@ -72,7 +72,7 @@ export const DEFAULT_CONFIG = {
 };
 
 export function loadConfig() {
-  return { ...DEFAULT_CONFIG, ...loadJSON(CONFIG_FILE, {}) };
+  return { ...DEFAULT_CONFIG, ...loadJSON(CONFIG_FILE, {}, { readOnly: true }) };
 }
 export function saveConfig(cfg) {
   saveJSON(CONFIG_FILE, cfg);
@@ -1620,7 +1620,7 @@ const _watchErrAlerts = new Map();
 let _lastFeedGateDay = null, _lastFeedGateAt = 0, _lastFeedGapAt = 0;
 
 function loadCredsForOrder() {
-  const c = loadJSON('mcp-coindcx.json', {});
+  const c = loadJSON('mcp-coindcx.json', {}, { readOnly: true });
   return c?.apiKey && c?.secret ? { apiKey: c.apiKey, secret: c.secret } : null;
 }
 
@@ -1631,7 +1631,7 @@ function loadCredsForOrder() {
 // AGENT_DEFAULTS in agent.js — change both together).
 const AGENT_CONFIG_FILE_MIRROR = 'ai-agent-config.json';
 export function loadProTraderConfig() {
-  const saved = loadJSON(AGENT_CONFIG_FILE_MIRROR, {}) || {};
+  const saved = loadJSON(AGENT_CONFIG_FILE_MIRROR, {}, { readOnly: true }) || {};
   const n = (v, d) => { const x = Number(v); return Number.isFinite(x) ? x : d; };
   // v7.0.2: same T1+T2 ≤ 90 invariant agent.js enforces — a hand-edited /
   // legacy config with a bigger split would try to close more than 100%
@@ -1964,7 +1964,7 @@ function _wsLiveTick(key, maxAgeMs = POS_WS_FRESH_MS) {
 // BEFORE touching cached REST feeds so OrderConsole / /api/ai/positions/stream
 // updates sub-second with real exchange WS ticks.
 export async function getPositionsWithPnl() {
-  const j = loadJournal();
+  const j = loadJSON(JOURNAL_FILE, { entries: [], positions: [] }, { readOnly: true });
   const openPos = j.positions.filter(p => p.status === 'OPEN');
 
   const wsFut = new Map();

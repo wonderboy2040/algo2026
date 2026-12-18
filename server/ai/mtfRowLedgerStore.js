@@ -148,7 +148,56 @@ export function loadMtfRowLedger() {
  * @param {{ force?: boolean, now?: number, minIntervalMs?: number }} opts
  * @returns {boolean} true when written (or no write needed)
  */
-export function saveMtfRowLedger(snapshot, { force = false, now = Date.now(), minIntervalMs = 30_000 } = {}) {
+function _triggerDurablePut(payload) {
+  try {
+    import('../mcp/durable.js').then(({ durablePut }) => {
+      try { durablePut(MTF_ROW_LEDGER_FILE, payload); } catch { /* best-effort */ }
+    }).catch(() => { /* best-effort */ });
+  } catch { /* best-effort */ }
+}
+
+let _asyncWriteInFlight = null;
+let _asyncPending = null;
+
+async function _writeAtomicAsync(name, json) {
+  const dir = _dataDir();
+  await fs.promises.mkdir(dir, { recursive: true });
+  const target = path.join(dir, name);
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  await fs.promises.writeFile(tmp, json, 'utf8');
+  try {
+    await fs.promises.rename(tmp, target);
+  } catch {
+    await fs.promises.writeFile(target, json, 'utf8');
+    try { await fs.promises.unlink(tmp); } catch { /* tmp already gone */ }
+  }
+}
+
+function _scheduleWriteAtomicAsync(name, payload) {
+  let json = '';
+  try {
+    json = JSON.stringify(payload);
+  } catch {
+    return false;
+  }
+  _asyncPending = { name, json, payload };
+  if (_asyncWriteInFlight) return true;
+  _asyncWriteInFlight = (async () => {
+    while (_asyncPending) {
+      const next = _asyncPending;
+      _asyncPending = null;
+      try {
+        await _writeAtomicAsync(next.name, next.json);
+        _triggerDurablePut(next.payload);
+      } catch { /* best-effort persistence */ }
+    }
+  })().finally(() => {
+    _asyncWriteInFlight = null;
+  });
+  return true;
+}
+
+export function saveMtfRowLedger(snapshot, { force = false, now = Date.now(), minIntervalMs = 30_000, sync = false } = {}) {
   const rows = Array.isArray(snapshot?.rows) ? snapshot.rows : null;
   if (!rows) return false;
   const t = Number(now) > 0 ? Number(now) : Date.now();
@@ -159,19 +208,16 @@ export function saveMtfRowLedger(snapshot, { force = false, now = Date.now(), mi
     lastLogAt: Number(snapshot?.lastLogAt) > 0 ? Number(snapshot.lastLogAt) : null,
     lastResolveAt: Number(snapshot?.lastResolveAt) > 0 ? Number(snapshot.lastResolveAt) : null,
   };
+  const mustSync = sync === true || process.env.VITEST === 'true' || process.env.NODE_ENV === 'test';
+  if (!mustSync) {
+    const queued = _scheduleWriteAtomicAsync(MTF_ROW_LEDGER_FILE, payload);
+    if (queued) saveMtfRowLedger._lastWriteAt = t;
+    return queued;
+  }
   const ok = _writeAtomic(MTF_ROW_LEDGER_FILE, payload);
   if (ok) {
     saveMtfRowLedger._lastWriteAt = t;
-    // v21.35.0 [F-8 DURABLE]: local write ke saath encrypted cloud backup
-    // bhi (fire-and-forget, dynamic import — circular-dependency safe).
-    // Pehle sirf ephemeral disk par tha — Render spin-down pe 30-day MTF
-    // scorecard + fv:2 ledger evidence har restart pe reset ho jata tha.
-    // Boot-restore durable.js me wired hai (mtf-row-ledger.json).
-    try {
-      import('../mcp/durable.js').then(({ durablePut }) => {
-        try { durablePut(MTF_ROW_LEDGER_FILE, payload); } catch { /* best-effort */ }
-      }).catch(() => { /* best-effort */ });
-    } catch { /* best-effort */ }
+    _triggerDurablePut(payload);
   }
   return ok;
 }
