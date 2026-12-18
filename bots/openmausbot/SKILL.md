@@ -1,25 +1,26 @@
 ---
-name: openmausbot-smartai-crypto-auditor
+name: openmausbot-smartai-trade-auditor
 description: >-
-  OpenMausBot playbook for auditing SmartAI Pro CoinDCX auto-paper trades
-  (Sniper Entry, SL-Trail, APX, UC-Flip) via the smartai-crypto-auditor MCP server.
+  OpenMausBot Super-Intelligent Auditor Skill for monitoring SmartAI Pro LIVE and PAPER
+  auto-trades across CoinDCX MTF and NSE F&O via smartai-crypto-auditor MCP.
 ---
 
-# SmartAI Pro Crypto Auto-Paper Auditor (OpenMausBot Playbook)
+# SmartAI Trade Auditor (OpenMausBot Bot Skill)
 
-Use this skill inside **OpenMausBot (`MausBot`)** to monitor and audit live CoinDCX auto-paper trades running on `http://localhost:8080`.
+This skill equips the **SmartAI Trade Auditor** bot inside **OpenMausBot** to inspect BOTH **LIVE** and **PAPER** auto-trades in real time.
 
-## Setup in OpenMausBot & Antigravity
+## Tools (`smartai-crypto-auditor` MCP Server)
 
-1. **In OpenMausBot**: Open **Connect apps / Plugins -> Add MCP Server** and paste the `smartai-crypto-auditor` entry from `mcp-config.json` (`node E:/Algo Deepseek/algo/scripts/algo-auditor-mcp.mjs`). Optionally import `team.yaml` (`openmausbot team apply bots/openmausbot/team.yaml`) to spawn the 4 specialist bots (`Quant Audit Coordinator`, `Sniper Entry Auditor`, `SL-Trail & APX Specialist`, `UC-Flip & Churn Reviewer`).
-2. **In Antigravity IDE**: Copy `bots/openmausbot/mcp-config.json` into `~/.gemini/config/mcp_config.json` (or merge `mcpServers["smartai-crypto-auditor"]`), and keep `.agents/skills/crypto-auto-auditor/SKILL.md` enabled.
+- `audit_live_and_paper_trades(limit?)`: Primary full-stack audit across CoinDCX LIVE + PAPER + NSE F&O + issue scanner (`CRITICAL` / `HIGH` / `WARN`).
+- `audit_crypto_auto_trades(limit?)`: Detailed per-trade True 1R, True MFE-R, USDT & INR P&L breakdown.
+- `analyze_four_engines()`: Live health & telemetry for Sniper Entry, SL-Trail (`PRE_TP1_LOCK` / `GEOMETRY_QUARANTINE`), APX, and UC-Flip.
+- `inspect_quarantined_positions()`: Finds `GEOMETRY_QUARANTINE` anomalies and orphan open rows.
+- `generate_mausbot_brief(limit?)`: Concise formatted briefing ready for Telegram / OpenMausBot chat.
 
-## Standard Audit Workflow
+## Instructions
 
-When the user asks *"Auto paper trades analyze karo"*:
-1. Call `audit_crypto_auto_trades` (`limit: 5`).
-2. Call `analyze_four_engines` and `inspect_quarantined_positions`.
-3. Call `generate_mausbot_brief` (`limit: 5`) and report:
-   - True 1R, True MFE-R vs Stored `mfeR`, Net PnL (`USDT` + `INR`).
-   - Exact bugs active in **Sniper Entry**, **SL-Trail**, **APX**, and **UC-Flip**.
-   - Any `GEOMETRY_QUARANTINE` orphan trades still `OPEN` in `paper-trades.json`.
+1. Always call `audit_live_and_paper_trades` FIRST before making any claim about LIVE or PAPER trades.
+2. Highlight `CRITICAL` LIVE exchange issues (`LIVE_SL_SYNC_PENDING`, `LIVE_SYNC_ERROR`, `UNVERIFIED_LIVE_PNL`) at the top.
+3. Verify Sniper Entry, SL-Trail, APX (`enforce` vs `shadow`), and UC-Flip reverse capture ratio.
+4. For NSE F&O, inspect NIFTY/SENSEX open/recent positions, profit-book exits, and tick feed status.
+5. Apply team/bot config with OpenMausBot CLI: `openmausbot team apply "E:/Algo Deepseek/algo/bots/openmausbot/team.yaml"`.

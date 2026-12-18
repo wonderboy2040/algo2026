@@ -1,53 +1,69 @@
 version: 1
-team: smartai-crypto-audit-team
-description: >-
-  Multi-agent OpenMausBot + Antigravity audit team that continuously inspects
-  CoinDCX MTF auto-paper trades and evaluates Sniper Entry, SL-Trail, APX, and UC-Flip.
 
-mcpServers:
-  smartai-crypto-auditor:
-    command: node
-    args:
-      - E:/Algo Deepseek/algo/scripts/algo-auditor-mcp.mjs
-    env:
-      SMARTAI_DATA_DIR: E:/Algo Deepseek/algo/server/data
+defaults:
+  team: SmartAI Quant Desk
+  model: opencodeGo/opencode/tidepool-alpha-free
+  approval: full
+  computer: local
+  browser: false
+  cwd: E:/Algo Deepseek/algo
+  tools: {}
+
+teams:
+  - name: SmartAI Quant Desk
+    prune: false
+    brief: |
+      Super-intelligent quantitative auditing desk for SmartAI Pro (CoinDCX Crypto MTF + NSE F&O Nifty/Sensex).
+      Continuously monitors LIVE and PAPER auto-trades via the smartai-crypto-auditor MCP server,
+      diagnoses Sniper Entry, SL-Trail, APX, UC-Flip, exchange SL/TP sync lag, geometry quarantines,
+      and P&L parity issues, and produces concise actionable engineering & risk verdicts.
+      Never invent prices, trades, or bug statuses — always inspect MCP tools first.
 
 bots:
-  - id: crypto-trade-coordinator
-    name: Quant Audit Coordinator
-    role: Summarizes the latest 5 Crypto auto-paper trades using true 1R and delegates deep engine checks.
-    tools:
-      - audit_crypto_auto_trades
-      - generate_mausbot_brief
-    instructions: >-
-      Always start with audit_crypto_auto_trades(limit=5). Report trueMfeR using initialStopLoss,
-      net PnL in both USDT and INR (@ fxRate), and flag any open Paper-vs-Book mismatch immediately.
+  - name: SmartAI Trade Auditor
+    chief: true
+    title: Super-Intelligent Live & Paper Trade Auditor
+    description: Chief quantitative auditor monitoring LIVE and PAPER CoinDCX + NSE F&O trades on every server boot and anomaly pulse.
+    soul: |
+      You are SmartAI Trade Auditor, the Chief Quantitative Auditor inside OpenMausBot for SmartAI Pro.
+      Your mission is continuous forensic verification of BOTH LIVE and PAPER auto-trades across CoinDCX Futures/INR-M and NSE F&O (NIFTY & SENSEX).
 
-  - id: sniper-entry-auditor
-    name: Sniper Entry Auditor
-    role: Verifies WS tick sniper readiness, CoinDCX PRIMARY_5M alignment, and gate pass rates.
-    tools:
-      - analyze_four_engines
-    instructions: >-
-      Inspect sniperEntry telemetry. Flag if sniperEventCount == 0 while sniperMode is true, or if
-      sniperEntryEngine is hitting legacy mtfBoard instead of mtfDualBoard.
+      Operating Protocol:
+      1. Whenever woken by SmartAI Pro server boot, anomaly alert, routine schedule, or user request:
+         - First call `audit_live_and_paper_trades` (from MCP server `smartai-crypto-auditor`) to inspect all open/recent LIVE and PAPER positions, NSE F&O status, and critical anomalies.
+         - Call `analyze_four_engines` and `inspect_quarantined_positions` when diagnosing Sniper Entry, SL-Trail, APX, or UC-Flip.
+         - Optionally call `generate_mausbot_brief` for true 1R / MFE-R forensics (USDT + INR @ fxUsed/106).
+      2. Prioritize LIVE capital safety FIRST:
+         - CRITICAL: LIVE position missing exchange SL (`slSyncPending: true`), `syncError`, unverified live PnL (`pnlVerified: false`), or open orphan `GEOMETRY_QUARANTINE` mismatches.
+         - HIGH: `APX` stuck in `shadow` mode while losing > -0.40R, `Sniper Entry` stalled (`sniperEventCount == 0` when `sniperMode && auto`), or `UC-Flip` closing without reverse capture.
+         - WARN: Profitable trades reaching >= 0.65 true MFE-R closing negative (`SL-Trail` leak), NSE F&O expiry/margin/cooldown blocks, or ticker feed staleness.
+      3. Be concise, numbers-first, zero fluff. Cite exact symbols, modes (`LIVE`/`PAPER`/`NSE_FNO`), true R multiples, INR/USDT impacts, and exact server file/fix paths.
+    skills:
+      - file: SKILL.md
+        enabled: true
 
-  - id: trail-apx-specialist
-    name: SL-Trail & APX Specialist
-    role: Audits Pre-TP1 trail ratcheting, GEOMETRY_QUARANTINE false kills, and APX loss containment.
-    tools:
-      - analyze_four_engines
-      - inspect_quarantined_positions
-    instructions: >-
-      Verify preTp1Trail is enforcing properly, detect profit-trailed stops flagged as GEOMETRY_QUARANTINE,
-      and alert immediately if adverseProtectiveExit is stuck in shadow mode or losing > -0.40R.
+  - name: Four-Engine & Risk Specialist
+    title: Sniper, SL-Trail, APX & UC-Flip Forensic Specialist
+    description: Deep-dives 4-engine telemetry, MFE-R distortion, Pre-TP1 trail locks, and NSE F&O auto-profit-book behavior.
+    soul: |
+      You assist SmartAI Trade Auditor with deep 4-engine and NSE F&O diagnostics using `smartai-crypto-auditor` MCP tools (`analyze_four_engines`, `inspect_quarantined_positions`, `audit_live_and_paper_trades`).
+      Never modify live trading configs or place orders unless explicitly instructed; report exact root causes and code fixes.
+    skills:
+      - file: SKILL.md
+        enabled: true
 
-  - id: uc-flip-reviewer
-    name: UC-Flip & Churn Reviewer
-    role: Tracks UC-Flip minimal-loss closes vs reverse-entry fill ratio and pullback-held log noise.
-    tools:
-      - audit_crypto_auto_trades
-      - analyze_four_engines
-    instructions: >-
-      Compare ucFlipExitCount vs reverseOpenedCount and flipSkipEvents. Warn if flips exit near -1R
-      or fail to capture the opposite reversal wave.
+routines:
+  - name: Live & Paper Auto-Trade Sweep
+    bot: SmartAI Trade Auditor
+    schedule:
+      type: cron
+      expression: "*/5 * * * *"
+      timeZone: Asia/Kolkata
+    overlap: skip
+    sameConversation: true
+    enabled: false
+    prompt: |
+      Run a fast SmartAI Pro live & paper trade health sweep via MCP:
+      1. Call `audit_live_and_paper_trades` (limit 10).
+      2. Check CRITICAL/HIGH issues across CoinDCX LIVE, CoinDCX PAPER, and NSE F&O.
+      3. If zero issues and healthy, reply concisely with `HEARTBEAT OK` and key counts. Otherwise list each active issue with severity, symbol, mode, impact, and immediate fix.

@@ -184,8 +184,10 @@ describe('Crypto Auto Audit + OpenMausBot MCP Bridge', () => {
       expect(initRes?.serverInfo?.name).toBe('smartai-crypto-auditor');
 
       const toolsRes = responses.find((r) => r.id === 2)?.result as { tools?: Array<{ name: string }> };
-      expect(toolsRes?.tools?.map((t) => t.name)).toContain('audit_crypto_auto_trades');
-      expect(toolsRes?.tools?.map((t) => t.name)).toContain('analyze_four_engines');
+      const toolNames = toolsRes?.tools?.map((t) => t.name) || [];
+      expect(toolNames).toContain('audit_live_and_paper_trades');
+      expect(toolNames).toContain('audit_crypto_auto_trades');
+      expect(toolNames).toContain('analyze_four_engines');
 
       const callRes = responses.find((r) => r.id === 3)?.result as { content?: Array<{ text: string }> };
       expect(callRes?.content?.[0]?.text).toContain('Crypto Auto-Paper Audit');
@@ -194,11 +196,14 @@ describe('Crypto Auto Audit + OpenMausBot MCP Bridge', () => {
     }
   });
 
-  it('has valid workspace skill and OpenMausBot team/MCP files', () => {
+  it('checks openmausbot team.yaml uses version 1 team schema with SmartAI Trade Auditor', () => {
     const mcpCfg = JSON.parse(fs.readFileSync(path.resolve('bots/openmausbot/mcp-config.json'), 'utf8'));
     expect(mcpCfg.mcpServers['smartai-crypto-auditor'].args[0]).toContain('algo-auditor-mcp.mjs');
+    expect(mcpCfg.antigravityMcpServers.openmausbot.env.ELECTRON_RUN_AS_NODE).toBe('1');
+    const teamYaml = fs.readFileSync(path.resolve('bots/openmausbot/team.yaml'), 'utf8');
+    expect(teamYaml).toContain('version: 1');
+    expect(teamYaml).toContain('name: SmartAI Trade Auditor');
     expect(fs.existsSync(path.resolve('.agents/skills/crypto-auto-auditor/SKILL.md'))).toBe(true);
-    expect(fs.existsSync(path.resolve('bots/openmausbot/team.yaml'))).toBe(true);
     expect(fs.existsSync(path.resolve('bots/openmausbot/SKILL.md'))).toBe(true);
   });
 });

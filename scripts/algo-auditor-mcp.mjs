@@ -2,28 +2,54 @@
 // ============================================================
 // scripts/algo-auditor-mcp.mjs — Shared Stdio MCP Server
 // ------------------------------------------------------------
-// Connects BOTH OpenMausBot (Connect apps / MCP config) AND
-// Antigravity IDE to live SmartAI Pro Crypto Auto-Paper trade
-// telemetry and the 4-engine forensic analyzer (Sniper Entry,
-// SL-Trail, APX, UC-Flip).
+// Connects BOTH OpenMausBot (MCP servers config) AND Antigravity
+// IDE to SmartAI Pro LIVE & PAPER auto-trade telemetry across
+// CoinDCX MTF and NSE F&O, plus the 4-engine forensic analyzer.
 //
-// Read-only by design: zero trade mutations, safe to run while
-// localhost:8080 executes live or paper trades.
+// Read-only by design: zero trade mutations, safe while :8080 runs.
 // ============================================================
 import readline from 'node:readline';
 import {
   runCryptoAutoAudit,
+  runLiveAndPaperAudit,
   analyzeFourEngines,
   loadAutoAuditSnapshots,
   formatAuditMarkdownBrief,
+  formatLiveAndPaperAuditBrief,
 } from '../server/ai/cryptoAutoAudit.js';
 
 const SERVER_INFO = {
   name: 'smartai-crypto-auditor',
-  version: '1.0.0',
+  version: '1.1.0',
 };
 
+async function probeSmartAiServer(timeoutMs = 1200) {
+  const base = (process.env.SMARTAI_API_BASE || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${base}/api/ping`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { online: false, base, status: res.status };
+    const body = await res.json().catch(() => null);
+    return { online: true, base, version: body?.v || body?.version || null };
+  } catch (err) {
+    return { online: false, base, error: err?.message || 'unreachable' };
+  }
+}
+
 const TOOLS = [
+  {
+    name: 'audit_live_and_paper_trades',
+    description: 'Audit BOTH LIVE and PAPER auto-trades across CoinDCX MTF and NSE F&O (NIFTY/SENSEX), check exchange SL/TP sync lag, quarantine mismatches, 4-engine health, and return ranked CRITICAL/HIGH/WARN issues.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Number of recent CoinDCX auto trades to analyze (1-25, default 5)' },
+        format: { type: 'string', enum: ['json', 'markdown'], description: 'Output format (default json)' },
+      },
+    },
+  },
   {
     name: 'audit_crypto_auto_trades',
     description: 'Audit the latest N Crypto MTF auto-paper trades with true initial-SL 1R calculation, MFE/MAE distortion detection, PnL (USDT & INR), and GEOMETRY_QUARANTINE parity checks.',
@@ -57,6 +83,19 @@ const TOOLS = [
 ];
 
 async function handleToolCall(name, args = {}) {
+  if (name === 'audit_live_and_paper_trades') {
+    const [report, server] = [
+      runLiveAndPaperAudit({ limit: args?.limit ?? 5 }),
+      await probeSmartAiServer(),
+    ];
+    if (String(args?.format || '').toLowerCase() === 'markdown') {
+      return { content: [{ type: 'text', text: formatLiveAndPaperAuditBrief(report, 'mcp') }], isError: false };
+    }
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ server, ...report }, null, 2) }],
+      isError: false,
+    };
+  }
   if (name === 'audit_crypto_auto_trades') {
     const report = runCryptoAutoAudit({ limit: args?.limit ?? 5 });
     return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }], isError: false };

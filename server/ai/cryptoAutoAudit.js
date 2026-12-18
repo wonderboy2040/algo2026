@@ -1,15 +1,16 @@
 // ============================================================
-// server/ai/cryptoAutoAudit.js — Read-only Crypto Auto-Paper
-// Trade & Engine Forensic Analyzer (shared by MCP + Bot Lab)
+// server/ai/cryptoAutoAudit.js — Read-only Live & Paper Trade
+// & 4-Engine Forensic Analyzer (shared by MCP + OpenMausBot)
 // ------------------------------------------------------------
 // Pure read/analysis over paper-trades.json, mtf-auto-state.json,
-// and mtf-auto-config.json (or injected snapshots for tests).
+// mtf-auto-config.json, nse-fno-config.json, and nse-fno-state.json
+// (or injected snapshots for unit tests).
 // Evaluates:
 //   1. Last N Crypto auto-paper trades (True 1R vs trailed MFE distortion)
-//   2. Sniper Entry engine readiness & dual-board mismatch detection
-//   3. SL-Trail behavior (GEOMETRY_QUARANTINE, premature choke, quote desync)
-//   4. APX (Adverse Protective Exit) enforcement & loss-bleed audit
-//   5. UC-Flip protective exit vs reverse-entry skip rate
+//   2. LIVE CoinDCX book positions (SL/TP exchange sync lag, syncError, pnlVerified)
+//   3. NSE F&O LIVE & PAPER Nifty/Sensex trades and status
+//   4. 4 execution engines: Sniper Entry, SL-Trail, APX, UC-Flip
+//   5. Deterministic issue list + fingerprint for continuous delta monitoring
 // ============================================================
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,11 +38,13 @@ export function loadAutoAuditSnapshots(dataDir = DEFAULT_DATA_DIR) {
   const cfg = readJsonSafe(path.join(dir, 'mtf-auto-config.json'), {});
   const state = readJsonSafe(path.join(dir, 'mtf-auto-state.json'), {});
   const paper = readJsonSafe(path.join(dir, 'paper-trades.json'), {});
-  return { dataDir: dir, cfg, state, paper };
+  const nseFnoCfg = readJsonSafe(path.join(dir, 'nse-fno-config.json'), {});
+  const nseFnoState = readJsonSafe(path.join(dir, 'nse-fno-state.json'), {});
+  return { dataDir: dir, cfg, state, paper, nseFnoCfg, nseFnoState };
 }
 
 export function computeTrueTradeMetrics(trade, bookRow = null) {
-  const entry = Number(trade?.entry) || 0;
+  const entry = Number(trade?.entry ?? bookRow?.entry) || 0;
   const isLong = String(trade?.direction || bookRow?.side || '').toUpperCase() === 'LONG';
   const initSl = Number(trade?.initialStopLoss ?? bookRow?.initialStopLoss ?? trade?.stopLoss ?? bookRow?.stopLoss) || 0;
   const finalSl = Number(trade?.stopLoss ?? bookRow?.trailedStopLoss ?? bookRow?.stopLoss) || 0;
@@ -86,10 +89,13 @@ export function computeTrueTradeMetrics(trade, bookRow = null) {
     flags.push(`LATE_UC_FLIP_${trueRealizedR}R`);
   }
 
+  const executionMode = isLiveBookRow(bookRow) ? 'LIVE' : 'PAPER';
+
   return {
-    id: trade?.id ?? bookRow?.paperId ?? null,
+    id: trade?.id ?? bookRow?.paperId ?? bookRow?.livePositionId ?? bookRow?.liveOrderId ?? null,
     symbol: trade?.symbol ?? bookRow?.symbol ?? null,
     direction: isLong ? 'LONG' : 'SHORT',
+    executionMode,
     source: trade?.source ?? 'mtf-auto',
     openedBy: bookRow?.openedBy || 'AUTO',
     status: trade?.status || bookRow?.status || null,
@@ -122,6 +128,17 @@ export function computeTrueTradeMetrics(trade, bookRow = null) {
 }
 
 function mylabelSl(v) { return Boolean(v); }
+
+function isLiveBookRow(row) {
+  return Boolean(
+    row && (
+      row.executionMode === 'LIVE'
+      || row.liveOrderId
+      || row.livePositionId
+      || row.openedInLiveMode === true
+    ),
+  );
+}
 
 export function analyzeFourEngines(snapshots, runtimeCtx = {}) {
   const cfg = snapshots?.cfg || {};
@@ -241,7 +258,13 @@ export function runCryptoAutoAudit(opts = {}) {
   const fx = Number(snapshots.cfg?.inrPerUsdt) || 106;
   const totalNetInr = totalNetUsdt != null ? r2(totalNetUsdt * fx) : null;
   const openInPaper = trades.filter((t) => t.status === 'OPEN').map((t) => computeTrueTradeMetrics(t, bookById.get(t.id)));
-  const openInBook = book.filter((b) => b.status === 'OPEN').map((b) => ({ paperId: b.paperId, symbol: b.symbol, side: b.side, stage: b.deepMonitorStage }));
+  const openInBook = book.filter((b) => b.status === 'OPEN').map((b) => ({
+    paperId: b.paperId,
+    symbol: b.symbol,
+    side: b.side,
+    executionMode: isLiveBookRow(b) ? 'LIVE' : 'PAPER',
+    stage: b.deepMonitorStage,
+  }));
 
   return {
     generatedAt: new Date().toISOString(),
@@ -278,6 +301,190 @@ export function runCryptoAutoAudit(opts = {}) {
   };
 }
 
+/**
+ * Full-spectrum LIVE & PAPER auto-trade auditor across CoinDCX MTF (LIVE + PAPER)
+ * and NSE F&O (NIFTY + SENSEX LIVE & PAPER). Produces deterministic severity-ranked
+ * issues and an anomaly fingerprint for continuous OpenMausBot monitoring.
+ */
+export function runLiveAndPaperAudit(opts = {}) {
+  const snapshots = opts.snapshots || loadAutoAuditSnapshots(opts.dataDir);
+  const cryptoAudit = runCryptoAutoAudit({ ...opts, snapshots });
+  const book = Array.isArray(snapshots.state?.book) ? snapshots.state.book : [];
+  const trades = Array.isArray(snapshots.paper?.trades) ? snapshots.paper.trades : [];
+  const failedLiveAttempts = Array.isArray(snapshots.state?.failedLiveAttempts)
+    ? snapshots.state.failedLiveAttempts
+    : [];
+  const fx = Number(snapshots.cfg?.inrPerUsdt) || 106;
+
+  // 1. CoinDCX LIVE positions from mtf-auto-state book
+  const liveRows = book.filter(isLiveBookRow);
+  const liveOpen = liveRows.filter((b) => b.status === 'OPEN').map((b) => ({
+    symbol: b.symbol,
+    side: b.side,
+    entry: r6(b.entry),
+    stopLoss: r6(b.trailedStopLoss ?? b.stopLoss),
+    slSyncPending: b.slSyncPending === true,
+    tpSyncPending: b.tpSyncPending === true,
+    syncError: b.syncError || null,
+    liveOrderId: b.liveOrderId || null,
+    livePositionId: b.livePositionId || null,
+    pnlUsdt: Number.isFinite(Number(b.pnl)) ? r2(b.pnl) : null,
+    pnlInr: Number.isFinite(Number(b.pnl)) ? r2(Number(b.pnl) * (Number(b.fxUsed) || fx)) : null,
+  }));
+  const liveClosedRecent = liveRows.filter((b) => b.status !== 'OPEN').slice(-10).map((b) => ({
+    symbol: b.symbol,
+    side: b.side,
+    closeReason: b.closeReason || b.status,
+    pnlUsdt: Number.isFinite(Number(b.pnl)) ? r2(b.pnl) : null,
+    pnlInr: Number.isFinite(Number(b.pnl)) ? r2(Number(b.pnl) * (Number(b.fxUsed) || fx)) : null,
+    pnlVerified: b.pnlVerified !== false,
+    syncError: b.syncError || null,
+  }));
+
+  // 2. NSE F&O LIVE & PAPER summary
+  const fnoCfg = snapshots.nseFnoCfg || {};
+  const fnoState = snapshots.nseFnoState || {};
+  const fnoLivePositions = Array.isArray(fnoState.livePositions) ? fnoState.livePositions : [];
+  const fnoLiveOpen = fnoLivePositions.filter((p) => p?.status === 'OPEN' || p?.status === 'UNKNOWN');
+  const fnoPaperOpen = trades.filter(
+    (t) => t?.status === 'OPEN' && t?.assetKind === 'OPTION' && (t?.underlying === 'NIFTY' || t?.underlying === 'SENSEX'),
+  );
+  const fnoRecentEvents = Array.isArray(fnoState.events) ? fnoState.events.slice(-10) : [];
+
+  // 3. Collect severity-ranked issues across LIVE, PAPER, and NSE_FNO
+  const issues = [];
+  const pushIssue = (code, severity, scope, symbol, summary, details = null) => {
+    issues.push({ code, severity, scope, symbol: symbol || 'SYSTEM', summary, details });
+  };
+
+  for (const row of liveOpen) {
+    if (row.slSyncPending) {
+      pushIssue('LIVE_SL_SYNC_PENDING', 'CRITICAL', 'LIVE', row.symbol,
+        `LIVE ${row.symbol} ${row.side} has unconfirmed exchange SL (slSyncPending=true).`,
+        { livePositionId: row.livePositionId, syncError: row.syncError });
+    }
+    if (row.tpSyncPending) {
+      pushIssue('LIVE_TP_SYNC_PENDING', 'HIGH', 'LIVE', row.symbol,
+        `LIVE ${row.symbol} ${row.side} TP order not confirmed on exchange (tpSyncPending=true).`,
+        { livePositionId: row.livePositionId });
+    }
+    if (row.syncError) {
+      pushIssue('LIVE_SYNC_ERROR', 'CRITICAL', 'LIVE', row.symbol,
+        `LIVE ${row.symbol} exchange sync error: ${row.syncError}`,
+        { liveOrderId: row.liveOrderId });
+    }
+  }
+
+  for (const row of liveClosedRecent) {
+    if (!row.pnlVerified) {
+      pushIssue('UNVERIFIED_LIVE_PNL', 'HIGH', 'LIVE', row.symbol,
+        `Closed LIVE ${row.symbol} (${row.closeReason}) has unverified realized exchange P&L.`,
+        { pnlUsdt: row.pnlUsdt });
+    }
+  }
+
+  if (failedLiveAttempts.length > 0 && (snapshots.cfg?.executionMode === 'LIVE' || snapshots.cfg?.mode === 'LIVE')) {
+    const latestFail = failedLiveAttempts[failedLiveAttempts.length - 1];
+    pushIssue('LIVE_ORDER_FAILED', 'HIGH', 'LIVE', latestFail?.symbol || 'COINDX',
+      `${failedLiveAttempts.length} failed LIVE order attempt(s); latest: ${latestFail?.reason || latestFail?.error || 'unknown'}`,
+      latestFail);
+  }
+
+  // Orphan PAPER vs Book mismatch (only count crypto/mtf trades against book)
+  const cryptoOpenPaper = trades.filter((t) => t?.status === 'OPEN' && t?.assetKind !== 'OPTION');
+  const openBookIds = new Set(book.filter((b) => b?.status === 'OPEN').map((b) => b.paperId));
+  for (const t of cryptoOpenPaper) {
+    const bookRow = book.find((b) => b?.paperId === t.id);
+    if (bookRow?.closeReason === 'GEOMETRY_QUARANTINE') {
+      pushIssue('GEOMETRY_QUARANTINE_ORPHAN', 'CRITICAL', 'PAPER', t.symbol,
+        `Paper #${t.id} ${t.symbol} is still OPEN while book row is closed as GEOMETRY_QUARANTINE.`,
+        { entry: t.entry, stopLoss: t.stopLoss });
+    } else if (!openBookIds.has(t.id) && String(t.source || '').toLowerCase() === 'mtf-auto') {
+      pushIssue('PAPER_BOOK_DESYNC', 'HIGH', 'PAPER', t.symbol,
+        `Open crypto paper #${t.id} ${t.symbol} is missing an OPEN deep-monitor book row.`);
+    }
+  }
+
+  for (const qt of cryptoAudit.engines.slTrail.quarantinedTrades || []) {
+    pushIssue('GEOMETRY_QUARANTINE_TRIGGERED', 'HIGH', 'PAPER', qt.symbol,
+      `Book quarantined #${qt.paperId ?? '?'} ${qt.symbol}: ${qt.syncError || 'geometry error'}`,
+      qt);
+  }
+
+  for (const t of cryptoAudit.trades) {
+    if (t.trueMfeR != null && t.trueMfeR >= 0.65 && t.netPnlUsdt != null && t.netPnlUsdt < 0 && t.status !== 'OPEN') {
+      pushIssue('PROFIT_LEFT_ON_TABLE', 'WARN', t.executionMode || 'PAPER', t.symbol,
+        `#${t.id} ${t.symbol} reached +${t.trueMfeR}R MFE but closed negative (${t.netPnlUsdt} USDT / ₹${t.netPnlInr}).`);
+    }
+    if (t.flags.some((f) => f.startsWith('MFE_R_DISTORTED'))) {
+      pushIssue('MFE_R_DISTORTED', 'WARN', t.executionMode || 'PAPER', t.symbol,
+        `#${t.id} ${t.symbol} stored mfeR ${t.storedMfeR}R vs true ${t.trueMfeR}R.`);
+    }
+  }
+
+  if (cryptoAudit.engines.sniperEntry.configuredOn && !cryptoAudit.engines.sniperEntry.workingAccurately) {
+    pushIssue('SNIPER_DORMANT', 'HIGH', 'BOTH', 'SNIPER',
+      cryptoAudit.engines.sniperEntry.issues[0] || 'Sniper Entry enabled but not triggering.');
+  }
+  if (!cryptoAudit.engines.apx.workingAccurately) {
+    pushIssue('APX_NOT_ENFORCED', 'HIGH', 'BOTH', 'APX',
+      `APX mode="${cryptoAudit.engines.apx.mode}", threshold=${cryptoAudit.engines.apx.adverseProtectiveThresholdR}R.`);
+  }
+  if (cryptoAudit.engines.ucFlip.ucFlipExitCount > 0 && cryptoAudit.engines.ucFlip.reverseOpenedCount === 0) {
+    pushIssue('UC_FLIP_REVERSE_SKIPPED', 'WARN', 'BOTH', 'UC_FLIP',
+      `UC-Flip closed ${cryptoAudit.engines.ucFlip.ucFlipExitCount} trade(s) with 0 reverse opens (${cryptoAudit.engines.ucFlip.flipSkipEvents} skip events).`);
+  }
+
+  // NSE F&O live & paper anomalies
+  for (const p of fnoLiveOpen) {
+    if (p?.syncError || p?.status === 'UNKNOWN') {
+      pushIssue('NSE_FNO_LIVE_SYNC', 'CRITICAL', 'NSE_FNO', p.underlying || 'NSE_FNO',
+        `NSE F&O LIVE ${p.contract || p.underlying} status=${p.status} ${p.syncError || ''}`.trim());
+    }
+  }
+  const fnoErrorEvts = fnoRecentEvents.filter((e) => /ERROR|FAIL|REJECT/i.test(String(e?.kind || '') + ' ' + String(e?.reason || '')));
+  if (fnoErrorEvts.length > 0) {
+    const latest = fnoErrorEvts[fnoErrorEvts.length - 1];
+    pushIssue('NSE_FNO_EVENT_ERROR', 'HIGH', 'NSE_FNO', latest.symbol || 'NSE_FNO',
+      `NSE F&O ${latest.kind || 'ERROR'}: ${latest.reason || 'execution error'}`, latest);
+  }
+
+  const criticalCount = issues.filter((i) => i.severity === 'CRITICAL').length;
+  const highCount = issues.filter((i) => i.severity === 'HIGH').length;
+  const warnCount = issues.filter((i) => i.severity === 'WARN').length;
+  const overallStatus = criticalCount > 0 ? 'CRITICAL' : (highCount > 0 || warnCount > 0 ? 'ATTENTION' : 'HEALTHY');
+  const fingerprint = issues.length === 0
+    ? 'HEALTHY'
+    : [...new Set(issues.map((i) => `${i.severity}:${i.code}:${i.scope}:${i.symbol}`))].sort().join('|');
+
+  return {
+    ...cryptoAudit,
+    overallStatus,
+    fingerprint,
+    severityCounts: { critical: criticalCount, high: highCount, warn: warnCount, total: issues.length },
+    issues,
+    liveSummary: {
+      configuredMode: snapshots.cfg?.executionMode || (snapshots.cfg?.liveMode ? 'LIVE' : 'PAPER'),
+      openCount: liveOpen.length,
+      closedRecentCount: liveClosedRecent.length,
+      failedAttemptCount: failedLiveAttempts.length,
+      openPositions: liveOpen,
+      closedRecent: liveClosedRecent,
+    },
+    nseFno: {
+      enabled: Boolean(fnoCfg?.enabled),
+      mode: fnoCfg?.mode || 'PAPER',
+      autoTradesToday: Number(fnoState.autoTradesToday) || 0,
+      liveEntriesToday: Number(fnoState.liveEntriesToday) || 0,
+      paperEntriesToday: Number(fnoState.paperEntriesToday) || 0,
+      liveOpenCount: fnoLiveOpen.length,
+      paperOpenCount: fnoPaperOpen.length,
+      lastDecision: fnoState.lastDecision || null,
+      recentEventsCount: fnoRecentEvents.length,
+    },
+  };
+}
+
 export function formatAuditMarkdownBrief(audit) {
   const lines = [
     `# Crypto Auto-Paper Audit (${audit.sampleSize} Trades)`,
@@ -295,6 +502,24 @@ export function formatAuditMarkdownBrief(audit) {
   lines.push(`- **Sniper Entry**: ${audit.engines.sniperEntry.workingAccurately ? 'OK' : 'BROKEN / DORMANT'} (events=${audit.engines.sniperEntry.sniperEventCount})`);
   lines.push(`- **SL-Trail**: ${audit.engines.slTrail.workingAccurately ? 'OK' : 'ISSUES FOUND'} (quarantined=${audit.engines.slTrail.quarantineCount}, distortedMfeR=${audit.engines.slTrail.distortedMfeCount})`);
   lines.push(`- **APX**: mode=${audit.engines.apx.mode}, working=${audit.engines.apx.workingAccurately} (thresh=${audit.engines.apx.adverseProtectiveThresholdR}R, neverGreen=${audit.engines.apx.adverseProtectiveNeverGreenR}R)`);
-  lines.push(`- **UC-Flip**: exits=${audit.engines.ucFlip.ucFlipExitCount}, reverseOpened=${audit.engines.ucFlip.reverseOpenedCount}, avgUsdt=${audit.engines.ucFlip.avgExitNetUsdt}`);
+  lines.push(`- **UC-Flip**: exits=${audit.engines.ucFlip.ucFlipExitCount}, reverseOpened=${audit.engines.ucFlip.reverseOpenedCount}, skips=${audit.engines.ucFlip.flipSkipEvents}, avgNet=${audit.engines.ucFlip.avgExitNetUsdt ?? 0} USDT`);
+  return lines.join('\n');
+}
+
+export function formatLiveAndPaperAuditBrief(report, reason = 'scheduled') {
+  const lines = [
+    `[SmartAI Auditor · ${reason}] Status: **${report.overallStatus}** (CRITICAL=${report.severityCounts.critical} HIGH=${report.severityCounts.high} WARN=${report.severityCounts.warn})`,
+    `- CoinDCX LIVE: open=${report.liveSummary.openCount}, closedRecent=${report.liveSummary.closedRecentCount}, failed=${report.liveSummary.failedAttemptCount}`,
+    `- CoinDCX PAPER: open=${report.summary.openPaperCount}, recentSample=${report.sampleSize} (W=${report.summary.wins}/L=${report.summary.losses}, net=${report.summary.totalNetUsdt} USDT / ₹${report.summary.totalNetInr})`,
+    `- NSE F&O: mode=${report.nseFno.mode}, autoToday=${report.nseFno.autoTradesToday}, liveOpen=${report.nseFno.liveOpenCount}, paperOpen=${report.nseFno.paperOpenCount}`,
+  ];
+  if (report.issues.length > 0) {
+    lines.push('', 'Active Issues:');
+    for (const iss of report.issues.slice(0, 8)) {
+      lines.push(`- [${iss.severity}][${iss.scope}] ${iss.code} (${iss.symbol}): ${iss.summary}`);
+    }
+  } else {
+    lines.push('- Zero CRITICAL/HIGH/WARN issues detected across LIVE & PAPER desks.');
+  }
   return lines.join('\n');
 }

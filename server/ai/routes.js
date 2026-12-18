@@ -260,7 +260,17 @@ import { latencyRecorder } from './lib/latencyStats.js';
 import { mtfAutoTick, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, symbolLeverageFor, computeWallet95Deployment, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
 import { evaluateFastExitTripwire, evaluateAdverseProtectiveExit } from './tradeGuards.js';
 import { startSniper, stopSniper, sniperStatus, setSniperTriggerHandler } from './sniperEntryEngine.js';
-import { runCryptoAutoAudit, formatAuditMarkdownBrief } from './cryptoAutoAudit.js';
+import {
+  runCryptoAutoAudit,
+  runLiveAndPaperAudit,
+  formatAuditMarkdownBrief,
+  formatLiveAndPaperAuditBrief,
+} from './cryptoAutoAudit.js';
+import {
+  startOpenMausBotAuditLoop,
+  runOpenMausBotAuditCycle,
+  getOpenMausBotBridgeStatus,
+} from './openMausBotBridge.js';
 // v21.29.0 [R2 RISK ARM] — arm blockers / typed override / SAFE preset.
 import { RISK_ACK_PHRASE, evaluateLiveArmRisk, evaluateLiveArmConfigPatch, describeDeskArmState } from './riskArm.js';
 // v21.26.0 AI SUPER INTELLIGENCE — per-trade tick agent. Owns only routing /
@@ -2542,18 +2552,60 @@ export function registerAITradingRoutes(app, deps) {
     }
   });
 
-  // Shared Antigravity + OpenMausBot live forensic audit endpoint
+  // Shared Antigravity + OpenMausBot live + paper forensic audit endpoint
   app.get('/api/ai/mtf-auto/audit', (req, res) => {
     try {
       const limit = Number(req.query?.limit) || 5;
-      const report = runCryptoAutoAudit({ limit, sniperStatus: sniperStatus() });
+      const scopeAll = String(req.query?.scope || '').toLowerCase() === 'all';
+      const sn = sniperStatus();
+      const report = scopeAll
+        ? runLiveAndPaperAudit({ limit, sniperStatus: sn })
+        : runCryptoAutoAudit({ limit, sniperStatus: sn });
+      const fullReport = scopeAll ? report : runLiveAndPaperAudit({ limit, sniperStatus: sn });
       if (String(req.query?.format || '').toLowerCase() === 'markdown') {
-        return res.type('text/markdown').send(formatAuditMarkdownBrief(report));
+        return res.type('text/markdown').send(
+          scopeAll ? formatLiveAndPaperAuditBrief(fullReport, 'api') : formatAuditMarkdownBrief(report),
+        );
       }
       res.set('Cache-Control', 'no-store');
-      return res.json({ ok: true, ...report });
+      return res.json({
+        ok: true,
+        ...report,
+        liveAndPaper: {
+          overallStatus: fullReport.overallStatus,
+          severityCounts: fullReport.severityCounts,
+          issues: fullReport.issues,
+          liveSummary: fullReport.liveSummary,
+          nseFno: fullReport.nseFno,
+        },
+        openMausBot: getOpenMausBotBridgeStatus(),
+      });
     } catch (e) {
       jsonError(res, 500, 'mtf auto audit failed', e);
+    }
+  });
+
+  app.get('/api/ai/openmausbot/status', (_req, res) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      return res.json({ ok: true, ...getOpenMausBotBridgeStatus() });
+    } catch (e) {
+      jsonError(res, 500, 'openmausbot bridge status failed', e);
+    }
+  });
+
+  app.post('/api/ai/openmausbot/audit-now', async (req, res) => {
+    try {
+      const limit = Number(req.body?.limit || req.query?.limit) || 5;
+      const out = await runOpenMausBotAuditCycle('manual', {
+        limit,
+        force: true,
+        sniperStatus: sniperStatus(),
+      });
+      res.set('Cache-Control', 'no-store');
+      return res.json({ ok: true, ...out });
+    } catch (e) {
+      jsonError(res, 500, 'openmausbot manual audit failed', e);
     }
   });
 
@@ -5161,6 +5213,15 @@ export function registerAITradingRoutes(app, deps) {
       console.log(`[sniper] booted ON at server start (sniperMode=true, auto enabled) — live-tick entry lane live from first tick`);
     }
   } catch (e) { /* non-fatal — manual toggle still works */ }
+
+  try {
+    startOpenMausBotAuditLoop({
+      sendTelegram,
+      sniperStatusFn: sniperStatus,
+    });
+  } catch (e) {
+    console.log(`[openmausbot-bridge] init skip: ${String(e?.message || e).slice(0, 120)}`);
+  }
 
   // v10.16 SECTION 2: the MANUAL TRADE monitor — 5s LTP sweep + 30s
   // conviction re-vote (cached deep path) + telegram pushes on flip /

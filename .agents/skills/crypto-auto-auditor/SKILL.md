@@ -1,24 +1,33 @@
 ---
-name: crypto-auto-auditor
+name: openmausbot-smartai-crypto-auditor
 description: >-
-  Use this skill when auditing CoinDCX crypto auto-paper trades, evaluating
-  Sniper Entry, SL-Trail, APX (Adverse Protective Exit), or UC-Flip behavior,
-  or coordinating analysis between Antigravity and OpenMausBot.
+  OpenMausBot playbook for continuous LIVE and PAPER trade auditing across SmartAI Pro
+  (CoinDCX MTF Auto + NSE F&O, Sniper Entry, SL-Trail, APX, UC-Flip) via Antigravity + smartai-crypto-auditor MCP.
 ---
 
-# Crypto Auto-Paper & 4-Engine Auditor (Antigravity + OpenMausBot)
+# SmartAI Pro Super-Intelligent Trade Auditor (OpenMausBot Playbook)
 
-This skill connects **Antigravity IDE** and **OpenMausBot** (`MausBot`) to the live read-only telemetry of SmartAI Pro (`server/data/paper-trades.json`, `server/data/mtf-auto-state.json`, `server/data/mtf-auto-config.json`).
+Use this skill inside **OpenMausBot (`SmartAI Trade Auditor` / `MausBot`)** to continuously monitor LIVE and PAPER auto-trades running on SmartAI Pro (`http://127.0.0.1:8080`).
 
-## Procedure
+## Connected MCP Architecture
 
-1. Run the shared auditor diagnostic directly or via MCP (`scripts/algo-auditor-mcp.mjs`):
-   ```powershell
-   node -e "import('./server/ai/cryptoAutoAudit.js').then(m => console.log(m.formatAuditMarkdownBrief(m.runCryptoAutoAudit({ limit: 5 }))))"
-   ```
-2. Verify each of the 4 execution engines against live facts:
-   - **Sniper Entry (`server/ai/sniperEntryEngine.js`)**: Confirm whether `mtfDualBoard` (`PRIMARY_5M`) ticks are triggering sniper entries vs legacy `mtfBoard` (`ARMED`). Check `sniperEventCount`.
-   - **SL-Trail (`server/ai/mtfAutoLink.js` + `preTp1Trail.js` + `paperTrading.js`)**: Check for `GEOMETRY_QUARANTINE_ON_PROFIT_TRAIL` (trailed SL past entry misclassified as invalid ticket geometry on restart) and `MFE_R_DISTORTED` (`_risk0` divided by trailed SL instead of `initialStopLoss`).
-   - **APX (`adverseProtectiveExit` in `tradeGuards.js` + `mtf-auto-config.json`)**: Verify mode is `enforce` (not `shadow`) and check `adverseProtectiveThresholdR` / `adverseProtectiveNeverGreenR`.
-   - **UC-Flip (`_tryOpenUcFlipReverse` in `mtfAutoLink.js`)**: Compare `flipExitEvents` vs `reverseOpenedCount` and `flipSkipEvents`, plus `pullback-held` event log saturation.
-3. For **OpenMausBot** integration, use the MCP server config and specialist bot team in [bots/openmausbot/](../../bots/openmausbot/team.yaml).
+1. **Antigravity (`~/.gemini/config/mcp_config.json`)**:
+   - `openmausbot` -> `OpenMausBot.exe` (`resources/server/mcp-server.js`, `ELECTRON_RUN_AS_NODE=1`, `OMB_PORT=8799`)
+   - `smartai-crypto-auditor` -> `node E:/Algo Deepseek/algo/scripts/algo-auditor-mcp.mjs`
+2. **OpenMausBot (`~/.openmausbot/config.json`)**:
+   - `smartai-crypto-auditor` -> `node E:/Algo Deepseek/algo/scripts/algo-auditor-mcp.mjs`
+3. **Server Boot & Continuous Watcher (`server/ai/openMausBotBridge.js`)**:
+   - Activates automatically whenever `server/index.js` starts (`GET /api/ai/openmausbot/status`, `POST /api/ai/openmausbot/audit-now`).
+   - Polls LIVE & PAPER CoinDCX + NSE F&O state every 90s and dispatches new CRITICAL/HIGH/WARN briefs to OpenMausBot.
+
+## Standard Audit Workflow
+
+When triggered on server boot, anomaly alert, or manually (*"live or paper auto trades analyze karo"*):
+1. Call `audit_live_and_paper_trades` (`limit: 10`).
+2. Call `analyze_four_engines` and `inspect_quarantined_positions`.
+3. Call `generate_mausbot_brief` (`limit: 5`) for True 1R & MFE-R vs INR PnL forensics.
+4. Check priority order:
+   - **LIVE Safety**: `LIVE_SL_SYNC_PENDING`, `LIVE_TP_SYNC_PENDING`, `LIVE_SYNC_ERROR`, `UNVERIFIED_LIVE_PNL`.
+   - **Book & Geometry Integrity**: `GEOMETRY_QUARANTINE_ORPHAN`, `GEOMETRY_QUARANTINE_ON_PROFIT_TRAIL`, `LIVE_PAPER_BOOK_MISMATCH`.
+   - **4-Engine Health**: **Sniper Entry**, **SL-Trail**, **APX**, **UC-Flip**, plus `PROFIT_LEFT_ON_TABLE`.
+   - **NSE F&O Health**: Open/recent NIFTY & SENSEX live & paper positions, Angel One tick staleness, expiry square-offs.

@@ -6,6 +6,29 @@
         "E:/Algo Deepseek/algo/scripts/algo-auditor-mcp.mjs"
       ],
       "env": {
+        "SMARTAI_API_BASE": "http://127.0.0.1:8080",
+        "SMARTAI_DATA_DIR": "E:/Algo Deepseek/algo/server/data"
+      }
+    }
+  },
+  "antigravityMcpServers": {
+    "openmausbot": {
+      "command": "C:/Users/SmartComp/AppData/Local/Programs/OpenMausBot/OpenMausBot.exe",
+      "args": [
+        "C:/Users/SmartComp/AppData/Local/Programs/OpenMausBot/resources/server/mcp-server.js"
+      ],
+      "env": {
+        "ELECTRON_RUN_AS_NODE": "1",
+        "OMB_PORT": "8799"
+      }
+    },
+    "smartai-crypto-auditor": {
+      "command": "node",
+      "args": [
+        "E:/Algo Deepseek/algo/scripts/algo-auditor-mcp.mjs"
+      ],
+      "env": {
+        "SMARTAI_API_BASE": "http://127.0.0.1:8080",
         "SMARTAI_DATA_DIR": "E:/Algo Deepseek/algo/server/data"
       }
     }
