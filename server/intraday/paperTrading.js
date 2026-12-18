@@ -247,7 +247,7 @@ export async function injectOptionPaperQuotes(quotes, fetchIndexSpot, fetchChain
         strike: t.strike,
         optType: t.optType,
         tradingSymbol: t.tradingSymbol || t.sourceMeta?.tradingSymbol || null,
-      }, 15_000);
+      }, 30_000);
       if (wsTick && Number(wsTick.ltp) > 0) {
         quotes[t.symbol] = {
           price: pRound(Number(wsTick.ltp)),
@@ -305,7 +305,7 @@ export function openPaperTrade(input) {
     symbol, direction, entry, qty,
     stopLoss, target1, target2, market,
     // v9.5 F&O option fields (optional):
-    assetKind, underlying, strike, optType, expiry, iv, lotSize, label, tradingSymbol,
+    assetKind, underlying, strike, optType, expiry, iv, lotSize, label, tradingSymbol, token, exchange,
   } = input || {};
 
   if (!_validateSym(symbol)) return { error: 'Invalid symbol format.' };
@@ -514,6 +514,8 @@ export function openPaperTrade(input) {
     trade.lotSize = Number(lotSize);       // P&L multiplier (qty = lots)
     trade.label = String(label || '').slice(0, 40) || null; // "Nifty50 15Sep 23400 CE"
     if (tradingSymbol) trade.tradingSymbol = String(tradingSymbol).trim().toUpperCase();
+    if (token) trade.token = String(token).trim();
+    if (exchange) trade.exchange = String(exchange).trim().toUpperCase();
     trade.capital = +(q * trade.lotSize * e).toFixed(2);     // 1 lot premium × lots
   }
   _state.trades.push(trade);
@@ -934,6 +936,55 @@ export function updatePaperTradeStopLoss(idOrSymbol, newStopLoss, marketHint = n
   return { ok: true, updated: improved, stopLoss: t.stopLoss, trade: t };
 }
 
+/** Backfills missing Angel One contract identifiers (`tradingSymbol`, `token`, `exchange`)
+ *  on open option paper trades so WS lookup & SmartAPI LTP refresh match deterministically. */
+export function backfillOptionPaperContract(id, meta = {}) {
+  const t = _state.trades.find(x => x.status !== 'CLOSED' && (x.id === id || String(x.id) === String(id)));
+  if (!t || t.assetKind !== 'OPTION') return false;
+  let dirty = false;
+  if (meta.tradingSymbol && !t.tradingSymbol) {
+    t.tradingSymbol = String(meta.tradingSymbol).trim().toUpperCase();
+    dirty = true;
+  }
+  if (meta.token && !t.token) {
+    t.token = String(meta.token).trim();
+    dirty = true;
+  }
+  if (meta.exchange && !t.exchange) {
+    t.exchange = String(meta.exchange).trim().toUpperCase();
+    dirty = true;
+  }
+  if (dirty) _persist();
+  return dirty;
+}
+
+/** Syncs live Angel WS/LTP mark directly onto open option paper trade in memory
+ *  (updates unrealizedPnl, lastPrice, tickSource, MFE/MAE without excess disk churn). */
+export function updateOptionPaperLiveMark(id, ltpRaw, tickSource = 'angel-ws') {
+  const ltp = Number(ltpRaw);
+  if (!(ltp > 0)) return false;
+  const t = _state.trades.find(x => x.status !== 'CLOSED' && (x.id === id || String(x.id) === String(id)));
+  if (!t || t.assetKind !== 'OPTION') return false;
+  const px = _roundForTrade(ltp, t);
+  if (!(px > 0)) return false;
+  const sign = t.direction === 'SHORT' ? -1 : 1;
+  const mult = Number(t.lotSize || 1);
+  t.lastPrice = px;
+  t.tickSource = tickSource || 'angel-ws';
+  t.lastPriceAt = Date.now();
+  t.unrealizedPnl = +(t.remainingQty * (px - t.entry) * sign * mult).toFixed(2);
+  const anchorSl = Number(t.initialStopLoss) > 0 ? Number(t.initialStopLoss) : Number(t.stopLoss);
+  const risk0 = Math.abs(Number(t.entry) - anchorSl) || null;
+  const isLong = t.direction !== 'SHORT';
+  if (t.mfePrice == null || (isLong ? px > t.mfePrice : px < t.mfePrice)) t.mfePrice = px;
+  if (t.maePrice == null || (isLong ? px < t.maePrice : px > t.maePrice)) t.maePrice = px;
+  if (risk0) {
+    t.mfeR = +(((isLong ? (t.mfePrice - t.entry) : (t.entry - t.mfePrice)) / risk0)).toFixed(2);
+    t.maeR = +(((isLong ? (t.maePrice - t.entry) : (t.entry - t.maePrice)) / risk0)).toFixed(2);
+  }
+  return true;
+}
+
 export function paperSymbolsForWatcher() {
   return [...new Set(
     _state.trades.filter(t => t.status === 'OPEN' || t.status === 'PARTIAL').map(t => t.symbol)
@@ -1048,6 +1099,14 @@ const _inrOf = (v, mkt, trade = null) => {
   if (!Number.isFinite(n)) return 0;
   return (mkt === 'FUTURES' || mkt === 'GLOBALFUTURES') ? n * _fxForTrade(mkt, trade) : n;
 };
+
+/**
+ * O(N_open) fast accessor for open/partial paper trades without computing
+ * 90-day closed stats or brokerage costs — safe for hot 100ms WS listeners.
+ */
+export function getOpenPaperTradesFast(marketFilter = null) {
+  return _state.trades.filter(t => (t.status === 'OPEN' || t.status === 'PARTIAL') && _deskMatches(t, marketFilter));
+}
 
 export function getPaperSummary(marketFilter = null) {
   // v11.4 recheck: compare each trade against ITS OWN market day — INDIA
@@ -1236,6 +1295,11 @@ function _publicTrade(t) {
       assetKind: 'OPTION', underlying: t.underlying, strike: t.strike,
       optType: t.optType, expiry: t.expiry, lotSize: t.lotSize,
       iv: t.iv, label: t.label || null,
+      ...(t.tradingSymbol ? { tradingSymbol: t.tradingSymbol } : {}),
+      ...(t.token ? { token: t.token } : {}),
+      ...(t.exchange ? { exchange: t.exchange } : {}),
+      ...(t.tickSource ? { tickSource: t.tickSource } : {}),
+      ...(t.lastPriceAt ? { lastPriceAt: t.lastPriceAt } : {}),
     } : {}),
   };
 }
@@ -1517,6 +1581,13 @@ function _sanitizeRestoredTrade(raw) {
       t.iv = _num(raw.iv);
       t.lotSize = ls;
       t.label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim().slice(0, 40) : null;
+      if (typeof raw.tradingSymbol === 'string' && raw.tradingSymbol.trim()) {
+        t.tradingSymbol = raw.tradingSymbol.trim().toUpperCase();
+      }
+      if (raw.token) t.token = String(raw.token).trim();
+      if (typeof raw.exchange === 'string' && raw.exchange.trim()) {
+        t.exchange = raw.exchange.trim().toUpperCase();
+      }
     }
   }
   return t;

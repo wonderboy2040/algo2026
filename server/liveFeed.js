@@ -203,3 +203,7 @@ export function pruneLiveFeedNow() {
   }
   return _ticks.size;
 }
+
+export function _resetLiveFeedForTests() {
+  _ticks.clear();
+}

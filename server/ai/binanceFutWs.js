@@ -73,6 +73,9 @@ const CX_RT_FRESH_MS = 2500;   // a coindcx-fut-rt tick < 2.5s old owns the key 
 // ---- state ----
 let _ws = null;
 let _streams = '';            // current combined stream list (set-change detect)
+let _aggWs = null;            // v21.58: optional 100ms @aggTrade companion (prod only)
+let _aggStreams = '';
+const _metaByBase = new Map(); // cached 24h changePct/high/low/vol/prevClose for @aggTrade ticks
 let _reconnectTimer = null;
 let _resubTimer = null;
 let _failStreak = 0;
@@ -149,18 +152,33 @@ function _targetStreams() {
   return bases.map(b => `${b.toLowerCase()}usdt@ticker`).join('/');
 }
 
+function _targetAggStreams() {
+  const bases = _gate.universe.slice(0, BINANCE_FUT_MAX_STREAMS);
+  return bases.map(b => `${b.toLowerCase()}usdt@aggTrade`).join('/');
+}
+
 function _ensureBinanceFutWs() {
   if (!_tierEnabled || !_gate.active || !_gate.wantOpen || _gate.universe.length === 0) return;
   if (_nowFn() < _disabledUntil) return;
   const streams = _targetStreams();
   if (!streams) return;
-  if (_ws && _ws.readyState === WebSocket.OPEN && streams === _streams) return;
-  if (_ws) {
-    // universe changed — debounce a swap to a fresh combined stream
-    if (streams !== _streams) _scheduleResub();
-    return;
+  if (!_ws) _openBinanceFutWs(streams);
+  else if (_ws.readyState === WebSocket.OPEN && streams !== _streams) _scheduleResub();
+  else if (streams !== _streams) _scheduleResub();
+
+  // Production-only 100ms @aggTrade companion socket (unit tests inject _wsFactory
+  // and assert exact 20-stream @ticker URLs).
+  if (!_wsFactory) {
+    const aggStreams = _targetAggStreams();
+    if (aggStreams && (!_aggWs || (_aggWs.readyState === WebSocket.OPEN && aggStreams !== _aggStreams))) {
+      if (_aggWs) {
+        try { _aggWs.close(); } catch { /* noop */ }
+        _aggWs = null;
+        _aggStreams = '';
+      }
+      _openBinanceFutAggWs(aggStreams);
+    }
   }
-  _openBinanceFutWs(streams);
 }
 
 function _scheduleResub() {
@@ -174,6 +192,52 @@ function _scheduleResub() {
     _openBinanceFutWs(streams);
   }, BINANCE_FUT_RESUB_DEBOUNCE_MS);
   if (typeof _resubTimer.unref === 'function') _resubTimer.unref();
+}
+
+function _openBinanceFutAggWs(streams) {
+  try {
+    const ws = new WebSocket(BINANCE_FUT_WS_BASE + streams);
+    _aggWs = ws;
+    _aggStreams = streams;
+    let lastMsgAt = Date.now();
+    const probe = setInterval(() => {
+      if (_aggWs !== ws) { clearInterval(probe); return; }
+      if (ws.readyState === WebSocket.OPEN && Date.now() - lastMsgAt > BINANCE_FUT_SILENT_KILL_MS) {
+        try { ws.terminate ? ws.terminate() : ws.close(); } catch { /* noop */ }
+      }
+    }, BINANCE_FUT_SILENT_PROBE_MS);
+    if (typeof probe.unref === 'function') probe.unref();
+    ws.on('message', (raw) => {
+      if (_aggWs !== ws) return;
+      if (raw && raw.length > BINANCE_FUT_MAX_FRAME_BYTES) return;
+      lastMsgAt = Date.now();
+      let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
+      const d = msg?.data;
+      const stream = String(msg?.stream || '');
+      if (!d || !stream) return;
+      const base = stream.split('usdt@')[0]?.toUpperCase();
+      const last = parseFloat(d.p);
+      if (!base || !(last > 0)) return;
+      const meta = _metaByBase.get(base) || {};
+      const chg = Number.isFinite(meta.changePct) ? meta.changePct : 0;
+      const prevClose = meta.prevClose > 0 ? meta.prevClose : (chg > -100 ? last / (1 + chg / 100) : 0);
+      _landTick(base, {
+        last,
+        changePct: chg,
+        high: Math.max(meta.high || last, last),
+        low: meta.low > 0 ? Math.min(meta.low, last) : last,
+        volume: meta.volume || 0,
+        time: (() => { let t = parseFloat(d.E) || 0; if (t > 0 && t < 1e12) t *= 1000; return t; })(),
+        prevClose,
+      });
+    });
+    const cleanup = () => {
+      clearInterval(probe);
+      if (_aggWs === ws) { _aggWs = null; _aggStreams = ''; }
+    };
+    ws.on('close', cleanup);
+    ws.on('error', () => { cleanup(); try { ws.close(); } catch { /* noop */ } });
+  } catch { /* companion degrades silently to @ticker */ }
 }
 
 function _openBinanceFutWs(streams) {
@@ -218,7 +282,7 @@ function _openBinanceFutWs(streams) {
       const base = stream.split('usdt@')[0]?.toUpperCase();
       const last = parseFloat(d.c);
       if (!base || !(last > 0)) return;
-      _landTick(base, {
+      const row = {
         last,
         changePct: parseFloat(d.P) || 0,
         high: parseFloat(d.h) || 0,
@@ -228,7 +292,9 @@ function _openBinanceFutWs(streams) {
         // seconds-shaped field can never poison the out-of-order guard.
         time: (() => { let t = parseFloat(d.E) || 0; if (t > 0 && t < 1e12) t *= 1000; return t; })(),
         prevClose: parseFloat(d.x) || 0,
-      });
+      };
+      _metaByBase.set(base, row);
+      _landTick(base, row);
     });
     ws.on('close', () => {
       clearTimeout(connectTimeout);
@@ -288,20 +354,22 @@ function _scheduleReconnect() {
 function _closeBinanceFutWs(_reason) {
   if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
   if (_resubTimer) { clearTimeout(_resubTimer); _resubTimer = null; }
-  if (_ws) {
-    const ws = _ws;
-    _ws = null;
+  for (const sock of [_ws, _aggWs]) {
+    if (!sock) continue;
     try {
-      ws.removeAllListeners();
-      ws.on('error', () => {});
-      if (ws.readyState === 0 /* CONNECTING */ && typeof ws.terminate === 'function') {
-        ws.terminate();
+      sock.removeAllListeners();
+      sock.on('error', () => {});
+      if (sock.readyState === 0 /* CONNECTING */ && typeof sock.terminate === 'function') {
+        sock.terminate();
       } else {
-        ws.close();
+        sock.close();
       }
     } catch { /* noop */ }
   }
+  _ws = null;
+  _aggWs = null;
   _streams = '';
+  _aggStreams = '';
 }
 
 // ---------------------------------------------------------------
@@ -346,6 +414,7 @@ function _landTick(base, row) {
 export function _resetBinanceFutWsForTest() {
   _closeBinanceFutWs('test-reset');
   _gate = { active: false, wantOpen: false, universe: [] };
+  _metaByBase.clear();
   _failStreak = 0;
   _disabledUntil = 0;
   _gotData = false;

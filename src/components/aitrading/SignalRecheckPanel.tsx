@@ -19,6 +19,7 @@
 // ============================================================
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch, getProxyBase } from '../../utils/api';
+import { computeLiveTradeR, resolveMtfLivePrice, type MtfLiveQuote } from '../../utils/mtfLivePrices';
 
 interface AutoTradeMonitorRow {
   symbol: string | null;
@@ -201,7 +202,13 @@ const LADDER_ICON: Record<string, string> = { DONE: '✓', ACTIVE: '▶', WAITIN
 
 const fmtPx = (v: number | null): string => (v == null ? '—' : v.toLocaleString('en-IN', { maximumFractionDigits: v < 1 ? 6 : 2 }));
 
-export const SignalRecheckPanel = memo(function SignalRecheckPanel({ market }: { market?: 'CRYPTO' | 'FUTURES' | 'INDIA' | 'GLOBALFUTURES' }) {
+export const SignalRecheckPanel = memo(function SignalRecheckPanel({
+  market,
+  livePrices,
+}: {
+  market?: 'CRYPTO' | 'FUTURES' | 'INDIA' | 'GLOBALFUTURES';
+  livePrices?: Record<string, MtfLiveQuote>;
+}) {
   const [view, setView] = useState<RecheckView | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
@@ -357,6 +364,13 @@ export const SignalRecheckPanel = memo(function SignalRecheckPanel({ market }: {
               {activeAutoTrades.map((at, idx) => {
                 const isLong = at.side !== 'SHORT';
                 const ccySym = at.ccy === 'INR' ? '₹' : '$';
+                const atLive = resolveMtfLivePrice(livePrices, undefined, at.market || 'CRYPTO', {
+                  symbol: at.symbol,
+                  market: at.market,
+                  ccy: at.ccy,
+                });
+                const atLtp = atLive?.price ?? at.ltp;
+                const atR = computeLiveTradeR(at.side, at.entry, at.initialStopLoss, atLtp, at.currentR);
                 return (
                   <div key={`${at.symbol}-${idx}`} className="rounded-lg bg-black/40 border border-emerald-500/30 p-2 text-[10px] font-mono">
                     <div className="flex items-center justify-between gap-1 flex-wrap">
@@ -399,13 +413,16 @@ export const SignalRecheckPanel = memo(function SignalRecheckPanel({ market }: {
                           </span>
                         )}
                       </div>
-                      <span className={`font-black ${at.currentR >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
-                        {at.currentR >= 0 ? '+' : ''}{at.currentR}R (Peak +{at.peakR}R)
+                      <span className={`font-black ${atR >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                        {atR >= 0 ? '+' : ''}{atR}R (Peak +{Math.max(Number(at.peakR) || 0, atR)}R)
                       </span>
                     </div>
                     <div className="flex items-center gap-2 flex-wrap text-[9px] text-slate-300 mt-1">
                       <span>Entry: <b>{ccySym}{fmtPx(at.entry)}</b></span>
-                      <span>LTP: <b className="text-white">{ccySym}{fmtPx(at.ltp)}</b></span>
+                      <span>
+                        LTP: <b className="text-white">{ccySym}{fmtPx(atLtp)}</b>
+                        {atLive && <span className="ml-0.5 text-[8px] text-emerald-400 font-black">⚡WS</span>}
+                      </span>
                       <span className="text-amber-300">Trailed SL: <b>{ccySym}{fmtPx(at.trailedStopLoss)}</b></span>
                       <span className="text-emerald-300">TP1: <b>{ccySym}{fmtPx(at.t1)}</b>{at.tp1Hit ? ' ✅' : ''}</span>
                       <span className="text-cyan-300">TP2: <b>{ccySym}{fmtPx(at.t2)}</b>{at.tp2Hit ? ' 🏆' : ''}</span>
@@ -497,10 +514,25 @@ export const SignalRecheckPanel = memo(function SignalRecheckPanel({ market }: {
                   {r.ultrafast === 'CONFIRMED' && (
                     <span className="px-1.5 py-0.5 rounded font-black border bg-cyan-500/15 text-cyan-300 border-cyan-500/40" title={r.ultrafastAnswer || 'realtime 1m chart agrees'}>⚡ UC OK</span>
                   )}
+                  {(() => {
+                    const rLive = resolveMtfLivePrice(livePrices, undefined, r.market, {
+                      symbol: r.symbol,
+                      market: r.market,
+                      quoteCcy: r.market === 'FUTURES' ? 'USDT' : r.market === 'GLOBALFUTURES' ? 'USD' : 'INR',
+                    });
+                    const rLtp = rLive?.price ?? r.ltp;
+                    const rMovePct = (rLive && Number(r.entry) > 0)
+                      ? Math.round((((r.side === 'SHORT' ? Number(r.entry) - rLive.price : rLive.price - Number(r.entry)) / Number(r.entry)) * 100) * 100) / 100
+                      : r.movePct;
+                    const rMoveTone = rMovePct == null ? moveTone : rMovePct > 0 ? 'text-emerald-300' : rMovePct < 0 ? 'text-red-300' : '';
+                    return (
                   <span className="ml-auto text-slate-400">
-                    LTP <span className="text-slate-100 font-black">{cur}{fmtPx(r.ltp)}{suffix}</span>
-                    {r.movePct != null && <span className={`ml-1 ${moveTone}`}>({r.movePct >= 0 ? '+' : ''}{r.movePct}%)</span>}
+                    LTP <span className="text-slate-100 font-black">{cur}{fmtPx(rLtp)}{suffix}</span>
+                    {rLive && <span className="ml-0.5 text-[8px] text-emerald-400 font-bold">⚡</span>}
+                    {rMovePct != null && <span className={`ml-1 ${rMoveTone}`}>({rMovePct >= 0 ? '+' : ''}{rMovePct}%)</span>}
                   </span>
+                    );
+                  })()}
                 </div>
                 <div className="flex items-center gap-2 flex-wrap text-[9px] text-slate-500 mt-1">
                   <span>E {fmtPx(r.entry)}</span>

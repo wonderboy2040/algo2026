@@ -164,6 +164,21 @@ describe('v21.0.2 options auto-entry', () => {
     expect((r as any).idle).toBe('kill-switch');
     (CO.loadConfig as any).mockReturnValue({ killSwitch: false });
   });
+
+  it('defers cleanly when unified NSE F&O Weekly Strong Board Auto Engine is enabled', async () => {
+    setOptionsAutoEnabled(true);
+    const prevScratch = process.env.NSE_FNO_SCRATCH;
+    process.env.NSE_FNO_SCRATCH = SCRATCH;
+    try {
+      const fno = await import('../server/ai/nseFnoEngine.js');
+      fno.updateNseFnoConfig({ enabled: true, mode: 'paper' });
+      const r = await optionsAutoTick(DEPS, undefined as any);
+      expect((r as any).idle).toBe('deferred-to-nse-fno-engine');
+    } finally {
+      if (prevScratch === undefined) delete process.env.NSE_FNO_SCRATCH;
+      else process.env.NSE_FNO_SCRATCH = prevScratch;
+    }
+  });
 });
 
 describe('v21.0.2 agent quota separation (sim exclusion)', () => {

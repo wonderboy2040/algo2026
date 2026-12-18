@@ -39,10 +39,12 @@
 //       reconciliation).
 // ============================================================
 import { getPositionsWithPnl } from './coindcxOrders.js';
+import { subscribe as subscribeLiveFeed } from '../liveFeed.js';
 // v13.2 B6: SSE frame byte telemetry
 import { trackSseWrite } from './bandwidth.js';
 
 const TICK_FAST_MS = 1000;   // cached-feed domains (crypto/futures/global)
+const LIVE_FLUSH_MS = 100;   // v21.58: 100ms liveFeed-driven position tick delta flush
 const TICK_INDIA_MS = 5000;  // India open → uncached TV scanner cadence (old REST rate)
 const TICK_IDLE_MS = 15000;  // no open positions / no clients
 const SNAPSHOT_FRESH_MS = 5000;
@@ -160,6 +162,92 @@ function _ensureTimer() {
   _schedule(250); // connect → first push within a quarter second
 }
 
+let _unsubLiveFeed = null;
+let _liveFlushTimer = null;
+const _pendingLiveTicks = new Map(); // pos.id -> delta payload
+
+function _flushLiveTicks() {
+  _liveFlushTimer = null;
+  if (_clients.size === 0 || _pendingLiveTicks.size === 0) {
+    _pendingLiveTicks.clear();
+    return;
+  }
+  for (const delta of _pendingLiveTicks.values()) {
+    _broadcast('tick', delta);
+  }
+  _pendingLiveTicks.clear();
+}
+
+function _onLiveFeedTick(feedKey, tick) {
+  if (_clients.size === 0 || !tick || !(tick.price > 0) || !_lastView) return;
+  const fk = String(feedKey || '').toUpperCase();
+  const isUsdFeed = fk.startsWith('FUT_') || fk.startsWith('GLOB_');
+  const isInrFeed = fk.startsWith('IN_');
+  if (!isUsdFeed && !isInrFeed) return;
+  const wantMarket = fk.startsWith('FUT_') ? 'FUTURES' : fk.startsWith('GLOB_') ? 'GLOBALFUTURES' : 'CRYPTO';
+  const sym = fk.replace(/^(FUT_|GLOB_|IN_)/, '');
+  if (!sym) return;
+
+  const positions = Array.isArray(_lastView.positions) ? _lastView.positions : [];
+  for (const p of positions) {
+    if (!p || p.status !== 'OPEN') continue;
+    const pm = String(p.market || '').toUpperCase();
+    if (pm !== wantMarket) continue;
+    const psym = String(p.symbol || p.pair || '').replace(/^B-/, '').replace(/_(USDT|USDC)$/i, '').replace(/INR$/i, '').toUpperCase();
+    if (psym !== sym) continue;
+    if (isUsdFeed && /inr/i.test(String(tick.source || ''))) continue;
+
+    const newLtp = Number(tick.price);
+    const entry = Number(p.entryPrice) || 0;
+    const qty = Number(p.qty) || 0;
+    const sign = String(p.side || '').toUpperCase() === 'SHORT' ? -1 : 1;
+    const rawUnreal = (entry > 0 && qty > 0) ? (newLtp - entry) * sign * qty : null;
+    const isUsdPos = pm === 'FUTURES' || pm === 'GLOBALFUTURES';
+    const fx = Number(p.usdInr) > 40 ? Number(p.usdInr) : 106;
+    const nextUpnlUsdt = isUsdPos && rawUnreal != null ? +rawUnreal.toFixed(4) : (p.unrealizedPnlUSDT ?? null);
+    const nextUpnlInr = rawUnreal != null ? +(isUsdPos ? rawUnreal * fx : rawUnreal).toFixed(2) : (p.unrealizedPnlINR ?? null);
+
+    p.ltp = newLtp;
+    p.unrealizedPnlINR = nextUpnlInr;
+    p.unrealizedPnlUSDT = nextUpnlUsdt;
+    p.priceSource = tick.source || p.priceSource || null;
+
+    const sig = _sigOf(p);
+    if (_lastSig.get(p.id) === sig) continue;
+    _lastSig.set(p.id, sig);
+    const nowTs = Date.now();
+    _pendingLiveTicks.set(p.id, {
+      id: p.id, pair: p.pair, symbol: p.symbol ?? null, market: p.market ?? null,
+      side: p.side, status: p.status, qty: p.qty,
+      ltp: newLtp,
+      unrealizedPnlINR: nextUpnlInr,
+      unrealizedPnlUSDT: nextUpnlUsdt,
+      usdInr: p.usdInr ?? null,
+      priceSource: p.priceSource,
+      sl: p.sl ?? null, tp: p.tp ?? null, tp2: p.tp2 ?? null,
+      trailing: p.trailing ?? null,
+      tp1Hit: !!p.tp1Hit, tp2Hit: !!p.tp2Hit,
+      exitStage: p.exitStage ?? null,
+      ts: nowTs,
+    });
+  }
+  if (_pendingLiveTicks.size > 0 && !_liveFlushTimer) {
+    _liveFlushTimer = setTimeout(_flushLiveTicks, LIVE_FLUSH_MS);
+    if (typeof _liveFlushTimer.unref === 'function') _liveFlushTimer.unref();
+  }
+}
+
+function _armLiveFeedSub() {
+  if (_unsubLiveFeed) return;
+  try { _unsubLiveFeed = subscribeLiveFeed(_onLiveFeedTick); } catch { _unsubLiveFeed = null; }
+}
+
+function _disarmLiveFeedSub() {
+  if (_unsubLiveFeed) { try { _unsubLiveFeed(); } catch { /* noop */ } _unsubLiveFeed = null; }
+  if (_liveFlushTimer) { clearTimeout(_liveFlushTimer); _liveFlushTimer = null; }
+  _pendingLiveTicks.clear();
+}
+
 // ------------------------------------------------------------
 // SSE endpoint handler — register on express (auth'd like every
 // /api/ai/* route; EventSource sends ?session= per requireAuth).
@@ -193,6 +281,7 @@ export function positionsStreamHandler(req, res) {
   });
   const hadClients = _clients.size > 0;
   _clients.add(write);
+  _armLiveFeedSub();
 
   // Fresh-enough view → paint instantly. A stale/absent view must STILL
   // produce an initial snapshot: flag the shared poller so its next tick
@@ -225,6 +314,7 @@ export function positionsStreamHandler(req, res) {
   req.on('close', () => {
     clearInterval(keepalive);
     _clients.delete(write);
+    if (_clients.size === 0) _disarmLiveFeedSub();
     if (_clients.size === 0 && _timer) {
       // last client left — park the poller (heartbeat cadence keeps the
       // module warm but costs nothing while nobody is watching)
@@ -239,6 +329,7 @@ export function positionsStreamHandler(req, res) {
 export async function __tickForTests() { await _poll(); }
 export function __clientsForTests() { return _clients.size; }
 export function __resetPositionsStreamForTests() {
+  _disarmLiveFeedSub();
   if (_timer) { clearTimeout(_timer); _timer = null; }
   _clients = new Set();
   _polling = false;

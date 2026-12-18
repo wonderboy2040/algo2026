@@ -292,7 +292,7 @@ export function useAITrading(active: boolean, scope?: { markets?: Array<'INDIA' 
       : `${getProxyBase()}/api/ai/positions/stream`;
     let es: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | undefined; // v20.3: stale-token re-attach
-    try { es = new EventSource(url); } catch { return; }
+    try { es = new EventSource(url, { withCredentials: true }); } catch { return; }
     const src = es;
 
     const batcher = createTickBatcher<PositionTick>((deltas) => {
@@ -307,7 +307,7 @@ export function useAITrading(active: boolean, scope?: { markets?: Array<'INDIA' 
         });
         return changed ? next : prev;
       });
-    }, { intervalMs: 800 });
+    }, { intervalMs: 100 });
 
     src.onopen = () => setPositionsLive('stream');
     src.addEventListener('positions', (e) => {

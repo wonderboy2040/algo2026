@@ -223,18 +223,20 @@ export async function fetchIndiaQuotesMcp(symbols) {
 
 function normalizeQuote(data) {
   if (!data || typeof data !== 'object') return null;
+  // cm_get_stock_quote nests the quote under `stock`; older shapes are flat.
+  const src = data.stock && typeof data.stock === 'object' ? data.stock : data;
   const pf = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   return {
-    symbol: String(data.symbol || data.tradingSymbol || '').toUpperCase(),
-    ltp: pf(data.ltp ?? data.lastPrice ?? data.price),
-    open: pf(data.open ?? data.openPrice),
-    high: pf(data.high ?? data.dayHigh),
-    low: pf(data.low ?? data.dayLow),
-    close: pf(data.close ?? data.previousClose),
-    volume: Number(data.volume ?? data.totalVolume ?? 0),
-    changePct: pf(data.changePercent ?? data.dayChangePct ?? data.pChange),
-    change: pf(data.change ?? data.dayChange),
-    exchange: data.exchange || 'NSE',
+    symbol: String(src.symbol || data.symbol || '').toUpperCase(),
+    ltp: pf(src.lastTradedPrice ?? src.ltp ?? src.lastPrice ?? src.price),
+    open: pf(src.openPrice ?? src.open),
+    high: pf(src.highPrice ?? src.high),
+    low: pf(src.lowPrice ?? src.low),
+    close: pf(src.preClosePrice ?? src.close ?? src.previousClose),
+    volume: Number(src.volume ?? data.volume ?? 0),
+    changePct: pf(src.perChange ?? src.changePercent ?? data.changePercent),
+    change: pf(src.change ?? data.change),
+    exchange: src.exchange || data.exchange || 'NSE',
     source: 'nse-mcp',
   };
 }

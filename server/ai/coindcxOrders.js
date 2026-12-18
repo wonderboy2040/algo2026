@@ -32,6 +32,7 @@ import { recordExecution, settlePositionOutcome, markPartialOutcome, __setLedger
 // pe coindcxPrivate throw nahi karta → close/partial/entry "success" book
 // hote the jabki exchange ne reject kar diya tha). Hoisted fn decl — cycle safe.
 import { coindcxRespError } from './futures.js';
+import { getTick, tickAgeMs } from '../liveFeed.js';
 
 const CONFIG_FILE = 'ai-trading-config.json';
 const JOURNAL_FILE = 'ai-trading-journal.json';
@@ -1947,14 +1948,54 @@ export async function cancelAllExchangeOrders() {
 // pair the primary feed misses is priced from the TradingView Binance
 // feed (USD domain) — spot pairs converted via the live USD/INR rate,
 // futures used natively (USDT perp ≈ Binance spot). A `priceSource`
-// tag rides along so the UI can show exactly where the tick came from.
+// Fast WS-first helper for getPositionsWithPnl: returns live WebSocket tick
+// price & source only when fresh (< maxAgeMs) and strictly finite > 0.
+const POS_WS_FRESH_MS = 30_000;
+function _wsLiveTick(key, maxAgeMs = POS_WS_FRESH_MS) {
+  if (!key) return null;
+  const t = getTick(key);
+  if (!t || !(Number(t.price) > 0)) return null;
+  if (tickAgeMs(t) > maxAgeMs) return null;
+  return { price: Number(t.price), src: t.source || 'ws' };
+}
+
+// v6.8 / v21.56: WebSocket-FIRST live position valuation + uPnL.
+// Reads fresh WS ticks (`FUT_<BASE>`, `GLOB_<SYM>`, `IN_<BASE>`) from liveFeed
+// BEFORE touching cached REST feeds so OrderConsole / /api/ai/positions/stream
+// updates sub-second with real exchange WS ticks.
 export async function getPositionsWithPnl() {
   const j = loadJournal();
-  const tickers = await fetchCoinDcxTickers().catch(() => []);
+  const openPos = j.positions.filter(p => p.status === 'OPEN');
+
+  const wsFut = new Map();
+  const wsGlob = new Map();
+  const wsCrypto = new Map();
+  const wsIndia = new Map();
+  for (const p of openPos) {
+    if (p.market === 'INDIA') {
+      const sym = String(p.symbol || '').toUpperCase();
+      const hit = sym ? _wsLiveTick(`IN_${sym}`) : null;
+      if (hit) wsIndia.set(sym, hit);
+    } else if (p.market === 'FUTURES') {
+      const base = String(p.pair || p.symbol || '').toUpperCase().replace(/^B-/, '').replace(/_USDT$/, '').replace(/USDT$/, '');
+      const hit = base ? _wsLiveTick(`FUT_${base}`) : null;
+      if (hit) wsFut.set(p.pair || p.symbol, hit);
+    } else if (p.market === 'GLOBALFUTURES') {
+      const sym = String(p.symbol || '').toUpperCase();
+      const hit = sym ? _wsLiveTick(`GLOB_${sym}`) : null;
+      if (hit) wsGlob.set(sym, hit);
+    } else {
+      const base = String(p.symbol || p.pair || '').toUpperCase().replace(/INR$/, '').replace(/^B-/, '').replace(/_USDT$/, '');
+      const hit = base ? _wsLiveTick(`IN_${base}`) : null;
+      if (hit) wsCrypto.set(p.pair || base, hit);
+    }
+  }
+
+  const needSpotRest = openPos.some(p => p.market !== 'INDIA' && p.market !== 'FUTURES' && p.market !== 'GLOBALFUTURES' && !wsCrypto.has(p.pair || p.symbol));
+  const tickers = needSpotRest ? await fetchCoinDcxTickers().catch(() => []) : [];
   const byPair = new Map((Array.isArray(tickers) ? tickers : []).map(t => [t.market, parseFloat(t.last_price)]));
-  // v6.5: India positions are priced from the TV India scanner (same
-  // source the signals use). One batch request for all open symbols.
-  const indiaSyms = [...new Set(j.positions.filter(p => p.market === 'INDIA' && p.status === 'OPEN').map(p => p.symbol))];
+  // v6.5: India positions missing from Angel/IN WS fall back to TV India + Yahoo.
+  const indiaSyms = [...new Set(openPos.filter(p => p.market === 'INDIA' && !wsIndia.has(String(p.symbol || '').toUpperCase())).map(p => p.symbol))];
   const indiaLtp = new Map();
   const indiaSrc = new Map();
   if (indiaSyms.length > 0) {
@@ -1979,39 +2020,39 @@ export async function getPositionsWithPnl() {
       }));
     }
   }
-  // v6.8: futures positions priced from the futures RT feed (USDT domain)
-  const futPairs = [...new Set(j.positions.filter(p => p.market === 'FUTURES' && p.status === 'OPEN').map(p => p.pair))];
+  // v6.8: futures positions (USDT domain) — fetch REST only if any open FUTURES lacks fresh WS,
+  // but still pull USD/INR FX cleanly for INR P&L conversion.
+  const futOpen = openPos.filter(p => p.market === 'FUTURES');
+  const futMissingWs = futOpen.some(p => !wsFut.has(p.pair || p.symbol));
   const futLtp = new Map();
   let futUsdInr = null;
-  if (futPairs.length > 0) {
+  if (futOpen.length > 0) {
     const { fetchFuturesPrices, fetchUsdInr } = await import('./futures.js');
     const [rows, usdInr] = await Promise.all([
-      fetchFuturesPrices().catch(() => []),
+      futMissingWs ? fetchFuturesPrices().catch(() => []) : Promise.resolve([]),
       fetchUsdInr().catch(() => 84),
     ]);
     futUsdInr = usdInr;
     for (const r of (Array.isArray(rows) ? rows : [])) if (r.last > 0) futLtp.set(r.pair, r.last);
   }
-  // v10.4: GLOBAL EQUITY FUTURES positions priced from the desk's own
-  // feed (Yahoo quotes / SPACEX synthetic) — same USD-domain math as
-  // futures, so the LTP + uPnL stream stays live on this desk too.
-  const globalSyms = [...new Set(j.positions.filter(p => p.market === 'GLOBALFUTURES' && p.status === 'OPEN').map(p => p.symbol))];
+  // v10.4: GLOBAL EQUITY FUTURES positions (USD domain)
+  const globOpen = openPos.filter(p => p.market === 'GLOBALFUTURES');
+  const globMissingWs = globOpen.some(p => !wsGlob.has(String(p.symbol || '').toUpperCase()));
   let globalLtp = new Map();
   let globalUsdInr = null;
-  if (globalSyms.length > 0) {
+  if (globOpen.length > 0) {
     const { fetchGlobalLtpMap } = await import('./globalFutures.js');
     const { fetchUsdInr } = await import('./futures.js');
     const [q, fx] = await Promise.all([
-      fetchGlobalLtpMap().catch(() => new Map()),
+      globMissingWs ? fetchGlobalLtpMap().catch(() => new Map()) : Promise.resolve(new Map()),
       fetchUsdInr().catch(() => 84),
     ]);
     globalUsdInr = fx;
     globalLtp = q;
   }
-  // v7.0.1: TV-Binance fallback for CRYPTO spot pairs the CoinDCX
-  // ticker map missed (CF-block) — priced in ₹ via the live USD/INR.
-  const cryptoOpen = j.positions.filter(p => p.status === 'OPEN' && p.market !== 'INDIA' && p.market !== 'FUTURES' && p.market !== 'GLOBALFUTURES');
-  const cryptoMiss = cryptoOpen.filter(p => !byPair.has(p.pair)).map(p => String(p.pair || '').replace(/INR$/, '').replace(/^B-/, '').replace(/_USDT$/, ''));
+  // v7.0.1: TV-Binance fallback for CRYPTO spot pairs missing from both WS & CoinDCX REST
+  const cryptoOpen = openPos.filter(p => p.market !== 'INDIA' && p.market !== 'FUTURES' && p.market !== 'GLOBALFUTURES');
+  const cryptoMiss = cryptoOpen.filter(p => !wsCrypto.has(p.pair || p.symbol) && !byPair.has(p.pair)).map(p => String(p.pair || '').replace(/INR$/, '').replace(/^B-/, '').replace(/_USDT$/, ''));
   const tvUsd = new Map();
   let spotUsdInr = null;
   if (cryptoMiss.length > 0) {
@@ -2024,8 +2065,8 @@ export async function getPositionsWithPnl() {
     spotUsdInr = usdInr;
     for (const [base, row] of Object.entries(rows || {})) if (row?.usdPrice > 0) tvUsd.set(base, row.usdPrice);
   }
-  // v7.0.1: futures fallback bases the RT feed missed → TV-Binance USD
-  const futMiss = j.positions.filter(p => p.status === 'OPEN' && p.market === 'FUTURES' && !futLtp.has(p.pair))
+  // v7.0.1: futures fallback bases missing from both WS & RT feed → TV-Binance USD
+  const futMiss = futOpen.filter(p => !wsFut.has(p.pair || p.symbol) && !futLtp.has(p.pair))
     .map(p => String(p.pair || '').replace(/^B-/, '').replace(/_USDT$/, ''));
   if (futMiss.length > 0 && [...new Set(futMiss)].some(b => !tvUsd.has(b))) {
     const { fetchTVCryptoBatch } = await import('./data.js');
@@ -2051,20 +2092,24 @@ export async function getPositionsWithPnl() {
       let priceSource = null;
       let upnl = null;
       if (p.market === 'INDIA') {
-        ltp = indiaLtp.get(p.symbol) ?? p.entryPrice;
-        priceSource = indiaLtp.has(p.symbol) ? (indiaSrc.get(p.symbol) || 'tv-india') : 'entry-fallback';
+        const ws = wsIndia.get(String(p.symbol || '').toUpperCase());
+        ltp = ws?.price ?? indiaLtp.get(p.symbol) ?? p.entryPrice;
+        priceSource = ws ? ws.src : (indiaLtp.has(p.symbol) ? (indiaSrc.get(p.symbol) || 'tv-india') : 'entry-fallback');
       } else if (p.market === 'FUTURES') {
-        ltp = futLtp.get(p.pair) ?? tvUsdPrice(p.pair) ?? p.entryPrice;
-        priceSource = futLtp.has(p.pair) ? 'futures-rt' : (tvUsdPrice(p.pair) != null ? 'tv-usd-fallback' : 'entry-fallback');
+        const ws = wsFut.get(p.pair || p.symbol);
+        ltp = ws?.price ?? futLtp.get(p.pair) ?? tvUsdPrice(p.pair) ?? p.entryPrice;
+        priceSource = ws ? ws.src : (futLtp.has(p.pair) ? 'futures-rt' : (tvUsdPrice(p.pair) != null ? 'tv-usd-fallback' : 'entry-fallback'));
       } else if (p.market === 'GLOBALFUTURES') {
+        const ws = wsGlob.get(String(p.symbol || '').toUpperCase());
         const q = globalLtp.get(p.symbol);
-        ltp = q?.price ?? p.entryPrice;
+        ltp = ws?.price ?? q?.price ?? p.entryPrice;
         // v10.7: 'coindcx-gf-rt' = the app-parity CoinDCX Global Futures
         // RT feed (live USDC perp LTP); 'yahoo' = fallback spot quote.
-        priceSource = q ? (q.sim ? 'global-sim' : q.source === 'coindcx-usdc' ? 'coindcx-gf-rt' : 'yahoo') : 'entry-fallback';
+        priceSource = ws ? ws.src : (q ? (q.sim ? 'global-sim' : q.source === 'coindcx-usdc' ? 'coindcx-gf-rt' : 'yahoo') : 'entry-fallback');
       } else {
-        ltp = byPair.get(p.pair) ?? tvInrPrice(p.pair) ?? p.entryPrice;
-        priceSource = byPair.has(p.pair) ? 'coindcx' : (tvInrPrice(p.pair) != null ? 'tv-usd-fallback' : 'entry-fallback');
+        const ws = wsCrypto.get(p.pair || p.symbol);
+        ltp = ws?.price ?? byPair.get(p.pair) ?? tvInrPrice(p.pair) ?? p.entryPrice;
+        priceSource = ws ? ws.src : (byPair.has(p.pair) ? 'coindcx' : (tvInrPrice(p.pair) != null ? 'tv-usd-fallback' : 'entry-fallback'));
       }
       const long = p.side === 'LONG';
       // v7.0: positions with booked partial-TP legs show the HONEST

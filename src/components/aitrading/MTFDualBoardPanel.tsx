@@ -37,6 +37,7 @@ import type { MarketKind } from './types';
 // for the next blind 2s poll.
 import { getProxyBase, getSessionToken } from '../../utils/api';
 import { computeSuperSizingPreview } from '../../utils/superSizingPreview';
+import { classifyMtfDomain, computeLiveTradeR, normWatchSymbol, resolveMtfLivePrice } from '../../utils/mtfLivePrices';
 
 interface Props {
   market: MarketKind;
@@ -55,6 +56,8 @@ interface Props {
   onAutoBookChange?: () => void;
   /** Optional real-time WS LTP map synced from CoinDcxTab `useCxLivePrices`. */
   livePrices?: Record<string, { price: number; src?: string; ts?: number }>;
+  /** Optional symbol watchlist reporter so CoinDcxTab shares ONE SSE WS connection instead of opening a second. */
+  onWatchSymbols?: (req: { fut: string[]; glob: string[]; spot: string[]; india: string[] }) => void;
 }
 
 // v21.18.0 USER SPEC: dual-timeframe modes — 5m/1m ultra-fast scalp + 15m/5m intraday + 1h/15m swing
@@ -184,7 +187,7 @@ const LADDER_STYLE: Record<string, string> = {
 };
 const LADDER_ICON: Record<string, string> = { DONE: '✓', ACTIVE: '▶', WAITING: '⏳', PENDING: '·' };
 
-export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDeep, onPaperOpened, onAutoBookChange, canLive = false, walletINR = null, onExecuteLive, livePrices }: Props) {
+export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDeep, onPaperOpened, onAutoBookChange, canLive = false, walletINR = null, onExecuteLive, livePrices, onWatchSymbols }: Props) {
   const [mode, setMode] = useState<TradePlanModeId>(STORED_AUTO_VIEW.mode);
   const [holdMin, setHoldMin] = useState<number>(STORED_AUTO_VIEW.holdMin);
   const [minScore, setMinScore] = useState<number>(STORED_AUTO_VIEW.minScore);
@@ -520,28 +523,71 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     return base;
   }, [deskFilter, sideFilter, rows, autoPoolRows, metalsRows, equitySimRows, universalBoard]);
 
-  // P4 (ultra-fast prices): live SSE ticks update `ssePrices` directly in
-  // React (350ms flush) without triggering redundant full-board rebuild storms.
-  // Full dual-TF board refreshes run on the steady poll + explicit refresh/mode changes.
-  const sseSymKey = useMemo(() => {
-    const syms = (deskFilter === 'METALS' ? metalsRows : deskFilter === 'EQUITY_SIM' ? equitySimRows : [...rows, ...autoPoolRows])
-      .map(r => String(r?.symbol || '').toUpperCase()).filter(Boolean);
-    const core4 = market === 'CRYPTO' ? ['BTC', 'ETH', 'XAU', 'XAG'] : [];
-    const isCore4 = (s: string) => core4.includes(s);
-    const nonCore = [...new Set(syms)].filter(s => !isCore4(s)).slice(0, 24);
-    return [...new Set([...nonCore, ...core4])].sort().join(',');
-  }, [deskFilter, rows, autoPoolRows, metalsRows, equitySimRows, market]);
+  // P4 (ultra-fast prices): live WS/SSE subscription built cleanly across EVERY
+  // MTF section (active monitor, board rows, auto pool, metals, equity sim,
+  // universal, early radar, pulse anchors, full market scan) — shared with
+  // CoinDcxTab via `onWatchSymbols` when present (single SSE socket) or
+  // resilient standalone SSE fallback with 45s silence watchdog + visibility resume.
+  const watchSets = useMemo(() => {
+    const fut = new Set<string>();
+    const glob = new Set<string>();
+    const spot = new Set<string>();
+    const india = new Set<string>();
+    const add = (item: { symbol?: unknown; market?: unknown; execMarket?: unknown; quoteCcy?: unknown; ccy?: unknown } | null | undefined) => {
+      const sym = normWatchSymbol(item?.symbol);
+      if (!sym) return;
+      const dom = classifyMtfDomain(market, item);
+      if (dom === 'glob') glob.add(sym);
+      else if (dom === 'india') india.add(sym);
+      else if (dom === 'spot') spot.add(sym);
+      else fut.add(sym);
+    };
+    if (market === 'CRYPTO') {
+      for (const s of ['BTC', 'ETH', 'XAU', 'XAG']) fut.add(s);
+    }
+    for (const t of (auto?.deepMonitor?.trades || [])) {
+      if (t?.traded !== false) add(t);
+    }
+    for (const r of rows) add(r);
+    for (const r of autoPoolRows) add(r);
+    for (const r of metalsRows) add({ ...r, market: 'FUTURES', quoteCcy: 'USDT' });
+    for (const r of equitySimRows) add({ ...r, market: 'GLOBALFUTURES', quoteCcy: 'USD' });
+    for (const r of (universalBoard?.longs || [])) add(r);
+    for (const r of (universalBoard?.shorts || [])) add(r);
+    for (const e of (board?.earlyRadar || [])) add(e);
+    for (const a of (board?.cryptoPulse?.anchors || [])) add(a);
+    for (const s of scanRows) add(s);
+    return {
+      fut: [...fut].slice(0, 75),
+      glob: [...glob].slice(0, 75),
+      spot: [...spot].slice(0, 75),
+      india: [...india].slice(0, 75),
+    };
+  }, [market, auto?.deepMonitor?.trades, rows, autoPoolRows, metalsRows, equitySimRows, universalBoard, board?.earlyRadar, board?.cryptoPulse?.anchors, scanRows]);
+
+  const watchKey = useMemo(() => (
+    `f:${watchSets.fut.join(',')}|g:${watchSets.glob.join(',')}|s:${watchSets.spot.join(',')}|i:${watchSets.india.join(',')}`
+  ), [watchSets]);
 
   useEffect(() => {
-    if (!sseSymKey && market !== 'INDIA') return; // nothing desk-specific to watch
-    const futSyms = market === 'GLOBALFUTURES' ? '' : sseSymKey;
-    const globSyms = market === 'GLOBALFUTURES' ? sseSymKey : '';
-    const inSyms = market === 'INDIA' ? (sseSymKey || 'RELIANCE,NIFTYBANK') : '';
+    if (!onWatchSymbols) return;
+    onWatchSymbols(watchSets);
+  }, [onWatchSymbols, watchKey, watchSets]);
+
+  useEffect(() => {
+    if (onWatchSymbols) return; // CoinDcxTab owns the multiplexed /api/stream SSE
+    const hasSyms = watchSets.fut.length || watchSets.glob.length || watchSets.spot.length || watchSets.india.length;
+    if (!hasSyms && market !== 'INDIA') return;
+
     const buildUrl = () => {
       const params = new URLSearchParams();
-      if (futSyms) params.set('fut', futSyms);
-      if (globSyms) params.set('glob', globSyms);
-      if (inSyms) params.set('in', inSyms);
+      if (watchSets.fut.length) params.set('fut', watchSets.fut.join(','));
+      if (watchSets.glob.length) params.set('glob', watchSets.glob.join(','));
+      if (watchSets.spot.length) params.set('crypto', watchSets.spot.join(','));
+      const inList = market === 'INDIA'
+        ? (watchSets.india.length ? watchSets.india.join(',') : 'RELIANCE,NIFTYBANK')
+        : watchSets.india.join(',');
+      if (inList) params.set('in', inList);
       const session = getSessionToken();
       if (session) params.set('session', session);
       return `${getProxyBase()}/api/stream?${params.toString()}`;
@@ -549,8 +595,10 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
 
     let es: EventSource | null = null;
     let disposed = false;
-    let backoffMs = 1_500;
+    let backoffMs = 1_000;
     let backoffTimer: ReturnType<typeof setTimeout> | undefined;
+    let hideTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastFrameAt = Date.now();
     const tickBuf: Record<string, number> = {};
     let tickFlushTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -571,14 +619,17 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     };
 
     const ingestEventData = (raw: string) => {
+      lastFrameAt = Date.now();
       try {
         const parsed = JSON.parse(raw) as Record<string, unknown>;
         const applyItem = (keyRaw: string, item: unknown) => {
           if (!item || typeof item !== 'object') return;
           const px = Number((item as Record<string, unknown>).price ?? (item as Record<string, unknown>).ltp);
           if (!(px > 0)) return;
-          const base = keyRaw.includes('_') ? keyRaw.slice(keyRaw.indexOf('_') + 1) : keyRaw;
-          if (base) tickBuf[base.toUpperCase()] = px;
+          const full = keyRaw.toUpperCase();
+          tickBuf[full] = px;
+          const base = normWatchSymbol(full);
+          if (base) tickBuf[base] = px;
         };
         if (parsed?.ticks && typeof parsed.ticks === 'object') {
           for (const [k, v] of Object.entries(parsed.ticks as Record<string, unknown>)) applyItem(k, v);
@@ -586,17 +637,28 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
           applyItem(parsed.symbol, parsed);
         } else if (typeof parsed?.key === 'string') {
           applyItem(parsed.key, parsed);
+        } else if (parsed && typeof parsed === 'object') {
+          // /api/stream snapshot sends a flat { FUT_BTC: {...}, IN_... } map
+          for (const [k, v] of Object.entries(parsed)) {
+            if (k.includes('_') && v && typeof v === 'object') applyItem(k, v);
+          }
         }
         if (Object.keys(tickBuf).length > 0 && !tickFlushTimer) {
-          tickFlushTimer = setTimeout(flushSseTicks, 350);
+          tickFlushTimer = setTimeout(flushSseTicks, 100);
         }
       } catch { /* ignore non-JSON frames */ }
     };
 
+    const closeEs = () => {
+      try { es?.close(); } catch { /* already gone */ }
+      es = null;
+    };
+
     const connect = () => {
-      if (disposed || es) return;
+      if (disposed || es || document.visibilityState === 'hidden') return;
       try {
-        es = new EventSource(buildUrl());
+        lastFrameAt = Date.now();
+        es = new EventSource(buildUrl(), { withCredentials: true });
         const onFrame = (ev?: MessageEvent) => {
           if (ev && typeof ev.data === 'string') ingestEventData(ev.data);
         };
@@ -604,28 +666,56 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
         es.addEventListener('snapshot', onFrame as EventListener);
         es.addEventListener('status', onFrame as EventListener);
         es.onerror = () => {
-          try { es?.close(); } catch { /* already gone */ }
-          es = null;
-          if (disposed) return;
+          closeEs();
+          if (disposed || backoffTimer) return;
           const wait = backoffMs + Math.floor(Math.random() * 200);
           backoffMs = Math.min(5_000, backoffMs * 2);
           backoffTimer = setTimeout(() => { backoffTimer = undefined; connect(); }, wait);
         };
-        es.onopen = () => { backoffMs = 1_500; };
+        es.onopen = () => { backoffMs = 1_000; lastFrameAt = Date.now(); };
       } catch {
         es = null;
       }
     };
-    connect();
 
+    const watchdog = setInterval(() => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      if (!es || Date.now() - lastFrameAt > 45_000) {
+        closeEs();
+        if (backoffTimer) { clearTimeout(backoffTimer); backoffTimer = undefined; }
+        connect();
+      }
+    }, 10_000);
+
+    const onVisibility = () => {
+      if (disposed) return;
+      if (document.visibilityState === 'hidden') {
+        if (hideTimer) clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => {
+          hideTimer = undefined;
+          if (!disposed && document.visibilityState === 'hidden') closeEs();
+        }, 30_000);
+      } else {
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = undefined; }
+        if (!es || Date.now() - lastFrameAt > 20_000) {
+          closeEs();
+          connect();
+        }
+      }
+    };
+
+    connect();
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(watchdog);
       if (backoffTimer) clearTimeout(backoffTimer);
+      if (hideTimer) clearTimeout(hideTimer);
       if (tickFlushTimer) clearTimeout(tickFlushTimer);
-      try { es?.close(); } catch { /* noop */ }
-      es = null;
+      closeEs();
     };
-  }, [sseSymKey, market]);
+  }, [onWatchSymbols, watchKey, watchSets, market]);
 
   const armed = !!auto?.enabled;
   const paperArmed = Boolean(armed && auto?.executionMode === 'paper');
@@ -1854,6 +1944,9 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                 const ccySym = t.ccy === 'INR' ? '₹' : '$';
                 const isPaperRow = String(t.executionMode || '').toUpperCase() === 'PAPER';
                 const isIndiaRow = String(t.market || t.execMarket || '').toUpperCase() === 'INDIA';
+                const liveTradeQuote = resolveMtfLivePrice(livePrices, ssePrices, market, t);
+                const liveTradeLtp = liveTradeQuote?.price ?? t.ltp;
+                const liveCurrentR = computeLiveTradeR(t.side, t.entry, t.initialStopLoss, liveTradeLtp, t.currentR);
                 return (
                   <div key={`${t.symbol}-${i}`} className="rounded-xl bg-black/45 border border-emerald-500/35 p-2.5 text-[10px] font-mono">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1893,8 +1986,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                           {t.stageLabel}
                         </span>
                       </div>
-                      <span className={`font-black ${t.currentR >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
-                        {t.currentR >= 0 ? '+' : ''}{t.currentR}R (Peak +{t.peakR}R)
+                      <span className={`font-black ${liveCurrentR >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                        {liveCurrentR >= 0 ? '+' : ''}{liveCurrentR}R (Peak +{Math.max(Number(t.peakR) || 0, liveCurrentR)}R)
                       </span>
                     </div>
                     <div className="mt-1.5 grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[9px]">
@@ -1903,8 +1996,11 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                         <div className="font-bold text-slate-200">{ccySym}{fmt(t.entry)}</div>
                       </div>
                       <div className="bg-slate-900/70 rounded px-1.5 py-1">
-                        <div className="text-slate-500">LIVE LTP</div>
-                        <div className="font-bold text-white">{ccySym}{fmt(t.ltp)}</div>
+                        <div className="text-slate-500 flex items-center gap-1">
+                          <span>LIVE LTP</span>
+                          {liveTradeQuote && <span className="text-[8px] text-emerald-400 font-black">⚡WS</span>}
+                        </div>
+                        <div className="font-bold text-white">{ccySym}{fmt(liveTradeLtp)}</div>
                       </div>
                       <div className="bg-slate-900/70 rounded px-1.5 py-1">
                         <div className="text-amber-400/80">AUTO-TRAIL SL</div>
@@ -2015,6 +2111,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
               const isLong = e.side === 'LONG';
               const eIsUsd = e.quoteCcy === 'USDT' || e.quoteCcy === 'USD';
               const eCcy = eIsUsd ? '$' : '₹';
+              const eLive = resolveMtfLivePrice(livePrices, ssePrices, market, e);
               return (
                 <div key={`early-${e.symbol}`} data-testid={`mtf-early-${e.symbol}`}
                   className="rounded-lg border border-amber-500/25 bg-black/30 px-2 py-1.5">
@@ -2029,6 +2126,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                     <span className="ml-auto text-[9px] font-mono text-slate-400">{e.superScore ?? '—'} {e.tier ?? ''}</span>
                   </div>
                   <div className="mt-0.5 flex items-center gap-2 flex-wrap text-[9px] font-mono">
+                    {eLive != null && <span className="text-white font-bold">LTP {eCcy}{fmt(eLive.price)} <span className="text-emerald-400">⚡</span></span>}
                     {e.entry != null && <span className="text-slate-300">E {eCcy}{fmt(e.entry)}</span>}
                     {e.triggerLevel != null && <span className="text-cyan-300">trigger {eCcy}{fmt(e.triggerLevel)}</span>}
                     {e.t1 != null && <span className="text-emerald-300">T1 {eCcy}{fmt(e.t1)}</span>}
@@ -2081,7 +2179,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
           {board.cryptoPulse.anchors.length > 0 && (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
               {board.cryptoPulse.anchors.map(a => {
-                const liveAnchorPx = livePrices?.[a.symbol]?.price ?? ssePrices[a.symbol] ?? a.ltp;
+                const liveAnchorQuote = resolveMtfLivePrice(livePrices, ssePrices, market, a);
+                const liveAnchorPx = liveAnchorQuote?.price ?? a.ltp;
                 const liveVsSt = liveAnchorPx != null && a.stTrigLine != null
                   ? (liveAnchorPx >= a.stTrigLine ? 'BULL' : 'BEAR')
                   : null;
@@ -2100,6 +2199,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       <span className="text-[11px] font-black text-white">{a.symbol}</span>
                       <span className="text-[10px] font-mono font-bold text-slate-200">
                         {liveAnchorPx != null ? `$${fmt(liveAnchorPx)}` : '—'}
+                        {liveAnchorQuote && <span className="ml-0.5 text-[8px] text-emerald-400">⚡</span>}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-1 text-[9px] font-mono font-black">
@@ -2383,13 +2483,19 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       {r.dualAligned && <span className="px-1.5 py-0.5 rounded-md text-[9px] font-black bg-cyan-500/15 text-cyan-300 border border-cyan-500/40" title="context + trigger + side teeno aligned">DUAL ✓</span>}
                       {r.tripleAligned && <span className="px-1.5 py-0.5 rounded-md text-[9px] font-black bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/40" title="1d+4h extended bias bhi aligned">TRIPLE ✓</span>}
                     </div>
+                    {(() => {
+                      const rowLive = resolveMtfLivePrice(livePrices, ssePrices, market, r);
+                      const rowPx = rowLive?.price ?? r.ltp ?? p?.entry;
+                      return (
                     <div className="mt-0.5 text-[9px] text-slate-500 font-mono">
-                      {r.label} · hold {r.holdMin}m · {isRowUsd ? `$ ${fmt(livePrices?.[r.symbol]?.price ?? ssePrices[r.symbol] ?? r.ltp ?? p?.entry)} ${r.quoteCcy}` : `₹ ${fmt(r.ltp ?? p?.entry)}`}
-                      {(livePrices?.[r.symbol]?.price || ssePrices[r.symbol]) && <span className="text-emerald-400 font-bold"> ⚡LIVE</span>}
+                      {r.label} · hold {r.holdMin}m · {isRowUsd ? `$ ${fmt(rowPx)} ${r.quoteCcy}` : `₹ ${fmt(rowPx)}`}
+                      {rowLive && <span className="text-emerald-400 font-bold"> ⚡LIVE</span>}
                       {r.ltpInr != null && <span className="text-slate-600"> (≈ ₹{fmt(r.ltpInr, 0)})</span>}
                       {r.signals?.board?.aiScore != null && <span> · main AI {r.signals.board.side ? `${r.signals.board.side} ` : ''}{r.signals.board.aiScore}{r.signals.board.aiTier ? ` ${r.signals.board.aiTier}` : ''}</span>}
                       {r.signals?.mtf6?.agreementPct != null && <span> · MTF6 {r.signals.mtf6.agreementPct}%</span>}
                     </div>
+                      );
+                    })()}
                   </div>
                   <div className="text-right shrink-0">
                     {/* v21.26.3 HEADLINE = MAIN AI SCORE (DEEP ENTROPY PARITY).
@@ -2436,7 +2542,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                 {/* Real-Time Bullish vs Bearish Multi-Indicator Trend-Follow Strip */}
                 {r.trendFollow?.available && (() => {
                   const tf = r.trendFollow;
-                  const liveSpot = livePrices?.[r.symbol]?.price ?? ssePrices[r.symbol] ?? r.ltp ?? p?.entry ?? null;
+                  const liveSpot = resolveMtfLivePrice(livePrices, ssePrices, market, r)?.price ?? r.ltp ?? p?.entry ?? null;
                   const stLine = tf.levels?.stTrigLine ?? null;
                   const vwLine = tf.levels?.vwapLine ?? null;
                   const tickVsSt = liveSpot != null && stLine != null ? (liveSpot >= stLine ? 'BULL' : 'BEAR') : null;
@@ -2812,7 +2918,16 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                     )}
                   </div>
                   <div className="mt-0.5 flex items-center justify-between gap-1 text-[8px] font-mono text-slate-500">
-                    <span>{s.ltp != null ? `${sCcy}${fmt(s.ltp)}` : '—'}</span>
+                    {(() => {
+                      const sLive = resolveMtfLivePrice(livePrices, ssePrices, market, s);
+                      const sPx = sLive?.price ?? s.ltp;
+                      return (
+                        <span>
+                          {sPx != null ? `${sCcy}${fmt(sPx)}` : '—'}
+                          {sLive && <span className="ml-0.5 text-emerald-400">⚡</span>}
+                        </span>
+                      );
+                    })()}
                     <span>
                       {s.trendFollowConflict
                         ? '⛔ CONFLICT'

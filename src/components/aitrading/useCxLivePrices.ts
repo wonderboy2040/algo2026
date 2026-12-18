@@ -158,10 +158,9 @@ function toWsHealth(raw: Record<string, unknown> | null | undefined): CxWsHealth
   };
 }
 
-// v21.44.0: 800ms → 150ms. CoinDCX perps tail ~1.5 updates/sec/symbol, so
-// this paints every genuine tick within ~150ms without a per-tick render.
-const FLUSH_MS = 150;
-const MAX_SYMS_PER_DOMAIN = 40; // parseSyms server-cap is 60; stay polite
+// v21.58.0: 150ms → 100ms (10Hz true real-time tick paint without per-tick thrash).
+const FLUSH_MS = 100;
+const MAX_SYMS_PER_DOMAIN = 80; // parseSyms server-cap is 80; stay polite
 const HIDDEN_PARK_MS = 30_000;  // v13.2 B2: hidden ≥30s → close the socket
 const BACKOFF_MIN_MS = 1_000;   // v13.2 B4: 1s → 2s → 4s → …
 const BACKOFF_MAX_MS = 5_000;   // v18.6.3: … capped at 5s (was 30s) — never-stop
@@ -364,7 +363,7 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
     const connect = () => {
       if (disposed || es) return;
       try {
-        es = new EventSource(buildUrl());
+        es = new EventSource(buildUrl(), { withCredentials: true });
         attach(es);
       } catch {
         setStatus('down');

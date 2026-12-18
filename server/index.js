@@ -1330,13 +1330,13 @@ app.get('/api/forex', async (_req, res) => {
 // ------------------------------------------------------------
 function parseSyms(v) {
   // v7.0.2 SECURITY: validate the symbol charset — /api/stream is a PUBLIC
-  // endpoint and anonymous visitors could previously subscribe up to 180
+  // endpoint and anonymous visitors could previously subscribe too many
   // ARBITRARY strings per connection (upstream amplification / 429 bans).
   return String(v || '').split(',')
     .map(s => s.trim().toUpperCase())
     .filter(Boolean)
     .filter(s => /^[A-Z0-9._-]{1,20}$/.test(s))
-    .slice(0, 60);
+    .slice(0, 80);
 }
 
 // v7.0.2 SECURITY + v18.6.3 REALTIME: cap concurrent SSE connections per

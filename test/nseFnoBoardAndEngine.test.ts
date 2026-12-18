@@ -344,6 +344,20 @@ describe('v21.53 NSE F&O — Market-Lab SMC + Strong Trade Board scoring', () =>
     );
     expect(capped.strongBoardQualified).toBe(false);
     expect(capped.fusedScore).toBeLessThanOrEqual(74);
+
+    // Dual-trend alignment guard: if 5m SuperTrend flips opposite against CE even when neutral overall, never qualify STRONG TRADE
+    const flipped5mMl = {
+      ...bullMl,
+      dir: 0,
+      trendFollow: { ...(bullMl.trendFollow || {}), dir: 0, isChop: false },
+      indicators: {
+        ...(bullMl.indicators || {}),
+        superTrend5m: { ...(bullMl.indicators?.superTrend5m || {}), dir: -1 },
+      },
+    };
+    const flipped = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, flipped5mMl, { sessionOpen: true, istMin: 615 });
+    expect(flipped.gates.dualTrendAligned).toBe(false);
+    expect(flipped.strongBoardQualified).toBe(false);
   });
 });
 

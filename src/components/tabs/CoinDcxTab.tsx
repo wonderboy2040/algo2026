@@ -337,22 +337,38 @@ export default memo(function CoinDcxTab() {
   // perp; signals board par market 'FUTURES' carry karte hain).
   const [paperDeskTick, setPaperDeskTick] = useState(0);
   const [paperOpenTrades, setPaperOpenTrades] = useState<PaperTrade[]>([]);
+  const [mtfWatch, setMtfWatch] = useState<{ fut: string[]; glob: string[]; spot: string[] }>({
+    fut: [], glob: [], spot: [],
+  });
+  const handleMtfWatchSymbols = useCallback((req: { fut: string[]; glob: string[]; spot: string[]; india: string[] }) => {
+    setMtfWatch({
+      fut: Array.isArray(req?.fut) ? req.fut : [],
+      glob: Array.isArray(req?.glob) ? req.glob : [],
+      spot: Array.isArray(req?.spot) ? req.spot : [],
+    });
+  }, []);
   const openWatchSets = useMemo(() => {
     const fut: string[] = [];
     const glob: string[] = [];
     const spot: string[] = [];
     for (const t of paperOpenTrades) {
-      const sym = String(t?.symbol || '').trim().toUpperCase();
+      const sym = String(t?.symbol || '').trim().toUpperCase().replace(/^B-/, '').replace(/_(USDT|USDC)$/, '');
       if (!sym) continue;
       if (t.market === 'GLOBALFUTURES') glob.push(sym);
-      else if (t.market === 'CRYPTO') spot.push(sym);
+      else if (t.market === 'CRYPTO') spot.push(sym.length > 4 && sym.endsWith('INR') ? sym.slice(0, -3) : sym);
       else if (t.market !== 'INDIA') fut.push(sym);
     }
     for (const p of (positions || [])) {
       const raw = String((p as unknown as { pair?: string; symbol?: string })?.pair || (p as unknown as { symbol?: string })?.symbol || '').trim().toUpperCase();
       if (!raw) continue;
-      if (raw.endsWith('_USDC')) glob.push(raw.replace(/^B-/, '').replace(/_USDC$/, ''));
-      else fut.push(raw.replace(/^B-/, '').replace(/_USDT$/, '').replace(/USDT$/, ''));
+      const mkt = String((p as unknown as { market?: string })?.market || '').toUpperCase();
+      if (mkt === 'GLOBALFUTURES' || raw.endsWith('_USDC')) {
+        glob.push(raw.replace(/^B-/, '').replace(/_USDC$/, ''));
+      } else if (mkt === 'CRYPTO' || (raw.length > 4 && raw.endsWith('INR'))) {
+        spot.push(raw.replace(/^B-/, '').replace(/INR$/, ''));
+      } else if (mkt !== 'INDIA') {
+        fut.push(raw.replace(/^B-/, '').replace(/_USDT$/, '').replace(/USDT$/, ''));
+      }
     }
     return {
       fut: [...new Set(fut)].filter(Boolean),
@@ -361,18 +377,21 @@ export default memo(function CoinDcxTab() {
     };
   }, [paperOpenTrades, positions]);
   const metalsSyms = useMemo(() => (metals?.signals || []).map(s => s.symbol), [metals]);
-  // Put open Paper + Live trade symbols FIRST so MAX_SYMS_PER_DOMAIN (40) never drops an open trade.
+  // Put open Paper + Live + active MTF board symbols FIRST so MAX_SYMS_PER_DOMAIN (80) covers every screen widget.
   const futWatch = useMemo(
-    () => [...new Set([...openWatchSets.fut, 'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB', 'AVAX', 'LINK', 'SUI', 'XAU', 'XAG', ...futSyms, ...metalsSyms])],
-    [openWatchSets.fut, futSyms, metalsSyms],
+    () => [...new Set([...openWatchSets.fut, 'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB', 'AVAX', 'LINK', 'SUI', 'XAU', 'XAG', ...mtfWatch.fut, ...futSyms, ...metalsSyms])],
+    [openWatchSets.fut, mtfWatch.fut, futSyms, metalsSyms],
   );
   const globWatch = useMemo(
-    () => (openWatchSets.glob.length > 0 ? [...new Set([...openWatchSets.glob, ...globSyms])] : globSyms),
-    [openWatchSets.glob, globSyms],
+    () => [...new Set([...openWatchSets.glob, ...mtfWatch.glob, ...globSyms])],
+    [openWatchSets.glob, mtfWatch.glob, globSyms],
   );
   const spotWatch = useMemo(
-    () => (openWatchSets.spot.length > 0 ? openWatchSets.spot : NO_SPOT_SYMS),
-    [openWatchSets.spot],
+    () => {
+      const merged = [...new Set([...openWatchSets.spot, ...mtfWatch.spot])];
+      return merged.length > 0 ? merged : NO_SPOT_SYMS;
+    },
+    [openWatchSets.spot, mtfWatch.spot],
   );
   const cxLive = useCxLivePrices(true, spotWatch, futWatch, globWatch);
   const liveFor = cxLive.forSignal;
@@ -386,12 +405,17 @@ export default memo(function CoinDcxTab() {
       if (!sym) continue;
       const q = { price: Number(t.price), src: t.src, ts: t.time };
       if (ns === 'FUT') {
+        m[`FUT_${sym}`] = q;
         m[`FUTURES|${sym}`] = q;
+        m[`FUTURES|B-${sym}_USDT`] = q;
+        m[`B-${sym}_USDT`] = q;
         m[sym] = q;
       } else if (ns === 'GLOB') {
+        m[`GLOB_${sym}`] = q;
         m[`GLOBALFUTURES|${sym}`] = q;
         if (!m[sym]) m[sym] = q;
       } else if (ns === 'IN') {
+        m[`IN_${sym}`] = q;
         m[`CRYPTO|${sym}`] = q;
         m[`INDIA|${sym}`] = q;
         if (!m[sym]) m[sym] = q;
@@ -735,6 +759,7 @@ export default memo(function CoinDcxTab() {
             canLive={desk === 'GLOBAL' ? false : canLive}
             walletINR={(state as unknown as { wallet?: { equityINR?: number } })?.wallet?.equityINR ?? state?.config?.maxOrderINR ?? null}
             livePrices={paperLivePrices}
+            onWatchSymbols={handleMtfWatchSymbols}
             onPaperOpened={() => { void refreshPositions(); setPaperDeskTick(x => x + 1); }}
             onAutoBookChange={() => setPaperDeskTick(x => x + 1)}
             onExecuteLive={(row, lev) => {
@@ -758,7 +783,7 @@ export default memo(function CoinDcxTab() {
 
       {/* ============ 01r · REALTIME SIGNAL RECHECK (v21.26.3 WS ticks + 30s watchdog) ============ */}
       <div id="cx-recheck" className="mt-4">
-        <SignalRecheckPanel />
+        <SignalRecheckPanel livePrices={paperLivePrices} />
       </div>
 
       {/* ============ 01q · LUXALGO QUANT & MCP LAB (v21.55) ============ */}

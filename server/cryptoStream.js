@@ -516,6 +516,8 @@ setSpotWsOnPrice((market, price, exchangeTime) => {
 // ---------------------------------------------------------------
 let _binanceWs = null;
 let _binanceStreams = '';          // current stream list (for set-change detect)
+let _binanceAggWs = null;          // v21.58: optional real-time @aggTrade companion (prod only)
+let _binanceAggStreams = '';
 let _binanceReconnectTimer = null;
 let _binanceResubTimer = null;
 let _binanceFailStreak = 0;
@@ -530,21 +532,33 @@ function _binanceTargetStreams() {
   return bases.map(b => `${b.toLowerCase()}usdt@ticker`).join('/');
 }
 
+function _binanceTargetAggStreams() {
+  const bases = [..._subscribed].slice(0, BINANCE_MAX_STREAMS);
+  return bases.map(b => `${b.toLowerCase()}usdt@aggTrade`).join('/');
+}
+
 function _ensureBinanceWs() {
   if (_activeClients === 0 || _subscribed.size === 0) return;
   if (Date.now() < _binanceDisabledUntil) return;
   const streams = _binanceTargetStreams();
   if (!streams) return;
-  if (_binanceWs && _binanceWs.readyState === WebSocket.OPEN && streams === _binanceStreams) return;
-
-  if (_binanceWs) { // v10.13 (L3): dead second clause removed — the old
-    // `|| (_binanceWs && _binanceWs.readyState === WebSocket.CONNECTING)`
-    // could never add anything once the first term was true.
-    // Universe changed — debounce a swap to a fresh combined stream.
-    if (streams !== _binanceStreams) _scheduleBinanceResub();
-    return;
+  if (!_binanceWs) {
+    _openBinanceWs(streams);
+  } else if (streams !== _binanceStreams) {
+    _scheduleBinanceResub();
   }
-  _openBinanceWs(streams);
+
+  if (!_binanceWsFactory) {
+    const aggStreams = _binanceTargetAggStreams();
+    if (aggStreams && (!_binanceAggWs || (_binanceAggWs.readyState === WebSocket.OPEN && aggStreams !== _binanceAggStreams))) {
+      if (_binanceAggWs) {
+        try { _binanceAggWs.close(); } catch { /* noop */ }
+        _binanceAggWs = null;
+        _binanceAggStreams = '';
+      }
+      _openBinanceAggWs(aggStreams);
+    }
+  }
 }
 
 function _scheduleBinanceResub() {
@@ -558,6 +572,42 @@ function _scheduleBinanceResub() {
     _openBinanceWs(streams);
   }, BINANCE_RESUB_DEBOUNCE_MS);
   if (typeof _binanceResubTimer.unref === 'function') _binanceResubTimer.unref();
+}
+
+function _openBinanceAggWs(streams) {
+  try {
+    const ws = new WebSocket(BINANCE_WS_BASE + streams);
+    _binanceAggWs = ws;
+    _binanceAggStreams = streams;
+    let lastMsgAt = Date.now();
+    const probe = setInterval(() => {
+      if (_binanceAggWs !== ws) { clearInterval(probe); return; }
+      if (ws.readyState === WebSocket.OPEN && Date.now() - lastMsgAt > BINANCE_SILENT_KILL_MS) {
+        try { ws.terminate ? ws.terminate() : ws.close(); } catch { /* noop */ }
+      }
+    }, BINANCE_SILENT_PROBE_MS);
+    if (typeof probe.unref === 'function') probe.unref();
+    ws.on('message', (raw) => {
+      if (_binanceAggWs !== ws) return;
+      if (raw && raw.length > BINANCE_MAX_FRAME_BYTES) return;
+      lastMsgAt = Date.now();
+      let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
+      const d = msg?.data;
+      const stream = String(msg?.stream || '');
+      if (!d || !stream) return;
+      const base = stream.split('usdt@')[0]?.toUpperCase();
+      const usdt = parseFloat(d.p);
+      if (!base || !(usdt > 0)) return;
+      _binanceLast.set(base, { price: usdt, at: Date.now() });
+      _projectTick(base, usdt);
+    });
+    const cleanup = () => {
+      clearInterval(probe);
+      if (_binanceAggWs === ws) { _binanceAggWs = null; _binanceAggStreams = ''; }
+    };
+    ws.on('close', cleanup);
+    ws.on('error', () => { cleanup(); try { ws.close(); } catch { /* noop */ } });
+  } catch { /* companion degrades cleanly */ }
 }
 
 function _openBinanceWs(streams) {
@@ -669,21 +719,23 @@ function _closeBinanceWs(reason) {
   if (_reasonLog) _reasonLog('binance-ws closed: ' + reason);
   if (_binanceReconnectTimer) { clearTimeout(_binanceReconnectTimer); _binanceReconnectTimer = null; }
   if (_binanceResubTimer) { clearTimeout(_binanceResubTimer); _binanceResubTimer = null; }
-  if (_binanceWs) {
-    const ws = _binanceWs;
-    _binanceWs = null;
+  for (const sock of [_binanceWs, _binanceAggWs]) {
+    if (!sock) continue;
     try {
-      ws.removeAllListeners();
-      ws.on('error', () => {}); // swallow close-before-connected nextTick error
-      if (ws.readyState === WebSocket.CONNECTING) {
-        if (typeof ws.terminate === 'function') ws.terminate();
-        else ws.close();
+      sock.removeAllListeners();
+      sock.on('error', () => {}); // swallow close-before-connected nextTick error
+      if (sock.readyState === WebSocket.CONNECTING) {
+        if (typeof sock.terminate === 'function') sock.terminate();
+        else sock.close();
       } else {
-        ws.close();
+        sock.close();
       }
     } catch { /* noop */ }
   }
+  _binanceWs = null;
+  _binanceAggWs = null;
   _binanceStreams = '';
+  _binanceAggStreams = '';
 }
 
 /** Project a Binance USDT tick into INR using the live anchor ratio.

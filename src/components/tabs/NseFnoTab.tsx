@@ -63,19 +63,37 @@ function timeAgo(ts: number | null | undefined): string {
   return fmtAge(Math.max(0, Date.now() - ts));
 }
 
+type LiveTickEntry = AngelLiveTick & { clientReceivedAt?: number };
+
 function lookupContractTick(
-  ticks: Record<string, AngelLiveTick>,
+  ticks: Record<string, LiveTickEntry>,
   c: { symbol?: string; underlying?: string; expiry?: string; strike?: number; type?: string; optType?: string; tradingSymbol?: string | null },
-): AngelLiveTick | null {
+): LiveTickEntry | null {
   if (c.tradingSymbol) {
-    const bySym = ticks[`OPT:${c.tradingSymbol.toUpperCase()}`];
+    const symUp = c.tradingSymbol.toUpperCase();
+    const bySym = ticks[`OPT:${symUp}`] || ticks[symUp];
     if (bySym) return bySym;
   }
   const u = (c.underlying || c.symbol || '').toUpperCase();
   const ot = (c.optType || c.type || '').toUpperCase();
-  if (u && c.expiry && c.strike && ot) {
-    const tup = `${u}|${c.expiry}|${Math.round(c.strike)}|${ot}`;
+  const str = Math.round(Number(c.strike) || 0);
+  if (u && c.expiry && str > 0 && ot) {
+    const tup = `${u}|${c.expiry}|${str}|${ot}`;
     if (ticks[tup]) return ticks[tup];
+  }
+  if (u && str > 0 && (ot === 'CE' || ot === 'PE')) {
+    let best: LiveTickEntry | null = null;
+    for (const v of Object.values(ticks)) {
+      if (!v || !(v.ltp > 0)) continue;
+      if (String(v.underlying || '').toUpperCase() !== u) continue;
+      if (String(v.optType || '').toUpperCase() !== ot) continue;
+      if (Math.round(Number(v.strike) || 0) !== str) continue;
+      if (c.expiry && v.expiry && v.expiry !== c.expiry) continue;
+      const vAt = v.clientReceivedAt || Number(v.receivedAt) || 0;
+      const bAt = best ? (best.clientReceivedAt || Number(best.receivedAt) || 0) : -1;
+      if (!best || vAt > bAt) best = v;
+    }
+    if (best) return best;
   }
   return null;
 }
@@ -101,7 +119,7 @@ const IndexStructureCard = memo(function IndexStructureCard({
   liveSpotTick,
 }: {
   idx: NseFnoIndexSummary;
-  liveSpotTick: AngelLiveTick | null;
+  liveSpotTick: LiveTickEntry | null;
 }) {
   const ml = idx.marketLab;
   const tf = ml?.trendFollow;
@@ -319,6 +337,7 @@ const IndexStructureCard = memo(function IndexStructureCard({
 const StrongTradeCard = memo(function StrongTradeCard({
   card,
   liveTick,
+  liveSpotTick,
   lots,
   angelConnected,
   armedLive,
@@ -326,7 +345,8 @@ const StrongTradeCard = memo(function StrongTradeCard({
   onExecute,
 }: {
   card: NseFnoBoardCandidate;
-  liveTick: AngelLiveTick | null;
+  liveTick: LiveTickEntry | null;
+  liveSpotTick?: LiveTickEntry | null;
   lots: number;
   angelConnected: boolean;
   armedLive: boolean;
@@ -334,6 +354,12 @@ const StrongTradeCard = memo(function StrongTradeCard({
   onExecute: (card: NseFnoBoardCandidate, mode: 'paper' | 'live') => void;
 }) {
   const isCe = card.type === 'CE';
+  const liveSpot = liveSpotTick?.ltp && liveSpotTick.ltp > 0 ? liveSpotTick.ltp : null;
+  const spotSl = Number(card.indexLevels?.stopLoss || 0);
+  const liveSpotSlBroken = Boolean(
+    liveSpot != null && spotSl > 0 && ((isCe && liveSpot <= spotSl) || (!isCe && liveSpot >= spotSl)),
+  );
+  const spotInvalidated = Boolean(card.spotInvalidated || liveSpotSlBroken);
   const tierColor = card.tier === 'ELITE'
     ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
     : card.tier === 'STRONG'
@@ -342,13 +368,37 @@ const StrongTradeCard = memo(function StrongTradeCard({
         ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
         : 'bg-slate-700/40 text-slate-300 border-white/10';
 
-  const liveLtp = liveTick?.ltp && liveTick.ltp > 0 ? liveTick.ltp : (card.ltp ?? card.entry);
-  const isWsLive = !!(liveTick && liveTick.ltp > 0) || card.tickSource === 'angel-ws';
+  // Judge WS tick freshness using browser ingest timestamp first (immune to host/clock skew),
+  // retaining WS prices up to 60s on quiet strikes rather than downgrading to older REST snapshots.
+  const tickAgeMs = liveTick?.clientReceivedAt
+    ? Math.max(0, Date.now() - liveTick.clientReceivedAt)
+    : liveTick?.receivedAt
+      ? Math.max(0, Date.now() - Number(liveTick.receivedAt))
+      : null;
+  const tickFresh = !!(liveTick && liveTick.ltp > 0 && tickAgeMs != null && tickAgeMs <= 60_000);
+  const liveLtp = tickFresh ? liveTick!.ltp : (card.ltp ?? card.entry);
+  const isWsLive = tickFresh;
+  const staleTickSec = tickAgeMs != null && tickAgeMs > 20_000 ? Math.round(tickAgeMs / 1000) : null;
   const qty = lots * (card.lotSize || 1);
-  const totalCost = Math.round(card.entry * qty);
-  const t1 = card.exitPlan?.t1 ?? Math.round((card.entry + (card.target - card.entry) * 0.5) * 100) / 100;
-  const totalReward = Math.round((card.target - card.entry) * qty);
-  const totalRisk = Math.round((card.entry - card.stopLoss) * qty);
+  const baseEntry = Number(card.entry) || liveLtp;
+  const useLiveLv = isWsLive && baseEntry > 0 && Math.abs(liveLtp - baseEntry) >= 0.05;
+  const r05 = (n: number) => Math.max(0.05, Math.round(n * 20) / 20);
+  const scale = useLiveLv ? (liveLtp / baseEntry) : 1;
+  const dispEntry = useLiveLv ? r05(liveLtp) : card.entry;
+  const dispSl = useLiveLv && card.stopLoss > 0
+    ? r05(Math.min(dispEntry - 0.5, card.stopLoss * scale))
+    : card.stopLoss;
+  const baseT1 = card.exitPlan?.t1 ?? Math.round((card.entry + (card.target - card.entry) * 0.5) * 100) / 100;
+  const dispT1 = useLiveLv && baseT1 > baseEntry
+    ? r05(dispEntry + (baseT1 - baseEntry) * scale)
+    : baseT1;
+  const dispT2 = useLiveLv && card.target > baseEntry
+    ? r05(dispEntry + (card.target - baseEntry) * scale)
+    : card.target;
+  const totalCost = Math.round(dispEntry * qty);
+  const totalReward = Math.round((dispT2 - dispEntry) * qty);
+  const totalRisk = Math.round((dispEntry - dispSl) * qty);
+  const liveRr = (dispEntry - dispSl) > 0 ? Math.round(((dispT2 - dispEntry) / (dispEntry - dispSl)) * 100) / 100 : card.rr;
   const paperBusy = busyKey === `paper:${card.name}`;
   const liveBusy = busyKey === `live:${card.name}`;
 
@@ -373,9 +423,17 @@ const StrongTradeCard = memo(function StrongTradeCard({
             <span className={`px-2 py-0.5 rounded-md text-[10px] font-black font-mono border ${tierColor}`}>
               {card.tier} · {card.fusedScore}
             </span>
-            {card.strongBoardQualified && (
+            {card.strongBoardQualified && !spotInvalidated && (
               <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                 STRONG TRADE
+              </span>
+            )}
+            {spotInvalidated && (
+              <span
+                className="px-2 py-0.5 rounded-md text-[10px] font-black bg-red-500/20 text-red-300 border border-red-500/40"
+                title={card.spotInvalidationReason || `Live ${card.symbol} spot breached SL ${spotSl}`}
+              >
+                ⚠ LIVE SPOT REVERSED
               </span>
             )}
             {card.origin === 'trend-follow' && (
@@ -385,7 +443,7 @@ const StrongTradeCard = memo(function StrongTradeCard({
             )}
           </div>
           <div className="text-[11px] font-mono text-slate-400 mt-1 flex items-center gap-3 flex-wrap">
-            <span>{card.angelExchange || (card.symbol === 'SENSEX' ? 'BFO' : 'NFO')}{card.tradingSymbol ? ` (${card.tradingSymbol})` : ''}</span>
+            <span>{card.angelExchange || (card.symbol === 'SENSEX' ? 'BFO' : 'NFO')}{card.tradingSymbol || liveTick?.tradingSymbol ? ` (${card.tradingSymbol || liveTick?.tradingSymbol})` : ''}</span>
             <span>StrikeBias: <b className="text-slate-200">{card.strikeBias || 'ATM'}</b></span>
             <span>Expiry: <b className={card.dte === 0 ? 'text-amber-300' : 'text-slate-200'}>{card.expiryLabel || card.expiry} ({card.dte === 0 ? 'EXPIRY DAY' : `${card.dte} DTE`})</b></span>
             {card.pop != null && <span>POP <b className="text-cyan-300">{card.pop}%</b></span>}
@@ -395,7 +453,12 @@ const StrongTradeCard = memo(function StrongTradeCard({
         </div>
         <div className="text-right font-mono">
           <div className="text-[10px] text-slate-500 flex items-center justify-end gap-1">
-            {isWsLive && <span className="text-emerald-400 font-black">⚡ ANGEL TICK</span>}
+            {isWsLive && (
+              <span className="text-emerald-400 font-black">
+                {liveTick?.source === 'angel-ltp' ? '⚡ ANGEL LTP' : '⚡ ANGEL TICK'}
+              </span>
+            )}
+            {staleTickSec != null && <span className="text-amber-400/80">quiet {staleTickSec}s</span>}
             <span>LIVE LTP</span>
           </div>
           <div className={`text-base font-black ${isWsLive ? 'text-emerald-300' : 'text-white'}`}>{fmtInr(liveLtp)}</div>
@@ -405,19 +468,19 @@ const StrongTradeCard = memo(function StrongTradeCard({
       <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs font-mono">
         <div className="bg-black/30 rounded-xl px-2.5 py-2">
           <div className="text-[9px] text-slate-500">ENTRY (BUY)</div>
-          <div className="font-black text-cyan-300">{fmtInr(card.entry)}</div>
+          <div className="font-black text-cyan-300">{fmtInr(dispEntry)}</div>
         </div>
         <div className="bg-black/30 rounded-xl px-2.5 py-2">
           <div className="text-[9px] text-slate-500">STOP LOSS</div>
-          <div className="font-black text-red-400">{fmtInr(card.stopLoss)}</div>
+          <div className="font-black text-red-400">{fmtInr(dispSl)}</div>
         </div>
         <div className="bg-black/30 rounded-xl px-2.5 py-2">
           <div className="text-[9px] text-slate-500">T1 (50% + BE)</div>
-          <div className="font-black text-emerald-300">{fmtInr(t1)}</div>
+          <div className="font-black text-emerald-300">{fmtInr(dispT1)}</div>
         </div>
         <div className="bg-black/30 rounded-xl px-2.5 py-2">
           <div className="text-[9px] text-slate-500">TARGET 2</div>
-          <div className="font-black text-emerald-400">{fmtInr(card.target)}</div>
+          <div className="font-black text-emerald-400">{fmtInr(dispT2)}</div>
         </div>
         <div className="bg-black/30 rounded-xl px-2.5 py-2">
           <div className="text-[9px] text-slate-500">CAPITAL ({lots}×{card.lotSize})</div>
@@ -425,13 +488,13 @@ const StrongTradeCard = memo(function StrongTradeCard({
         </div>
         <div className="bg-black/30 rounded-xl px-2.5 py-2">
           <div className="text-[9px] text-slate-500">R:R / RISK</div>
-          <div className="font-black text-amber-300">1:{card.rr ?? '—'} · -{fmtInr(totalRisk, 0)} / +{fmtInr(totalReward, 0)}</div>
+          <div className="font-black text-amber-300">1:{liveRr ?? '—'} · -{fmtInr(totalRisk, 0)} / +{fmtInr(totalReward, 0)}</div>
         </div>
       </div>
 
       {/* Institutional Gate Checklist */}
       <div className="flex flex-wrap gap-1.5">
-        <GatePill ok={card.gates.chainFresh} label={card.tickSource === 'angel-ws' ? 'Angel WS Live' : card.gates.chainFresh ? 'Live Chain Fresh' : `Model/Stale (${card.source})`} />
+        <GatePill ok={card.gates.chainFresh || isWsLive} label={(isWsLive || card.tickSource === 'angel-ws' || card.tickSource === 'angel-ltp') ? 'Angel WS Live' : card.gates.chainFresh ? 'Live Chain Fresh' : `Model/Stale (${card.source})`} />
         <GatePill ok={card.gates.dualTrendAligned !== false && card.gates.smcNotOpposed} label={card.trendVerdict || card.marketLabTrigger || '5m/15m Trend'} detail={(card.marketLabReasons || []).join(' · ')} />
         <GatePill ok={card.gates.nonChopRegime !== false} label={card.gates.nonChopRegime !== false ? 'Trending Regime' : 'Choppy Filter'} />
         <GatePill ok={card.gates.strategyAligned !== false} label={card.gates.strategyAligned !== false ? '25-Strat Fit' : 'Strat Diverge'} />
@@ -469,8 +532,9 @@ const StrongTradeCard = memo(function StrongTradeCard({
           </button>
           <button
             onClick={() => onExecute(card, 'live')}
-            disabled={paperBusy || liveBusy || !card.strongBoardQualified || !angelConnected || !armedLive}
+            disabled={paperBusy || liveBusy || !card.strongBoardQualified || spotInvalidated || !angelConnected || !armedLive}
             title={
+              spotInvalidated ? (card.spotInvalidationReason || `Live ${card.symbol} spot reversed past SL`) :
               !angelConnected ? 'Connect Angel One SmartAPI first' :
               !armedLive ? 'Switch & arm LIVE mode in Auto Control Bar first' :
               !card.strongBoardQualified ? 'Only STRONG TRADE qualified contracts can execute LIVE' :
@@ -491,8 +555,14 @@ export function NseFnoTab() {
   const [board, setBoard] = useState<NseFnoBoardPayload | null>(null);
   const [status, setStatus] = useState<NseFnoAutoStatus | null>(null);
   const [angelStatus, setAngelStatus] = useState<AngelOneStatus | null>(null);
-  const [liveTicks, setLiveTicks] = useState<Record<string, AngelLiveTick>>({});
+  const [liveTicks, setLiveTicks] = useState<Record<string, LiveTickEntry>>({});
   const [sseConnected, setSseConnected] = useState(false);
+  const sseConnectedRef = useRef(false);
+  const lastSeqRef = useRef(-1);
+  const lastOptTickAtRef = useRef(0);
+  const sessionOpenRef = useRef(false);
+  sessionOpenRef.current = !!board?.sessionOpen;
+  sseConnectedRef.current = sseConnected;
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -604,65 +674,246 @@ export function NseFnoTab() {
   }, [board?.trades, soundEnabled]);
 
   // 100ms Ultra-Fast Real-Time Angel One SSE Stream (`/api/ai/nse-fno/stream`)
+  // Resilient reconnect backoff + 35s silence watchdog + visibility resume + 100ms batched flush
   useEffect(() => {
-    const sess = getSessionToken();
-    const url = sess
-      ? `${getProxyBase()}/api/ai/nse-fno/stream?session=${encodeURIComponent(sess)}`
-      : `${getProxyBase()}/api/ai/nse-fno/stream`;
-    const es = new EventSource(url);
+    let es: EventSource | null = null;
+    let closed = false;
+    let retryMs = 1_000;
+    let lastEventAt = Date.now();
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingTicks: Record<string, LiveTickEntry> = {};
+    let pendingAngel: AngelOneStatus | null = null;
 
-    es.onopen = () => setSseConnected(true);
-    es.onerror = () => setSseConnected(false);
+    let lastFlushAt = 0;
+    const flush = () => {
+      flushTimer = null;
+      lastFlushAt = Date.now();
+      if (closed) return;
+      if (pendingAngel) {
+        setAngelStatus(pendingAngel);
+        pendingAngel = null;
+      }
+      const keys = Object.keys(pendingTicks);
+      if (keys.length === 0) return;
+      const batch = pendingTicks;
+      pendingTicks = {};
+      setLiveTicks(prev => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(batch)) {
+          next[k] = v;
+          if (v.tradingSymbol) {
+            next[`OPT:${String(v.tradingSymbol).toUpperCase()}`] = v;
+          }
+          if (v.underlying && v.expiry && v.strike && v.optType) {
+            next[`${String(v.underlying).toUpperCase()}|${v.expiry}|${Math.round(v.strike)}|${String(v.optType).toUpperCase()}`] = v;
+          }
+        }
+        return next;
+      });
+    };
 
-    const onSnapshot = (ev: MessageEvent) => {
+    const scheduleFlush = () => {
+      if (closed) return;
+      const elapsed = Date.now() - lastFlushAt;
+      if (flushTimer == null && elapsed >= 100) {
+        flush();
+        return;
+      }
+      if (flushTimer != null) return;
+      flushTimer = setTimeout(flush, Math.max(10, 100 - elapsed));
+    };
+
+    const queuePayload = (d: { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus; seq?: number }, immediate = false) => {
+      const nowClient = Date.now();
+      lastEventAt = nowClient;
+      setSseConnected(true);
+      sseConnectedRef.current = true;
+      if (d.angel) {
+        pendingAngel = d.angel;
+        if (typeof d.angel.seq === 'number') lastSeqRef.current = Math.max(lastSeqRef.current, d.angel.seq);
+      }
+      if (typeof d.seq === 'number') lastSeqRef.current = Math.max(lastSeqRef.current, d.seq);
+      if (d.ticks) {
+        for (const [k, v] of Object.entries(d.ticks)) {
+          pendingTicks[k] = { ...v, clientReceivedAt: nowClient };
+          if (v.kind === 'OPTIDX' || k.startsWith('OPT:')) {
+            lastOptTickAtRef.current = nowClient;
+          }
+        }
+      }
+      if (immediate) {
+        if (flushTimer != null) { clearTimeout(flushTimer); flushTimer = null; }
+        flush();
+      } else {
+        scheduleFlush();
+      }
+    };
+
+    const closeEs = () => {
+      if (es) {
+        try { es.close(); } catch { /* ignore */ }
+        es = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (closed || reconnectTimer != null) return;
+      const wait = retryMs;
+      retryMs = Math.min(retryMs * 2, 5_000);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!closed && document.visibilityState !== 'hidden') openEs();
+      }, wait);
+    };
+
+    const openEs = () => {
+      if (closed || es) return;
+      const sess = getSessionToken();
+      const url = sess
+        ? `${getProxyBase()}/api/ai/nse-fno/stream?session=${encodeURIComponent(sess)}`
+        : `${getProxyBase()}/api/ai/nse-fno/stream`;
       try {
-        const d = JSON.parse(ev.data) as { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus };
+        es = new EventSource(url, { withCredentials: true });
+      } catch {
+        setSseConnected(false);
+        sseConnectedRef.current = false;
+        scheduleReconnect();
+        return;
+      }
+      lastEventAt = Date.now();
+
+      es.onopen = () => {
+        retryMs = 1_000;
+        lastEventAt = Date.now();
         setSseConnected(true);
-        if (d.angel) setAngelStatus(d.angel);
-        if (d.ticks) {
-          setLiveTicks(prev => {
-            const next = { ...prev };
-            for (const [k, v] of Object.entries(d.ticks || {})) {
-              next[k] = v;
-              if (v.underlying && v.expiry && v.strike && v.optType) {
-                next[`${v.underlying}|${v.expiry}|${Math.round(v.strike)}|${v.optType}`] = v;
-              }
-            }
-            return next;
-          });
-        }
-      } catch { /* ignore */ }
+        sseConnectedRef.current = true;
+      };
+      es.onerror = () => {
+        setSseConnected(false);
+        sseConnectedRef.current = false;
+        closeEs();
+        scheduleReconnect();
+      };
+      es.addEventListener('snapshot', (ev: MessageEvent) => {
+        try {
+          retryMs = 1_000;
+          const d = JSON.parse(ev.data) as { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus; seq?: number };
+          queuePayload(d, true);
+        } catch { /* ignore */ }
+      });
+      es.addEventListener('tick', (ev: MessageEvent) => {
+        try {
+          const d = JSON.parse(ev.data) as { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus; seq?: number };
+          queuePayload(d, false);
+        } catch { /* ignore */ }
+      });
+      es.addEventListener('heartbeat', (ev: MessageEvent) => {
+        try {
+          const d = JSON.parse(ev.data) as { angel?: AngelOneStatus; seq?: number };
+          queuePayload(d, true);
+        } catch { /* ignore */ }
+      });
     };
 
-    const onTick = (ev: MessageEvent) => {
+    const watchdog = setInterval(() => {
+      if (closed || document.visibilityState === 'hidden') return;
+      if (!es || es.readyState === EventSource.CLOSED || Date.now() - lastEventAt > 35_000) {
+        setSseConnected(false);
+        sseConnectedRef.current = false;
+        closeEs();
+        openEs();
+      }
+    }, 10_000);
+
+    // Self-healing fallback poll: stays completely idle while SSE delivers live option ticks,
+    // and activates within 1.2s if SSE disconnects or option WS goes quiet during active hours.
+    let fallbackBusy = false;
+    const fallbackPoll = setInterval(async () => {
+      if (closed || fallbackBusy || document.visibilityState === 'hidden') return;
+      const nowMs = Date.now();
+      const optQuietInSession = sessionOpenRef.current && (nowMs - lastOptTickAtRef.current > 3_500);
+      if (sseConnectedRef.current && !optQuietInSession) return;
+      fallbackBusy = true;
       try {
-        const d = JSON.parse(ev.data) as { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus };
-        if (d.angel) setAngelStatus(d.angel);
-        if (d.ticks && Object.keys(d.ticks).length > 0) {
-          setLiveTicks(prev => {
-            const next = { ...prev };
-            for (const [k, v] of Object.entries(d.ticks || {})) {
-              next[k] = v;
-              if (v.underlying && v.expiry && v.strike && v.optType) {
-                next[`${v.underlying}|${v.expiry}|${Math.round(v.strike)}|${v.optType}`] = v;
-              }
+        const qs = lastSeqRef.current >= 0 ? `?sinceSeq=${lastSeqRef.current}` : '';
+        const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/live-ticks${qs}`, { signal: AbortSignal.timeout(4000) });
+        if (r.ok) {
+          const d = await r.json() as { ok?: boolean; seq?: number; angel?: AngelOneStatus; ticks?: Record<string, AngelLiveTick> };
+          if (d?.ok) {
+            if (d.angel) setAngelStatus(d.angel);
+            if (typeof d.seq === 'number') lastSeqRef.current = Math.max(lastSeqRef.current, d.seq);
+            const entries = d.ticks ? Object.entries(d.ticks) : [];
+            if (entries.length > 0) {
+              const clientAt = Date.now();
+              setLiveTicks(prev => {
+                const next = { ...prev };
+                for (const [k, v] of entries) {
+                  const enriched: LiveTickEntry = { ...v, clientReceivedAt: clientAt };
+                  next[k] = enriched;
+                  if (v.tradingSymbol) next[`OPT:${String(v.tradingSymbol).toUpperCase()}`] = enriched;
+                  if (v.underlying && v.expiry && v.strike && v.optType) {
+                    next[`${String(v.underlying).toUpperCase()}|${v.expiry}|${Math.round(v.strike)}|${String(v.optType).toUpperCase()}`] = enriched;
+                  }
+                  if (v.kind === 'OPTIDX' || k.startsWith('OPT:')) {
+                    lastOptTickAtRef.current = clientAt;
+                  }
+                }
+                return next;
+              });
             }
-            return next;
-          });
+          }
         }
-      } catch { /* ignore */ }
+      } catch { /* non-fatal */ } finally {
+        fallbackBusy = false;
+      }
+    }, 1_200);
+
+    const onVisibility = () => {
+      if (closed) return;
+      if (document.visibilityState === 'hidden') {
+        if (hideTimer != null) clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => {
+          hideTimer = null;
+          if (!closed && document.visibilityState === 'hidden') {
+            closeEs();
+            setSseConnected(false);
+          }
+        }, 30_000);
+      } else {
+        if (hideTimer != null) { clearTimeout(hideTimer); hideTimer = null; }
+        if (!es || Date.now() - lastEventAt > 15_000) {
+          closeEs();
+          openEs();
+        }
+      }
     };
 
-    es.addEventListener('snapshot', onSnapshot);
-    es.addEventListener('tick', onTick);
+    openEs();
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      es.close();
+      closed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(watchdog);
+      clearInterval(fallbackPoll);
+      if (reconnectTimer != null) clearTimeout(reconnectTimer);
+      if (flushTimer != null) clearTimeout(flushTimer);
+      if (hideTimer != null) clearTimeout(hideTimer);
+      closeEs();
       setSseConnected(false);
+      sseConnectedRef.current = false;
     };
   }, []);
 
+  // v21.54.0 [CHAIN FRESHNESS]: the chain was loaded only once when the panel
+  // opened, so its age grew to minutes while open (SENSEX showed "2m ago").
+  // Poll it while open, matching the server's in-session chain TTL.
   useEffect(() => {
-    if (chainOpen) loadChain(chainSym);
+    if (!chainOpen) return;
+    loadChain(chainSym);
+    const iv = setInterval(() => loadChain(chainSym), 15_000);
+    return () => clearInterval(iv);
   }, [chainOpen, chainSym, loadChain]);
 
   const cfg = status?.config;
@@ -918,8 +1169,9 @@ export function NseFnoTab() {
     for (const t of paperOpen) {
       const sym = String(t.symbol || '').toUpperCase();
       if (!sym) continue;
+      const tSym = String(t.tradingSymbol || (t.sourceMeta as { tradingSymbol?: string } | undefined)?.tradingSymbol || sym);
       const ws = lookupContractTick(liveTicks, {
-        tradingSymbol: String(t.tradingSymbol || (t.sourceMeta as { tradingSymbol?: string } | undefined)?.tradingSymbol || ''),
+        tradingSymbol: tSym,
         underlying: String(t.underlying || ''),
         expiry: String(t.expiry || ''),
         strike: Number(t.strike || 0),
@@ -927,12 +1179,14 @@ export function NseFnoTab() {
       });
       const px = ws?.ltp ?? Number(t.lastPrice || 0);
       if (px > 0) {
-        m[sym] = {
+        const q: LiveQuote = {
           price: px,
           change: ws?.change ?? 0,
-          ts: ws?.receivedAt ?? undefined,
-          src: ws?.ltp ? 'angel-ws' : 'chain',
+          ts: (ws?.clientReceivedAt ?? ws?.receivedAt) ?? undefined,
+          src: ws?.ltp ? (ws.source || 'angel-ws') : 'chain',
         };
+        m[sym] = q;
+        m[`INDIA|${sym}`] = q;
       }
     }
     return m;
@@ -965,7 +1219,7 @@ export function NseFnoTab() {
               }`}>
                 <Wifi className={`w-3 h-3 ${angelLiveFeed && sseConnected ? 'animate-pulse text-emerald-400' : ''}`} />
                 {angelLiveFeed
-                  ? `ANGEL WS LIVE · ${(angelStatus?.ticks || 0).toLocaleString('en-IN')} ticks`
+                  ? `ANGEL WS LIVE · ${(angelStatus?.ticks || 0).toLocaleString('en-IN')} ticks · ${(angelStatus?.optionTicks || 0).toLocaleString('en-IN')} Opt`
                   : status?.angelConnected
                     ? `Angel One Connected (${angelStatus?.state?.toUpperCase() || 'IDLE'})`
                     : 'Angel One: Not Connected'}
@@ -1437,6 +1691,7 @@ export function NseFnoTab() {
               key={card.name}
               card={card}
               liveTick={lookupContractTick(liveTicks, card)}
+              liveSpotTick={liveTicks[card.symbol] || null}
               lots={lots}
               angelConnected={!!status?.angelConnected}
               armedLive={armedLive}
@@ -1461,9 +1716,11 @@ export function NseFnoTab() {
               {liveOpen.map(p => {
                 const ws = lookupContractTick(liveTicks, p);
                 const ltp = ws?.ltp ?? p.lastLtp ?? p.entryPrice;
-                const isWs = Boolean(ws?.ltp) || p.tickSource === 'angel-ws';
-                const tickAge = ws?.receivedAt ? fmtAge(Math.max(0, Date.now() - ws.receivedAt)) : (p.tickAgeMs != null ? fmtAge(p.tickAgeMs) : null);
+                const isWs = Boolean(ws?.ltp) || p.tickSource === 'angel-ws' || p.tickSource === 'angel-ltp';
+                const tickAt = ws?.clientReceivedAt ?? ws?.receivedAt;
+                const tickAge = tickAt ? fmtAge(Math.max(0, Date.now() - tickAt)) : (p.tickAgeMs != null ? fmtAge(p.tickAgeMs) : null);
                 const unreal = (ltp - p.entryPrice) * p.qty;
+                const srcLabel = (ws?.source === 'angel-ltp' || (!ws?.ltp && p.tickSource === 'angel-ltp')) ? 'ANGEL LTP' : 'ANGEL WS';
                 return (
                   <div key={p.id} className="bg-black/30 rounded-xl p-2.5 text-[11px] font-mono flex items-center justify-between gap-2 flex-wrap">
                     <div>
@@ -1475,7 +1732,7 @@ export function NseFnoTab() {
                             ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
                             : 'bg-slate-700/40 text-slate-300 border-white/10'
                         }`}>
-                          {isWs ? `⚡ ANGEL WS${tickAge ? ` · ${tickAge}` : ''}` : 'LAST/REST'}
+                          {isWs ? `⚡ ${srcLabel}${tickAge ? ` · ${tickAge}` : ''}` : 'LAST/REST'}
                         </span>
                       </div>
                       <div className="text-slate-400">
@@ -1520,6 +1777,7 @@ export function NseFnoTab() {
                 const tradingSymbol = String(t.tradingSymbol || (t.sourceMeta as { tradingSymbol?: string } | undefined)?.tradingSymbol || '');
                 const entry = Number(t.entry || 0);
                 const ws = lookupContractTick(liveTicks, {
+                  symbol: String(t.symbol || ''),
                   tradingSymbol: tradingSymbol || null,
                   underlying: String(t.underlying || ''),
                   expiry: String(t.expiry || ''),
@@ -1527,9 +1785,11 @@ export function NseFnoTab() {
                   optType: String(t.optType || ''),
                 });
                 const ltp = ws?.ltp ?? Number(t.lastPrice ?? entry);
-                const isWs = Boolean(ws?.ltp) || t.tickSource === 'angel-ws';
-                const tickAge = ws?.receivedAt
-                  ? fmtAge(Math.max(0, Date.now() - ws.receivedAt))
+                const isWs = Boolean(ws?.ltp) || t.tickSource === 'angel-ws' || t.tickSource === 'angel-ltp';
+                const srcLabel = (ws?.source === 'angel-ltp' || (!ws?.ltp && t.tickSource === 'angel-ltp')) ? 'ANGEL LTP' : 'ANGEL WS';
+                const tickAt = ws?.clientReceivedAt ?? ws?.receivedAt;
+                const tickAge = tickAt
+                  ? fmtAge(Math.max(0, Date.now() - tickAt))
                   : (t.tickAgeMs != null ? fmtAge(Number(t.tickAgeMs)) : null);
                 const qty = Number(t.qty || 1);
                 const lotSize = Number(t.lotSize || 1);
@@ -1545,7 +1805,7 @@ export function NseFnoTab() {
                             ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
                             : 'bg-slate-700/40 text-slate-300 border-white/10'
                         }`}>
-                          {isWs ? `⚡ ANGEL WS${tickAge ? ` · ${tickAge}` : ''}` : 'CHAIN/MODEL'}
+                          {isWs ? `⚡ ${srcLabel}${tickAge ? ` · ${tickAge}` : ''}` : 'CHAIN/MODEL'}
                         </span>
                       </div>
                       <div className="text-slate-400">
@@ -1598,9 +1858,27 @@ export function NseFnoTab() {
                   {sym}
                 </button>
               ))}
-              {chainData?.expiry && <span className="text-[11px] font-mono text-slate-400 ml-2">Expiry: {chainData.expiry} · Spot {fmtNum(chainData.spot)}</span>}
+              {(() => {
+                const spotTick = liveTicks[chainSym];
+                const spotAt = spotTick?.clientReceivedAt ?? spotTick?.receivedAt ?? 0;
+                const spotLive = spotTick?.ltp && Date.now() - spotAt <= 60_000;
+                const dispSpot = spotLive ? spotTick.ltp : chainData?.spot;
+                return chainData?.expiry ? (
+                  <span className="text-[11px] font-mono text-slate-400 ml-2">
+                    Expiry: {chainData.expiry} · Spot {fmtNum(dispSpot)}{' '}
+                    {spotLive && <span className="text-emerald-400 font-bold">⚡ WS</span>}
+                  </span>
+                ) : null;
+              })()}
             </div>
-            {chainData?.rows && chainData.rows.length > 0 && (
+            {chainData?.rows && chainData.rows.length > 0 && (() => {
+              const spotTick = liveTicks[chainSym];
+              const spotAt = spotTick?.clientReceivedAt ?? spotTick?.receivedAt ?? 0;
+              const liveSpot = (spotTick?.ltp && Date.now() - spotAt <= 60_000)
+                ? spotTick.ltp
+                : (chainData.spot || 0);
+              const nowMs = Date.now();
+              return (
               <div className="overflow-x-auto">
                 <table className="w-full text-[11px] font-mono">
                   <thead>
@@ -1615,21 +1893,36 @@ export function NseFnoTab() {
                     </tr>
                   </thead>
                   <tbody>
-                    {chainData.rows.map(r => (
-                      <tr key={r.strike} className={`border-b border-white/5 ${Math.abs(r.strike - (chainData.spot || 0)) < (chainSym === 'SENSEX' ? 100 : 50) ? 'bg-cyan-500/10' : ''}`}>
+                    {chainData.rows.map(r => {
+                      const ceTick = lookupContractTick(liveTicks, { underlying: chainSym, expiry: chainData.expiry, strike: r.strike, optType: 'CE' });
+                      const peTick = lookupContractTick(liveTicks, { underlying: chainSym, expiry: chainData.expiry, strike: r.strike, optType: 'PE' });
+                      const ceWs = ceTick?.ltp && (nowMs - (ceTick.clientReceivedAt ?? ceTick.receivedAt ?? 0)) <= 60_000;
+                      const peWs = peTick?.ltp && (nowMs - (peTick.clientReceivedAt ?? peTick.receivedAt ?? 0)) <= 60_000;
+                      const cePx = ceWs ? ceTick.ltp : r.callLTP;
+                      const pePx = peWs ? peTick.ltp : r.putLTP;
+                      return (
+                      <tr key={r.strike} className={`border-b border-white/5 ${Math.abs(r.strike - liveSpot) < (chainSym === 'SENSEX' ? 100 : 50) ? 'bg-cyan-500/10' : ''}`}>
                         <td className="py-1 px-2 text-right text-slate-400">{r.callOI ? `${(r.callOI / 1000).toFixed(0)}k` : '—'}</td>
                         <td className="py-1 px-2 text-right text-slate-500">{r.callIV != null ? `${r.callIV.toFixed(1)}%` : '—'}</td>
-                        <td className="py-1 px-2 text-right font-bold text-emerald-300">{r.callLTP != null ? fmtInr(r.callLTP) : '—'}</td>
+                        <td className="py-1 px-2 text-right font-bold text-emerald-300">
+                          {cePx != null ? fmtInr(cePx) : '—'}
+                          {ceWs && <span className="ml-1 text-[9px] text-emerald-400" title="Angel One WS live">⚡</span>}
+                        </td>
                         <td className="py-1 px-2 text-center font-black text-white">{r.strike}</td>
-                        <td className="py-1 px-2 text-left font-bold text-red-300">{r.putLTP != null ? fmtInr(r.putLTP) : '—'}</td>
+                        <td className="py-1 px-2 text-left font-bold text-red-300">
+                          {pePx != null ? fmtInr(pePx) : '—'}
+                          {peWs && <span className="ml-1 text-[9px] text-emerald-400" title="Angel One WS live">⚡</span>}
+                        </td>
                         <td className="py-1 px-2 text-left text-slate-500">{r.putIV != null ? `${r.putIV.toFixed(1)}%` : '—'}</td>
                         <td className="py-1 px-2 text-left text-slate-400">{r.putOI ? `${(r.putOI / 1000).toFixed(0)}k` : '—'}</td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
-            )}
+              );
+            })()}
           </div>
         )}
       </div>

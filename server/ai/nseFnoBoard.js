@@ -61,6 +61,7 @@ import {
   getAngelContractTick,
   getAngelStitchedBars,
   getAngelWeeklyOptionContracts,
+  refreshAngelOptionTicksIfIdle,
   watchAngelOptionContracts,
   resolveAngelOptionContract,
   warmupAngelIndexCandles,
@@ -1153,6 +1154,8 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     card?.tradeable &&
     gates.chainFresh &&
     gates.smcNotOpposed &&
+    gates.smcAligned &&
+    gates.dualTrendAligned &&
     gates.nonChopRegime &&
     gates.chainFlowOk &&
     gates.aiConfirmOk &&
@@ -1199,7 +1202,7 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   };
 }
 
-function applyLiveAngelOverlay(payload) {
+export function applyLiveAngelOverlay(payload) {
   if (!payload || typeof payload !== 'object') return payload;
   const angelFeed = angelPublicStatus();
   const isWs = angelFeedEnabled();
@@ -1213,7 +1216,7 @@ function applyLiveAngelOverlay(payload) {
         ...idx,
         spot: t.ltp,
         spotChangePct: t.change ?? idx.spotChangePct,
-        spotSource: 'angel-ws',
+        spotSource: t.source || 'angel-ws',
         spotTickAgeMs: Math.max(0, Date.now() - t.receivedAt),
       };
     } else {
@@ -1222,33 +1225,93 @@ function applyLiveAngelOverlay(payload) {
   }
   const enrichCard = (c) => {
     const ct = isWs ? getAngelContractTick({ underlying: c.symbol, expiry: c.expiry, strike: c.strike, optType: c.type, tradingSymbol: c.tradingSymbol }, 60_000) : null;
+    let out = c;
     if (ct && ct.ltp > 0) {
-      return {
+      const livePx = roundTick05(ct.ltp);
+      const oldEntry = Number(c.entry) || livePx;
+      const changed = isWs && oldEntry > 0 && Math.abs(livePx - oldEntry) >= 0.05;
+      const scale = changed ? (livePx / oldEntry) : 1;
+      const nextEntry = changed ? livePx : oldEntry;
+      const oldSl = Number(c.stopLoss);
+      const nextSl = changed && oldSl > 0
+        ? roundTick05(Math.max(0.05, Math.min(nextEntry - 0.5, oldSl * scale)))
+        : oldSl;
+      const nextRisk = Math.max(0.5, nextEntry - (nextSl || nextEntry * 0.8));
+      const oldT1 = Number(c.exitPlan?.t1);
+      const nextT1 = changed && oldT1 > oldEntry
+        ? roundTick05(nextEntry + (oldT1 - oldEntry) * scale)
+        : (c.exitPlan?.t1 ?? roundTick05(nextEntry + nextRisk));
+      const oldT2 = Number(c.target);
+      const nextT2 = changed && oldT2 > oldEntry
+        ? roundTick05(nextEntry + (oldT2 - oldEntry) * scale)
+        : (c.target ?? roundTick05(nextEntry + nextRisk * 2));
+      const lotSize = Number(c.lotSize) || (c.symbol === 'SENSEX' ? 20 : 75);
+      out = {
         ...c,
         ltp: ct.ltp,
+        entry: nextEntry,
+        stopLoss: nextSl,
+        target: nextT2,
+        perLotCost: changed ? Math.round(nextEntry * lotSize) : c.perLotCost,
+        perLotRisk: changed ? Math.round(nextRisk * lotSize) : c.perLotRisk,
+        perLotReward: changed ? Math.round(Math.max(0, nextT2 - nextEntry) * lotSize) : c.perLotReward,
+        exitPlan: c.exitPlan ? { ...c.exitPlan, t1: nextT1, t2: nextT2, hardStop: nextSl } : c.exitPlan,
         liveChain: true,
         chainFresh: true,
-        tickSource: 'angel-ws',
+        tickSource: ct.source || 'angel-ws',
         tickAgeMs: Math.max(0, Date.now() - ct.receivedAt),
         tradingSymbol: ct.tradingSymbol || c.tradingSymbol,
-        angelToken: ct.token || c.angelToken,
+        token: ct.token || c.token || c.angelToken,
+        angelToken: ct.token || c.angelToken || c.token,
         angelExchange: c.symbol === 'SENSEX' ? 'BFO' : 'NFO',
         gates: c.gates ? { ...c.gates, chainFresh: true } : c.gates,
       };
+    } else {
+      out = {
+        ...c,
+        tickSource: c.liveChain ? 'chain-rest' : 'model',
+        angelExchange: c.symbol === 'SENSEX' ? 'BFO' : 'NFO',
+      };
     }
-    return {
-      ...c,
-      tickSource: c.liveChain ? 'chain-rest' : 'model',
-      angelExchange: c.symbol === 'SENSEX' ? 'BFO' : 'NFO',
-    };
+
+    // Live Spot Invalidation Guard: never fire or advertise a stale STRONG CE/PE call
+    // after live Angel WS/LTP index spot breaches Spot SL or flips across both ST(5m) & VWAP.
+    const idxSnap = nextIndices[c.symbol] || null;
+    const liveSpot = Number(idxSnap?.spot) || 0;
+    const sideSign = c.type === 'PE' ? -1 : 1;
+    const spotSl = Number(c.indexLevels?.stopLoss) || 0;
+    const st5Line = Number(idxSnap?.marketLab?.indicators?.superTrend5m?.line) || 0;
+    const vwapLine = Number(idxSnap?.marketLab?.vwap) || 0;
+    const spotSlBroken = liveSpot > 0 && spotSl > 0
+      && ((sideSign === 1 && liveSpot <= spotSl) || (sideSign === -1 && liveSpot >= spotSl));
+    const bothOpposite = liveSpot > 0 && st5Line > 0 && vwapLine > 0 && (
+      (sideSign === 1 && liveSpot < st5Line * 0.9997 && liveSpot < vwapLine * 0.9997)
+      || (sideSign === -1 && liveSpot > st5Line * 1.0003 && liveSpot > vwapLine * 1.0003)
+    );
+    if (spotSlBroken || bothOpposite) {
+      out = {
+        ...out,
+        tradeable: false,
+        strongBoardQualified: false,
+        liveEligibleNow: false,
+        paperEligibleNow: false,
+        spotInvalidated: true,
+        spotInvalidationReason: spotSlBroken
+          ? `Live ${c.symbol} spot ${liveSpot} crossed Spot SL ${spotSl}`
+          : `Live ${c.symbol} spot ${liveSpot} flipped against ST(5m) & VWAP`,
+      };
+    }
+    return out;
   };
   const trades = (payload.trades || []).map(enrichCard);
+  const strongTrades = trades.filter(t => t.strongBoardQualified);
   return {
     ...payload,
     angelFeed,
     indices: nextIndices,
     trades,
-    strongTrades: trades.filter(t => t.strongBoardQualified),
+    strongTrades,
+    strongCount: strongTrades.length,
   };
 }
 
@@ -1349,7 +1412,7 @@ export async function buildNseFnoBoard(deps, opts = {}) {
             const exp = d?.expiry || nextWeeklyExpiryFor(sym);
             const sp = sym === 'NIFTY' ? nSpotLive : sSpotLive;
             if (exp && Number(sp) > 0) {
-              const list = await getAngelWeeklyOptionContracts(sym, exp, Number(sp), 6).catch(() => []);
+              const list = await getAngelWeeklyOptionContracts(sym, exp, Number(sp), 10).catch(() => []);
               toWatchPre.push(...list);
             }
           }
@@ -1405,18 +1468,29 @@ export async function buildNseFnoBoard(deps, opts = {}) {
       }
       const rawCards = [...byContractKey.values()];
 
-      // Ensure any extra resolved contract in rawCards is also WS-subscribed
+      // Ensure any extra resolved contract in rawCards carries its Angel token/tradingSymbol & is WS-subscribed
       if (useAngel && rawCards.length > 0) {
         await withBoardBudget((async () => {
           const extraWatch = [];
+          let missingRecentTick = false;
           for (const c of rawCards) {
             const resolved = await resolveAngelOptionContract({
-              underlying: c.symbol, expiry: c.expiry, strike: c.strike, optType: c.type,
+              underlying: c.symbol, expiry: c.expiry, strike: c.strike, optType: c.type, tradingSymbol: c.tradingSymbol || null,
             }).catch(() => null);
-            if (resolved) extraWatch.push(resolved);
+            if (resolved) {
+              if (!c.tradingSymbol && resolved.tradingSymbol) c.tradingSymbol = resolved.tradingSymbol;
+              if (!c.token && resolved.token) c.token = resolved.token;
+              if (!c.angelToken && resolved.token) c.angelToken = resolved.token;
+              extraWatch.push(resolved);
+            }
+            const t = getAngelContractTick({ underlying: c.symbol, expiry: c.expiry, strike: c.strike, optType: c.type, tradingSymbol: c.tradingSymbol }, 4_000);
+            if (!t || !(t.ltp > 0)) missingRecentTick = true;
           }
           if (extraWatch.length > 0) watchAngelOptionContracts(extraWatch);
-        })(), 1_500, null);
+          if (missingRecentTick && typeof refreshAngelOptionTicksIfIdle === 'function') {
+            await refreshAngelOptionTicksIfIdle(extraWatch.length ? extraWatch : null, 4_000, extraWatch).catch(() => 0);
+          }
+        })(), 3_500, null);
       }
 
       const scored = rawCards.map(c =>

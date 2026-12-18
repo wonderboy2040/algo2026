@@ -2414,11 +2414,15 @@ export interface AngelOneStatus {
   error?: string | null;
   subscribed?: number;
   ticks?: number;
+  spotTicks?: number;
+  optionTicks?: number;
   seq?: number;
   since?: number | null;
   lastTickAt?: number | null;
+  lastOptionTickAt?: number | null;
   clientCode?: string | null;
   scrips?: { cached: boolean; fnoContracts: number; equities: number; updatedAt: number | null };
+  optionRefresh?: { attempts?: number; ok?: number; fail?: number; lastOkAt?: number | null; lastErr?: string | null };
 }
 
 export interface AngelLiveTick {
@@ -2521,6 +2525,8 @@ export interface NseFnoBoardCandidate extends OptionSignalCard {
   };
   liveEligibleNow: boolean;
   paperEligibleNow: boolean;
+  spotInvalidated?: boolean;
+  spotInvalidationReason?: string | null;
 }
 
 export interface NseFnoBoardPayload {

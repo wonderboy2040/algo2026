@@ -24,13 +24,15 @@
 //   - tools/list: 10min cold cache
 // ============================================================
 
-const NSE_MCP_URL = 'https://www.nseindia.in/nse-mcp';
-const MCP_TIMEOUT_MS = 4_000;
+const NSE_MCP_URL = 'https://mcp.nseindia.in/cmmkt/mcp';
+const MCP_TIMEOUT_MS = 6_000;
 const TOOLS_TTL = 10 * 60_000;
 const WARN_COOLDOWN_MS = 60_000;
 
 let _sessionId = null;
 let _sessionInflight = null;
+let _initialized = false;
+let _rpcSeq = 0;
 let _tools = null;
 let _toolsAt = 0;
 const _toolCache = new Map(); // toolName -> { at, result }
@@ -52,9 +54,13 @@ async function mcpCall(method, params = {}) {
   };
   if (_sessionId) headers['Mcp-Session-Id'] = _sessionId;
 
+  const isNotification = String(method).startsWith('notifications/');
   const body = {
     jsonrpc: '2.0',
-    id: Date.now() + Math.random(),
+    // The NSE server rejects a non-integer JSON-RPC id (a Date.now()+random()
+    // id came back HTTP 400), so ids are a plain integer sequence; protocol
+    // notifications carry no id at all.
+    ...(isNotification ? {} : { id: ++_rpcSeq }),
     method,
     params,
   };
@@ -82,6 +88,11 @@ async function mcpCall(method, params = {}) {
       const msg = data.error.message || String(data.error);
       throw new Error(`NSE MCP ${method} error: ${msg}`);
     }
+    // The old URL (www.nseindia.in/nse-mcp) is an HTML marketing page, not an
+    // MCP endpoint: an HTML answer must fail loudly, never parse as a result.
+    if (data && data.raw !== undefined && data.result === undefined) {
+      throw new Error(`NSE MCP ${method} returned a non-JSON response (HTTP ${res.status})`);
+    }
     return data.result;
   } finally {
     clearTimeout(timeout);
@@ -91,7 +102,7 @@ async function mcpCall(method, params = {}) {
 // ---------------- Session lifecycle ----------------
 
 async function ensureSession() {
-  if (_sessionId) return true;
+  if (_initialized) return true;
   if (!nseMcpHealth().available) return false;
   if (_sessionInflight) return _sessionInflight;
   _sessionInflight = (async () => {
@@ -101,20 +112,21 @@ async function ensureSession() {
         capabilities: {},
         clientInfo: { name: 'SmartAI-Trading-Suite', version: '21.37.0' },
       });
-      _sessionId = result?.sessionId || null;
-      if (_sessionId) {
-        try { await mcpCall('notifications/initialized', {}); } catch { /* optional MCP notification */ }
-        __noteNseMcpSuccess();
-        return true;
+      if (!result) {
+        __noteNseMcpFail();
+        return false;
       }
-      if (result) {
-        __noteNseMcpSuccess();
-        return true;
-      }
-      __noteNseMcpFail();
-      return false;
+      // Keep the Mcp-Session-Id the transport captured from the response
+      // header (the standard initialize RESULT has no sessionId field) and
+      // remember the handshake separately so a stateless server is not
+      // re-initialized on every single tool call.
+      _initialized = true;
+      try { await mcpCall('notifications/initialized', {}); } catch { /* optional MCP notification */ }
+      __noteNseMcpSuccess();
+      return true;
     } catch (err) {
       _sessionId = null;
+      _initialized = false;
       __noteNseMcpFail();
       warnOnce('[nseMcp] initialize failed:', err.message);
       return false;
@@ -150,8 +162,15 @@ export async function listNseMcpTools(forceRefresh = false) {
 
 // ---------------- Tool calls ----------------
 
+// The official cmmkt server names its tools cm_*/nse_*; legacy call sites in
+// this app still ask for the old generic names. Map them, and quietly skip
+// anything the connected server does not offer (a missing tool is not an
+// error to log every minute).
+const NSE_TOOL_ALIASES = { nse_quote: 'cm_get_stock_quote' };
+
 export async function callNseMcpTool(toolName, args = {}, ttlMs = 3000) {
-  const cacheKey = `${toolName}:${JSON.stringify(args)}`;
+  const wantName = NSE_TOOL_ALIASES[toolName] || toolName;
+  const cacheKey = `${wantName}:${JSON.stringify(args)}`;
   const now = Date.now();
   const hit = _toolCache.get(cacheKey);
   if (hit && now - hit.at < ttlMs) return hit.result;
@@ -161,8 +180,11 @@ export async function callNseMcpTool(toolName, args = {}, ttlMs = 3000) {
     const sessionOk = await ensureSession();
     if (!sessionOk) return null;
 
+    const known = await listNseMcpTools();
+    if (Array.isArray(known) && !known.some(t => t.name === wantName)) return null;
+
     const result = await mcpCall('tools/call', {
-      name: toolName,
+      name: wantName,
       arguments: args,
     });
 
@@ -176,7 +198,7 @@ export async function callNseMcpTool(toolName, args = {}, ttlMs = 3000) {
     return parsed;
   } catch (err) {
     __noteNseMcpFail();
-    if (/session|init|404|401|abort/i.test(String(err.message))) _sessionId = null;
+    if (/session|init|404|401|abort/i.test(String(err.message))) { _sessionId = null; _initialized = false; }
     warnOnce(`[nseMcp] tool ${toolName} failed:`, err.message);
     return null;
   }
@@ -247,6 +269,8 @@ export function nseMcpHealth() {
 export function __resetNseMcpForTests() {
   _sessionId = null;
   _sessionInflight = null;
+  _initialized = false;
+  _rpcSeq = 0;
   _tools = null;
   _toolsAt = 0;
   _toolCache.clear();

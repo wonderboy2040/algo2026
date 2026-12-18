@@ -155,6 +155,27 @@ export const AngelOnePanel = memo(function AngelOnePanel({
     }
   };
 
+  const handleResync = async () => {
+    setLocalBusy(true);
+    try {
+      const r = await apiFetch(`${getProxyBase()}/api/ai/angel/resync`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(20_000),
+      });
+      const j = await r.json().catch(() => ({ ok: false }));
+      if (r.ok && j?.ok) {
+        flash(true, `⚡ Re-synced Angel One WS 2.0 + ${j.updated || 0} option quote(s) refreshed`);
+        onRefresh();
+      } else {
+        flash(false, `⛔ ${j?.reason || j?.error || 'Re-sync failed'}`);
+      }
+    } catch (e) {
+      flash(false, `⛔ ${e instanceof Error ? e.message : 'Re-sync failed'}`);
+    } finally {
+      setLocalBusy(false);
+    }
+  };
+
   const allBusy = busy || localBusy;
   const formVisible = !connected || showForm;
   const indiaArmed = indiaMode === 'live';
@@ -175,14 +196,14 @@ export const AngelOnePanel = memo(function AngelOnePanel({
         }`}>
           <Wifi className={`w-3 h-3 ${isLiveWs ? 'animate-pulse text-emerald-400' : ''}`} />
           {isLiveWs
-            ? `WS 2.0 LIVE · ${(status?.ticks || 0).toLocaleString('en-IN')} ticks · ${status?.subscribed || 0} syms`
+            ? `WS 2.0 LIVE · ${(status?.ticks || 0).toLocaleString('en-IN')} ticks · ${(status?.optionTicks || 0).toLocaleString('en-IN')} Opt · ${status?.subscribed || 0} syms`
             : connected
               ? `${feedMode.toUpperCase()} · ${feedState.toUpperCase()}${status?.clientCode ? ` · ${status.clientCode}` : ''}`
               : 'NOT CONNECTED'}
         </span>
-        {status?.error && (
-          <span className="text-[10px] font-mono text-amber-300 truncate max-w-xs" title={status.error}>
-            ⚠ {status.error}
+        {(status?.error || status?.optionRefresh?.lastErr) && (
+          <span className="text-[10px] font-mono text-amber-300 truncate max-w-xs" title={status?.error || status?.optionRefresh?.lastErr || ''}>
+            ⚠ {status?.error || status?.optionRefresh?.lastErr}
           </span>
         )}
         {status?.scrips && (status.scrips.fnoContracts > 0 || status.scrips.equities > 0) && (
@@ -227,6 +248,14 @@ export const AngelOnePanel = memo(function AngelOnePanel({
             className="quantum-btn-ghost px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer"
           >
             {showForm ? 'Hide Keys' : 'Update Keys'}
+          </button>
+          <button
+            onClick={handleResync}
+            disabled={allBusy}
+            title="Re-subscribe NIFTY/SENSEX weekly NFO+BFO option tokens & force SmartAPI LTP refresh"
+            className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-400/35 cursor-pointer disabled:opacity-50"
+          >
+            Re-Sync Feed
           </button>
           <button
             onClick={handleDisconnect}

@@ -158,6 +158,15 @@ async function _optionsAutoTickInner(deps, sendTelegram) {
   const cfg = loadOptionsAutoCfg();
   if (!cfg.enabled) return { ok: true, idle: 'disabled' };
 
+  // Defer cleanly when the unified NSE F&O Weekly Strong Board engine is enabled
+  // so two background loops never open duplicate NIFTY/SENSEX option trades.
+  try {
+    const { loadNseFnoConfig } = await import('./nseFnoEngine.js');
+    if (loadNseFnoConfig()?.enabled === true) {
+      return { ok: true, idle: 'deferred-to-nse-fno-engine' };
+    }
+  } catch { /* non-fatal */ }
+
   // NSE session gate — same rules jo manual paper entry route lagata hai
   // (09:15–15:00 fresh entries; holidays honored by time.js).
   if (!isNseMarketOpen()) return { ok: true, idle: 'nse-closed' };

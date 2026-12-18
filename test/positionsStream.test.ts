@@ -33,6 +33,7 @@ import {
   positionsStreamHandler, nextDelay,
   __tickForTests, __clientsForTests, __resetPositionsStreamForTests,
 } from '../server/ai/positionsStream.js';
+import { setTick, _resetLiveFeedForTests } from '../server/liveFeed.js';
 
 // ---------------- fake SSE plumbing ----------------
 const mkRes = () => {
@@ -74,7 +75,7 @@ const setView = (positions: any[], entries: any[] = []) => {
   state.view = { positions, entries, stats: { tradesCount: positions.length } };
 };
 
-beforeEach(() => { __resetPositionsStreamForTests(); });
+beforeEach(() => { __resetPositionsStreamForTests(); _resetLiveFeedForTests(); });
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -210,5 +211,42 @@ describe('v10.5.3 positions stream — price-driven push, not a 5s poll', () => 
     await __tickForTests();
     // the pure decision helper reflects exactly what the poller schedules
     expect(nextDelay(true, true)).toBe(5000);
+  });
+
+  it('liveFeed 100ms tick immediately pushes FUTURES position delta without waiting for 1s poll', async () => {
+    vi.useFakeTimers();
+    try {
+      setView([pos({
+        id: 'fut-1',
+        pair: 'B-BTC_USDT',
+        symbol: 'BTC',
+        market: 'FUTURES',
+        side: 'LONG',
+        qty: 0.1,
+        entryPrice: 60000,
+        ltp: 60000,
+        usdInr: 106,
+        unrealizedPnlUSDT: 0,
+        unrealizedPnlINR: 0,
+      })]);
+      const { res, writes } = mkRes();
+      const req = mkReq();
+      positionsStreamHandler(req, res);
+      await __tickForTests();
+      const ticksBefore = sseFrames(writes).filter(f => f.event === 'tick').length;
+      expect(ticksBefore).toBe(0);
+
+      setTick('FUT_BTC', { price: 60200, time: Date.now() }, 'binance-fut-ws');
+      await vi.advanceTimersByTimeAsync(110);
+
+      const ticksAfter = sseFrames(writes).filter(f => f.event === 'tick');
+      expect(ticksAfter.length).toBe(1);
+      expect(ticksAfter[0].data.ltp).toBe(60200);
+      expect(ticksAfter[0].data.unrealizedPnlUSDT).toBeCloseTo(20, 4);
+      expect(ticksAfter[0].data.unrealizedPnlINR).toBeCloseTo(2120, 2);
+      req.emitClose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

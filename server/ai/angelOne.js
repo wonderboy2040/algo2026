@@ -16,7 +16,7 @@ import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { loadJSON, saveJSON } from '../lib/store.js';
 import { setTick } from '../liveFeed.js';
-import { istDayKey, istMinutes } from '../intraday/time.js';
+import { istDayKey, istMinutes, isNseMarketOpen } from '../intraday/time.js';
 
 const CREDS_FILE = 'mcp-angelone.json';
 const SCRIP_CACHE_FILE = 'angel-scrips-cache.json';
@@ -219,12 +219,27 @@ export async function angelLogin(credsOverride = null) {
   return _session;
 }
 
+let _loginInFlight = null;
+
 async function ensureAngelSession(forceRefresh = false) {
   const today = istDayKey();
   if (!forceRefresh && _session?.jwtToken && _session?.feedToken && _session.dayIST === today) {
     return _session;
   }
-  return angelLogin();
+  if (_loginInFlight && !forceRefresh) {
+    return _loginInFlight;
+  }
+  if (_loginInFlight && forceRefresh) {
+    await _loginInFlight.catch(() => null);
+    const curToday = istDayKey();
+    if (_session?.jwtToken && _session?.feedToken && _session.dayIST === curToday && Date.now() - (_session.loggedInAt || 0) < 3_000) {
+      return _session;
+    }
+  }
+  _loginInFlight = angelLogin().finally(() => {
+    _loginInFlight = null;
+  });
+  return _loginInFlight;
 }
 
 export async function angelPrivate(apiPath, { method = 'POST', body, retryOn401 = true } = {}) {
@@ -242,6 +257,10 @@ export async function angelPrivate(apiPath, { method = 'POST', body, retryOn401 
 
   if ((r.status === 401 || json?.errorcode === 'AG8001' || json?.errorcode === 'AG8002') && retryOn401) {
     await ensureAngelSession(true);
+    // Reconnect WS if active so streaming picks up the rotated feedToken too
+    if (_ws && !_feedStop && angelFeedEnabled()) {
+      try { if (typeof _ws.terminate === 'function') _ws.terminate(); else _ws.close(); } catch { /* ignore */ }
+    }
     return angelPrivate(apiPath, { method, body, retryOn401: false });
   }
 
@@ -851,15 +870,19 @@ const _status = {
   state: 'free', // 'free' | 'connecting' | 'live' | 'reconnecting' | 'error'
   since: null,
   ticks: 0,
+  spotTicks: 0,
+  optionTicks: 0,
   seq: 0,
   subscribed: 0,
   error: null,
   lastTickAt: null,
+  lastOptionTickAt: null,
   lastLoginAt: null,
 };
 
 let _ws = null;
 let _wsPingTimer = null;
+let _wsHandshakeTimer = null;
 let _wsReconnectTimer = null;
 let _feedStop = false;
 let _reconnectDelayMs = 2000;
@@ -869,10 +892,13 @@ export function clearAngelTickCache() {
   _minBars.clear();
   _minDay = null;
   _status.ticks = 0;
+  _status.spotTicks = 0;
+  _status.optionTicks = 0;
   _status.seq = 0;
   _status.since = null;
   _status.subscribed = 0;
   _status.lastTickAt = null;
+  _status.lastOptionTickAt = null;
 }
 
 export function subscribeAngelTicks(fn) {
@@ -951,18 +977,83 @@ function sendWsSubscribe(items) {
     }
     if (!arr.includes(it.token)) arr.push(it.token);
   }
-  const tokenList = [];
+  // Batch in safe <=45-token chunks per exchange so Angel SmartAPI WS 2.0
+  // never drops oversized multi-exchange subscribe frames.
+  const MAX_TOKENS_PER_FRAME = 45;
+  const chunks = [];
   for (const [exchangeType, tokens] of groups.entries()) {
-    tokenList.push({ exchangeType, tokens });
+    for (let i = 0; i < tokens.length; i += MAX_TOKENS_PER_FRAME) {
+      chunks.push([{ exchangeType, tokens: tokens.slice(i, i + MAX_TOKENS_PER_FRAME) }]);
+    }
   }
   try {
-    _ws.send(JSON.stringify({
-      correlationID: 'algo_fno_01',
-      action: 1,
-      params: { mode: 2, tokenList },
-    }));
+    chunks.forEach((tokenList, idx) => {
+      _ws.send(JSON.stringify({
+        correlationID: `algo_fno_${idx + 1}`,
+        action: 1,
+        params: { mode: 2, tokenList },
+      }));
+    });
     _status.subscribed = _tokenMeta.size;
   } catch { /* wait for reconnect */ }
+}
+
+let _chainWarmInFlight = null;
+const _lastChainWarmAtBySym = { NIFTY: 0, SENSEX: 0 };
+const _warmedSpot = { NIFTY: 0, SENSEX: 0 };
+const _pendingChainWarmSpots = {};
+
+function _parseAngelEntrySource(parsed) {
+  return parsed?.source === 'angel-ltp' ? 'angel-ltp' : 'angel-ws';
+}
+
+export async function ensureAngelWeeklyChainSubscribed(spotOverrides = {}, force = false) {
+  if (!angelFeedEnabled()) return 0;
+  if (spotOverrides && typeof spotOverrides === 'object') {
+    for (const [k, v] of Object.entries(spotOverrides)) {
+      if (Number(v) > 0) _pendingChainWarmSpots[String(k).toUpperCase()] = Number(v);
+    }
+  }
+  if (_chainWarmInFlight) return _chainWarmInFlight;
+  _chainWarmInFlight = (async () => {
+    let totalAdded = 0;
+    try {
+      const m = await loadAngelScripMaster().catch(() => null);
+      if (!m || !Array.isArray(m.fnoContracts) || m.fnoContracts.length === 0) return 0;
+      for (let pass = 0; pass < 2; pass++) {
+        const now = Date.now();
+        let anyPassWork = false;
+        for (const u of ['NIFTY', 'SENSEX']) {
+          const overrideSpot = Number(_pendingChainWarmSpots[u]) || 0;
+          delete _pendingChainWarmSpots[u];
+          const spot = overrideSpot || Number(_hub.get(u)?.ltp) || 0;
+          if (!(spot > 0)) continue;
+          if (
+            !force
+            && _warmedSpot[u] > 0
+            && Math.abs(spot - _warmedSpot[u]) < (u === 'SENSEX' ? 300 : 150)
+            && (now - _lastChainWarmAtBySym[u]) < 20_000
+          ) {
+            continue;
+          }
+          anyPassWork = true;
+          const contracts = await getAngelWeeklyOptionContracts(u, '', spot, 10);
+          if (contracts.length > 0) {
+            totalAdded += watchAngelOptionContracts(contracts);
+            _warmedSpot[u] = spot;
+            _lastChainWarmAtBySym[u] = now;
+          }
+        }
+        if (!anyPassWork || Object.keys(_pendingChainWarmSpots).length === 0) break;
+      }
+      return totalAdded;
+    } catch {
+      return totalAdded;
+    } finally {
+      _chainWarmInFlight = null;
+    }
+  })();
+  return _chainWarmInFlight;
 }
 
 function recordMinuteOhlc(symKey, ltp, tsSec, vol) {
@@ -1005,9 +1096,28 @@ export function ingestAngelParsedTick(parsed) {
   const aliases = _tokenRegistry.get(tk);
   if (!meta && !aliases) return false;
 
+  // v21.54.0 [INDEX TICK ORDERING]: the index stream interleaves live ticks
+  // with derived packets that carry an OLD exchange timestamp while still
+  // changing the LTP. Once a newer exchange stamp is in the hub, an older
+  // one is out-of-order and must not overwrite the live price (it made
+  // NIFTY/SENSEX flip between two levels every second). Options are exempt:
+  // their exchange timestamp is the last trade time, which can legitimately
+  // be old for an illiquid contract.
+  if (meta?.kind === 'INDEX' && Number(parsed.tMs) > 0) {
+    const prev = _hub.get(meta.key);
+    const curEx = Number(prev?.exchangeTime) || 0;
+    if (curEx > 0 && Number(parsed.tMs) < curEx) return false;
+  }
+
   _status.ticks += 1;
   _status.seq += 1;
   _status.lastTickAt = Date.now();
+  if (meta?.kind === 'OPTIDX') {
+    _status.optionTicks += 1;
+    _status.lastOptionTickAt = _status.lastTickAt;
+  } else if (meta?.kind === 'INDEX') {
+    _status.spotTicks += 1;
+  }
 
   const change = parsed.prev && parsed.prev > 0 ? r2(((parsed.ltp - parsed.prev) / parsed.prev) * 100) : null;
   const entry = {
@@ -1030,7 +1140,7 @@ export function ingestAngelParsedTick(parsed) {
     strike: meta?.strike || null,
     optType: meta?.optType || null,
     expiry: meta?.expiry || null,
-    source: 'angel-ws',
+    source: _parseAngelEntrySource(parsed),
   };
 
   for (const alias of aliases || [meta.key]) {
@@ -1045,10 +1155,22 @@ export function ingestAngelParsedTick(parsed) {
       volume: entry.volume,
       prevClose: entry.prevClose,
       exchangeTime: entry.exchangeTime,
-    }, 'angel-ws');
+    }, entry.source);
   }
   if (meta?.kind === 'INDEX' || meta?.symbol) {
     recordMinuteOhlc(meta.key, entry.ltp, parsed.t || Math.floor(Date.now() / 1000), entry.volume);
+    if (
+      (meta.key === 'NIFTY' || meta.key === 'SENSEX')
+      && process.env.VITEST !== 'true'
+      && _ws && _ws.readyState === WebSocket.OPEN
+      && (
+        !(_warmedSpot[meta.key] > 0)
+        || Math.abs(entry.ltp - _warmedSpot[meta.key]) >= (meta.key === 'SENSEX' ? 300 : 150)
+      )
+      && Date.now() - (_lastChainWarmAtBySym[meta.key] || 0) > 15_000
+    ) {
+      ensureAngelWeeklyChainSubscribed({ [meta.key]: entry.ltp }).catch(() => {});
+    }
   }
 
   for (const fn of _tickListeners) {
@@ -1189,36 +1311,103 @@ async function connectWsOnce() {
       },
     });
     _ws = ws;
+    if (_wsHandshakeTimer) clearTimeout(_wsHandshakeTimer);
+    _wsHandshakeTimer = setTimeout(() => {
+      _wsHandshakeTimer = null;
+      if (_ws === ws && ws.readyState === WebSocket.CONNECTING) {
+        _status.error = 'Angel WS handshake timeout (12s) — retrying';
+        try { if (typeof ws.terminate === 'function') ws.terminate(); else ws.close(); } catch { /* ignore */ }
+      }
+    }, 12_000);
+    if (_wsHandshakeTimer.unref) _wsHandshakeTimer.unref();
 
+    let lastAnyMsgAt = Date.now();
+    let lastBinaryTickAt = Date.now();
+    let lastOptionBinaryAt = Date.now();
+    let lastOptSoftRearmAt = 0;
     ws.on('open', () => {
       if (_ws !== ws) return;
+      if (_wsHandshakeTimer) { clearTimeout(_wsHandshakeTimer); _wsHandshakeTimer = null; }
+      lastAnyMsgAt = Date.now();
+      lastBinaryTickAt = Date.now();
+      lastOptionBinaryAt = Date.now();
       _status.state = 'live';
       _status.since = Date.now();
       _status.error = null;
       _reconnectDelayMs = 2000;
       const items = [..._tokenMeta.values()].map(m => ({ exchangeType: m.exchangeType, token: m.token }));
       sendWsSubscribe(items);
+      ensureAngelWeeklyChainSubscribed({}, true).then(() => {
+        if (_ws === ws && ws.readyState === WebSocket.OPEN) {
+          refreshAngelOptionTicksIfIdle(null, 3_000).catch(() => {});
+        }
+      }).catch(() => {});
       if (_wsPingTimer) clearInterval(_wsPingTimer);
       _wsPingTimer = setInterval(() => {
-        if (_ws === ws && ws.readyState === WebSocket.OPEN) {
-          try { ws.send('ping'); } catch { /* ignore */ }
+        if (_ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        const now = Date.now();
+        const hasOptSubs = [..._tokenMeta.values()].some(m => m?.kind === 'OPTIDX');
+        const noFrames = now - lastAnyMsgAt > 65_000;
+        const noBinaryInSession = _tokenMeta.size > 0 && isNseMarketOpen() && (now - lastBinaryTickAt > 30_000);
+        const optSilentMs = now - lastOptionBinaryAt;
+        const noOptionBinaryLong = hasOptSubs && isNseMarketOpen() && optSilentMs > 35_000;
+        if (noFrames || noBinaryInSession || noOptionBinaryLong) {
+          _status.error = noOptionBinaryLong
+            ? 'Angel WS option binary starvation (>35s) — reconnecting'
+            : noBinaryInSession
+              ? 'Angel WS binary tick starvation (>30s) — reconnecting'
+              : 'Angel WS silence timeout (>65s) — reconnecting';
+          _session = null; // ensure fresh feedToken on reconnect
+          try { if (typeof ws.terminate === 'function') ws.terminate(); else ws.close(); } catch { /* ignore */ }
+          return;
         }
-      }, 25_000);
+        // Soft option re-arm at >=15s option silence: re-send NFO/BFO subscribe + batch quote fallback
+        if (hasOptSubs && isNseMarketOpen() && optSilentMs > 15_000 && (now - lastOptSoftRearmAt) > 14_000) {
+          lastOptSoftRearmAt = now;
+          const optItems = [..._tokenMeta.values()]
+            .filter(m => m?.kind === 'OPTIDX')
+            .map(m => ({ exchangeType: m.exchangeType, token: m.token }));
+          if (optItems.length > 0) sendWsSubscribe(optItems);
+          refreshAngelOptionTicksIfIdle(null, 4_000).catch(() => {});
+        }
+        try { ws.send('ping'); } catch { /* ignore */ }
+      }, 15_000);
       if (_wsPingTimer.unref) _wsPingTimer.unref();
     });
 
     ws.on('message', (data, isBinary) => {
-      if (_feedStop || !isBinary) return;
+      if (_feedStop) return;
+      lastAnyMsgAt = Date.now();
+      if (!isBinary) {
+        const txt = String(data || '').trim();
+        if (txt && txt.toLowerCase() !== 'pong') {
+          try {
+            const j = JSON.parse(txt);
+            if (j?.errorCode || j?.message || j?.ak === 'nk') {
+              _status.error = String(j.message || j.errorCode || txt).slice(0, 160);
+            }
+          } catch { /* ignore non-JSON text frame */ }
+        }
+        return;
+      }
+      lastBinaryTickAt = Date.now();
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
       const parsed = parseAngelBinaryPacket(buf);
-      if (parsed) ingestAngelParsedTick(parsed);
+      if (parsed) {
+        if (parsed.exchangeType === EXCH_TYPE.NFO || parsed.exchangeType === EXCH_TYPE.BFO) {
+          lastOptionBinaryAt = lastBinaryTickAt;
+        }
+        ingestAngelParsedTick(parsed);
+      }
     });
 
     ws.on('error', (err) => {
+      if (_wsHandshakeTimer) { clearTimeout(_wsHandshakeTimer); _wsHandshakeTimer = null; }
       _status.error = String(err?.message || err).slice(0, 160);
     });
 
     ws.on('close', () => {
+      if (_wsHandshakeTimer) { clearTimeout(_wsHandshakeTimer); _wsHandshakeTimer = null; }
       if (_wsPingTimer) { clearInterval(_wsPingTimer); _wsPingTimer = null; }
       if (_ws === ws) _ws = null;
       if (!_feedStop && angelFeedEnabled()) {
@@ -1270,6 +1459,7 @@ export function startAngelFeed() {
 
 export function stopAngelFeed() {
   _feedStop = true;
+  if (_wsHandshakeTimer) { clearTimeout(_wsHandshakeTimer); _wsHandshakeTimer = null; }
   if (_wsReconnectTimer) { clearTimeout(_wsReconnectTimer); _wsReconnectTimer = null; }
   if (_wsPingTimer) { clearInterval(_wsPingTimer); _wsPingTimer = null; }
   if (_ws) {
@@ -1281,12 +1471,17 @@ export function stopAngelFeed() {
 
 let _spotRefreshInFlight = null;
 let _lastSpotRefreshAt = 0;
+// v21.54.0 [SPOT-FRESHNESS]: WS index pushes are sparse (~0.5-0.7 Hz), so the
+// REST LTP fallback is what keeps NIFTY/SENSEX sub-second. Its outcome was
+// invisible (silent catch) — count it so /api/ai/angel/status shows whether
+// the fallback actually lands or is being rate-limited/rejected.
+const _spotStats = { attempts: 0, ok: 0, fail: 0, lastOkAt: null, bySymbol: {} };
 
 /**
  * Ultrafast SmartAPI LTP fallback for NIFTY & SENSEX spots whenever WS ticks
  * pause/idle (> maxAgeMs), ensuring real-time index display stays sub-second.
  */
-export async function refreshAngelSpotTicksIfIdle(maxAgeMs = 1800) {
+export async function refreshAngelSpotTicksIfIdle(maxAgeMs = 900) {
   if (!angelFeedEnabled() || !angelConnected()) return false;
   if (!_session?.jwtToken || _session.dayIST !== istDayKey()) return false;
   const now = Date.now();
@@ -1303,6 +1498,9 @@ export async function refreshAngelSpotTicksIfIdle(maxAgeMs = 1800) {
     await Promise.allSettled(targets.map(async (sym) => {
       const info = ANGEL_INDEX_TOKENS[sym];
       if (!info) return;
+      const st = _spotStats.bySymbol[sym] || (_spotStats.bySymbol[sym] = { attempts: 0, ok: 0, fail: 0, lastErr: null });
+      st.attempts += 1;
+      _spotStats.attempts += 1;
       try {
         const res = await angelPrivate('/rest/secure/angelbroking/order/v1/getLtpData', {
           method: 'POST',
@@ -1327,14 +1525,196 @@ export async function refreshAngelSpotTicksIfIdle(maxAgeMs = 1800) {
             vol: 0,
             t: Math.floor(Date.now() / 1000),
             tMs: Date.now(),
+            source: 'angel-ltp',
           });
           anyOk = true;
+          st.ok += 1;
+          _spotStats.ok += 1;
+          _spotStats.lastOkAt = Date.now();
+        } else {
+          st.fail += 1;
+          _spotStats.fail += 1;
         }
-      } catch { /* non-fatal spot poll */ }
+      } catch (e) {
+        st.fail += 1;
+        _spotStats.fail += 1;
+        st.lastErr = String(e?.message || e).slice(0, 120);
+      }
     }));
     return anyOk;
   })().finally(() => { _spotRefreshInFlight = null; });
   return _spotRefreshInFlight;
+}
+
+let _optRefreshInFlight = null;
+let _lastOptRefreshAt = 0;
+const _optStats = { attempts: 0, ok: 0, fail: 0, lastOkAt: null, lastErr: null };
+
+/**
+ * Batch SmartAPI `/market/v1/quote/` (`mode: LTP`) backstop for subscribed or
+ * target option contracts whose WS tick is absent or older than `maxAgeMs`.
+ * Prioritizes explicit targets & ATM strikes across BOTH NFO + BFO, and chunks
+ * <=50 tokens per Angel API frame (never starving SENSEX beyond NIFTY!).
+ */
+export async function refreshAngelOptionTicksIfIdle(contractsOrNull = null, maxAgeMs = 10_000, priorityContracts = null) {
+  if (!angelFeedEnabled() || !angelConnected()) return 0;
+  try { await ensureAngelSession(false); } catch { return 0; }
+  const now = Date.now();
+
+  const seenTk = new Set();
+  const candidates = [];
+  let hasNeverTickedExplicit = false;
+
+  const pushContract = (c, isPriority = false) => {
+    if (!c?.token) return;
+    const exchType = Number(c.exchangeType) || (c.exchange === 'BFO' ? EXCH_TYPE.BFO : EXCH_TYPE.NFO);
+    const exchName = exchType === EXCH_TYPE.BFO ? 'BFO' : 'NFO';
+    const tok = String(c.token).trim();
+    const tk = `${exchType}:${tok}`;
+    if (seenTk.has(tk)) return;
+    if (!_tokenMeta.has(tk)) watchAngelOptionContracts([{ ...c, token: tok, exchangeType: exchType, exchange: exchName }]);
+    const meta = _tokenMeta.get(tk);
+    const hubTick = meta?.key ? _hub.get(meta.key) : null;
+    if (!hubTick && isPriority) hasNeverTickedExplicit = true;
+    if (!hubTick || (now - hubTick.receivedAt) > maxAgeMs) {
+      seenTk.add(tk);
+      candidates.push({
+        exchangeType: exchType,
+        exchange: exchName,
+        token: tok,
+        prevClose: hubTick?.prevClose || 0,
+        priority: isPriority ? 0 : 1,
+        underlying: meta?.underlying || c.underlying || (exchType === EXCH_TYPE.BFO ? 'SENSEX' : 'NIFTY'),
+        strike: Number(meta?.strike || c.strike) || 0,
+      });
+    }
+  };
+
+  if (Array.isArray(priorityContracts) && priorityContracts.length > 0) {
+    for (const c of priorityContracts) pushContract(c, true);
+  }
+  if (Array.isArray(contractsOrNull) && contractsOrNull.length > 0) {
+    for (const c of contractsOrNull) pushContract(c, true);
+  } else {
+    const spotN = Number(_hub.get('NIFTY')?.ltp) || 0;
+    const spotS = Number(_hub.get('SENSEX')?.ltp) || 0;
+    const nfoList = [];
+    const bfoList = [];
+    for (const meta of _tokenMeta.values()) {
+      if (!meta || meta.kind !== 'OPTIDX' || !meta.token) continue;
+      const hubTick = _hub.get(meta.key);
+      if (!hubTick || (now - hubTick.receivedAt) > maxAgeMs) {
+        const sp = meta.exchangeType === EXCH_TYPE.BFO ? spotS : spotN;
+        const dist = (sp > 0 && meta.strike > 0) ? Math.abs(meta.strike - sp) / (meta.exchangeType === EXCH_TYPE.BFO ? 100 : 50) : 50;
+        const row = {
+          exchangeType: meta.exchangeType,
+          exchange: meta.exchangeType === EXCH_TYPE.BFO ? 'BFO' : 'NFO',
+          token: meta.token,
+          prevClose: hubTick?.prevClose || 0,
+          dist,
+        };
+        if (meta.exchangeType === EXCH_TYPE.BFO) bfoList.push(row);
+        else nfoList.push(row);
+      }
+    }
+    nfoList.sort((a, b) => a.dist - b.dist);
+    bfoList.sort((a, b) => a.dist - b.dist);
+    // Interleave nearest-to-ATM NIFTY & SENSEX pairs so both venues always get equal priority
+    const maxLen = Math.max(nfoList.length, bfoList.length);
+    for (let i = 0; i < maxLen; i++) {
+      for (const sideRow of [nfoList[i], bfoList[i]]) {
+        if (!sideRow) continue;
+        const tk = `${sideRow.exchangeType}:${sideRow.token}`;
+        if (seenTk.has(tk)) continue;
+        seenTk.add(tk);
+        candidates.push({ ...sideRow, priority: 2 });
+      }
+    }
+  }
+  if (candidates.length === 0) return 0;
+  if (!hasNeverTickedExplicit && now - _lastOptRefreshAt < 1_500) return 0;
+  if (_optRefreshInFlight) return _optRefreshInFlight;
+  _lastOptRefreshAt = now;
+
+  _optRefreshInFlight = (async () => {
+    let updated = 0;
+    const chunks = [];
+    for (let i = 0; i < Math.min(candidates.length, 100); i += 50) {
+      chunks.push(candidates.slice(i, i + 50));
+    }
+    for (const chunk of chunks) {
+      const byExch = {};
+      const prevByToken = new Map();
+      for (const it of chunk) {
+        if (!byExch[it.exchange]) byExch[it.exchange] = [];
+        if (!byExch[it.exchange].includes(it.token)) byExch[it.exchange].push(it.token);
+        prevByToken.set(`${it.exchangeType}:${it.token}`, it.prevClose || 0);
+      }
+      _optStats.attempts += 1;
+      try {
+        const resp = await angelPrivate('/rest/secure/angelbroking/market/v1/quote/', {
+          method: 'POST',
+          body: { mode: 'LTP', exchangeTokens: byExch },
+        });
+        const fetched = Array.isArray(resp?.fetched) ? resp.fetched : [];
+        const tsNow = Date.now();
+        let batchOk = 0;
+        for (const row of fetched) {
+          const ltp = Number(row?.ltp);
+          const token = String(row?.symbolToken || '').trim();
+          const exch = String(row?.exchange || '').toUpperCase();
+          const exchangeType = exch === 'BFO' ? EXCH_TYPE.BFO : EXCH_TYPE.NFO;
+          if (!(ltp > 0) || !token) continue;
+          const prev = prevByToken.get(`${exchangeType}:${token}`) || Number(row?.close) || ltp;
+          if (ingestAngelParsedTick({
+            mode: 2,
+            exchangeType,
+            token,
+            ltp,
+            open: Number(row?.open) || ltp,
+            high: Number(row?.high) || ltp,
+            low: Number(row?.low) || ltp,
+            prev,
+            vol: Number(row?.tradeVolume) || 0,
+            t: Math.floor(tsNow / 1000),
+            tMs: tsNow,
+            source: 'angel-ltp',
+          })) {
+            updated += 1;
+            batchOk += 1;
+          }
+        }
+        if (batchOk > 0) {
+          _optStats.ok += 1;
+          _optStats.lastOkAt = tsNow;
+          _optStats.lastErr = null;
+        }
+      } catch (e) {
+        _optStats.fail += 1;
+        _optStats.lastErr = String(e?.message || e).slice(0, 120);
+      }
+    }
+    return updated;
+  })().finally(() => { _optRefreshInFlight = null; });
+  return _optRefreshInFlight;
+}
+
+export async function resyncAngelFeed(priorityContracts = null) {
+  if (!angelFeedEnabled() || !angelConnected()) return { ok: false, reason: 'Angel One not in real-time mode' };
+  await ensureAngelSession(false).catch(() => null);
+  if (!_ws || _ws.readyState !== WebSocket.OPEN) {
+    startAngelFeed();
+  }
+  await refreshAngelSpotTicksIfIdle(0).catch(() => false);
+  await ensureAngelWeeklyChainSubscribed({}, true).catch(() => 0);
+  if (_ws && _ws.readyState === WebSocket.OPEN) {
+    const optItems = [..._tokenMeta.values()]
+      .filter(m => m?.kind === 'OPTIDX')
+      .map(m => ({ exchangeType: m.exchangeType, token: m.token }));
+    if (optItems.length > 0) sendWsSubscribe(optItems);
+  }
+  const updated = await refreshAngelOptionTicksIfIdle(null, 0, priorityContracts).catch(() => 0);
+  return { ok: true, updated, ...angelPublicStatus() };
 }
 
 let _histWarmupInFlight = null;
@@ -1438,11 +1818,16 @@ export function angelPublicStatus() {
     error: _status.error,
     subscribed: _status.subscribed || _tokenMeta.size,
     ticks: _status.ticks,
+    spotTicks: _status.spotTicks,
+    optionTicks: _status.optionTicks,
     seq: _status.seq,
     since: _status.since,
     lastTickAt: _status.lastTickAt,
+    lastOptionTickAt: _status.lastOptionTickAt,
     clientCode: c?.clientCode || null,
     scrips: angelScripMasterStatus(),
+    spotRefresh: _spotStats,
+    optionRefresh: _optStats,
   };
 }
 
@@ -1513,6 +1898,13 @@ export function __resetAngelForTests() {
   stopAngelFeed();
   _envDisabledForTests = true;
   _session = null;
+  _loginInFlight = null;
+  _warmedSpot.NIFTY = 0;
+  _warmedSpot.SENSEX = 0;
+  _lastChainWarmAtBySym.NIFTY = 0;
+  _lastChainWarmAtBySym.SENSEX = 0;
+  for (const k of Object.keys(_pendingChainWarmSpots)) delete _pendingChainWarmSpots[k];
+  _lastOptRefreshAt = 0;
   _scrips = { data: null, updatedAt: 0, loading: null };
   _tokenMeta.clear();
   _tokenRegistry.clear();

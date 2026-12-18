@@ -138,6 +138,8 @@ import {
   closeNseFnoLivePosition,
   watchNseFnoLivePositions,
   nseFnoStreamHandler,
+  getNseFnoLiveTicksSnapshot,
+  getNseFnoChainSnapshot,
   ensureNseFnoSniperArmed,
 } from './nseFnoEngine.js';
 import {
@@ -149,6 +151,7 @@ import {
   angelProfile,
   angelPublicStatus,
   startAngelFeed,
+  resyncAngelFeed,
 } from './angelOne.js';
 import { runBacktest } from './backtest.js';
 // v10.8 PRO #2: NL Custom Strategy Lab — description → bounded rules → replay
@@ -2809,13 +2812,22 @@ export function registerAITradingRoutes(app, deps) {
   app.get('/api/ai/nse-fno/chain', async (req, res) => {
     try {
       const sym = String(req.query.symbol || 'NIFTY').toUpperCase() === 'SENSEX' ? 'SENSEX' : 'NIFTY';
-      const out = await getOptionsDesk(sym);
+      const out = await getNseFnoChainSnapshot(sym);
       res.json(out);
     } catch (e) {
       jsonError(res, 500, 'nse fno chain failed', e);
     }
   });
   app.get('/api/ai/nse-fno/stream', nseFnoStreamHandler);
+  app.get('/api/ai/nse-fno/live-ticks', async (req, res) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      const sinceSeq = req.query.sinceSeq != null ? Number(req.query.sinceSeq) : -1;
+      res.json(await getNseFnoLiveTicksSnapshot(sinceSeq));
+    } catch (e) {
+      jsonError(res, 500, 'nse fno live ticks failed', e);
+    }
+  });
 
   // ---------------- Angel One SmartAPI + WS 2.0 (market-lab-main parity) ----------------
   app.get('/api/ai/angel/status', async (req, res) => {
@@ -2860,6 +2872,13 @@ export function registerAITradingRoutes(app, deps) {
       res.json(angelDisconnect());
     } catch (e) {
       jsonError(res, 500, 'angel disconnect failed', e);
+    }
+  });
+  app.post('/api/ai/angel/resync', async (_req, res) => {
+    try {
+      res.json(await resyncAngelFeed());
+    } catch (e) {
+      jsonError(res, 500, 'angel resync failed', e);
     }
   });
 
