@@ -867,6 +867,54 @@ export function bookPaperT1Partial(id, price) {
   return { ok: true, trade: t, t1Pct, note };
 }
 
+/**
+ * v21.53.0 SMART SL TRAIL — optional pre-TP1 partial booking (paper only).
+ * Books 25–33% (default 30%) of the position once the smart trail is armed AND
+ * price is at/above the partial target (+0.75R by default or TP1). The runner
+ * stays open on the structure trail. Idempotent latch `smartPartialBooked`.
+ * Only ever moves qty out of an OPEN paper trade — never touches LIVE orders.
+ */
+export function bookPaperSmartPartial(id, price, pct = 0.30, meta = {}) {
+  const t = _state.trades.find(x => x.id === id && x.status !== 'CLOSED');
+  if (!t) return { ok: false, error: 'Open paper trade not found' };
+  if (t.t1Hit === true) return { ok: false, error: 'T1 already booked' };
+  if (t.smartPartialBooked === true) return { ok: false, error: 'Smart partial already booked' };
+  const px = Number(price);
+  if (!(px > 0)) return { ok: false, error: 'Invalid price' };
+  const entry = Number(t.entry) || 0;
+  if (!(entry > 0)) return { ok: false, error: 'Missing entry' };
+  const isLong = t.direction === 'LONG';
+  const anchor = Number(t.initialStopLoss) > 0 ? Number(t.initialStopLoss) : Number(t.stopLoss);
+  const risk = Math.abs(entry - anchor) || 0;
+  const favorableMove = isLong ? px - entry : entry - px;
+  if (!(favorableMove > 0)) return { ok: false, error: 'Not in profit — partial booking refused' };
+  if (risk > 0 && favorableMove / risk < 0.5) return { ok: false, error: 'Below minimum +0.5R profit for partial' };
+  const totalQty = Number(t.qty) || 0;
+  const remRaw = Number(t.remainingQty);
+  const rem = Number.isFinite(remRaw) && remRaw > 0 ? remRaw : totalQty;
+  if (!(rem > 1e-9)) return { ok: false, error: 'No remaining qty' };
+  const pctClamped = +Math.max(0.25, Math.min(0.33, Number(pct) || 0.30)).toFixed(2);
+  const baseQty = totalQty > 0 ? totalQty : rem;
+  let partQty;
+  if (_isUsdDesk(_marketOfTrade(t))) {
+    partQty = +((baseQty * pctClamped).toFixed(4));
+  } else {
+    partQty = Math.floor(baseQty * pctClamped);
+  }
+  if (!(partQty > 0)) return { ok: false, error: 'Partial qty too small to split' };
+  if (partQty >= rem - 1e-9) return { ok: false, error: 'Partial would book whole position' };
+  _closePart(t, partQty, px, String(meta.reason || 'SMART_PARTIAL_BOOK').slice(0, 40));
+  if (t.status !== 'CLOSED') t.status = 'PARTIAL';
+  t.smartPartialBooked = true;
+  t.smartPartialAt = Date.now();
+  t.smartPartialPct = pctClamped;
+  t.smartPartialQty = partQty;
+  t.smartPartialPrice = px;
+  if (meta.atR != null && Number.isFinite(Number(meta.atR))) t.smartPartialAtR = Number(meta.atR);
+  _persist();
+  return { ok: true, booked: true, qty: partQty, pct: pctClamped, price: px, trade: t };
+}
+
 export function closePaperTrade(id, quotes, reason = 'MANUAL') {
   const t = _state.trades.find(x => x.id === id && x.status !== 'CLOSED');
   if (!t) return { error: 'Open paper trade not found.' };
@@ -934,6 +982,36 @@ export function updatePaperTradeStopLoss(idOrSymbol, newStopLoss, marketHint = n
     _persist();
   }
   return { ok: true, updated: improved, stopLoss: t.stopLoss, trade: t };
+}
+
+/**
+ * v21.53.0 SMART SL TRAIL — one-time HARD catastrophic stop placement (paper
+ * only). The smart 2-layer design keeps a hard backstop at the FARTHER of the
+ * initial SL and 1.2×ATR from entry. This helper may widen a paper trade's SL
+ * to that hard level ONCE (only while no soft trail is locked yet); every
+ * later update still goes through the ratchet-only updatePaperTradeStopLoss.
+ * Never called for LIVE positions.
+ */
+export function setPaperSmartHardStop(id, hardSl) {
+  const sl = Number(hardSl);
+  if (!(sl > 0)) return { ok: false, error: 'Invalid hard SL' };
+  const t = _state.trades.find(x => x.id === id && x.status !== 'CLOSED');
+  if (!t) return { ok: false, error: 'Open paper trade not found' };
+  if (t.t1Hit === true || t.smartPartialBooked === true) return { ok: false, error: 'Trail already progressed' };
+  if (t.smartHardStopAt != null) return { ok: false, error: 'Hard stop already set' };
+  const isLong = t.direction === 'LONG';
+  const curSl = Number(t.stopLoss) || 0;
+  const rounded = _roundForTrade(sl, t);
+  const wider = curSl > 0 && (isLong ? rounded < curSl : rounded > curSl);
+  t.smartHardStop = rounded;
+  t.smartHardStopAt = Date.now();
+  if (wider) {
+    t.stopLoss = rounded;
+    _persist();
+    return { ok: true, updated: true, stopLoss: t.stopLoss, prevStopLoss: curSl, trade: t };
+  }
+  _persist();
+  return { ok: true, updated: false, stopLoss: t.stopLoss, trade: t };
 }
 
 /** Backfills missing Angel One contract identifiers (`tradingSymbol`, `token`, `exchange`)

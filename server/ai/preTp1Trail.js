@@ -372,3 +372,601 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
     reason: applied ? 'applied' : (input.allowMove === false ? 'move_not_allowed' : 'shadow'),
   };
 }
+
+// ============================================================
+// v21.53.0 [SMART 2-LAYER SL TRAIL] — user-approved design
+// ------------------------------------------------------------
+// 1. TWO LAYERS:
+//   • HARD catastrophic SL = wider of initial SL and 1.2×ATR from entry
+//     (fixed backstop; only ever wider than initial, never tighter).
+//   • SOFT trail SL = updated ONLY on a newly closed trigger candle (5m in
+//     PRIMARY_5M):  peak − max(0.6×ATR, givebackR×R)  (SHORT mirror).
+//     Ratchet-only in normal conditions; pullback-hold / confirmed-reversal
+//     are the only explicit exceptions.
+// 2. PULLBACK-AWARE HOLD:
+//   • `classifyPullbackVsReversal` verdict PULLBACK + price inside the
+//     structure/ATR band → keep the soft SL BELOW structure low (above
+//     structure high for SHORT) with a small ATR buffer. Do NOT drag it up
+//     to the fee floor (that caused premature fee-floor stop-outs).
+//   • CONFIRMED_REVERSAL → bypass hysteresis/cooldown and tighten to the
+//     no-loss floor; exit ladder handles the reversal close.
+// 3. NOISE BAND + HYSTERESIS:
+//   • no-loss floor = feeFloor + max(0.15R, 0.25×ATR, 2×spread)
+//   • arm only when peakR ≥ max(0.6R, feeR+0.20R) OR TP1 hit
+//   • SL move minimum step ≥ 0.08R and cooldown between moves
+// 4. VOL / REGIME ADAPTIVE:
+//   • existing HIGH/EXTREME wider giveback table + ATR percentile (≥80th →
+//     ×1.20 wider, ≤25th → ×0.90)
+//   • falling-volume pullback → HOLD (no tighten)
+//   • rising-volume breakdown → tighten giveback ×0.70
+// 5. OPTIONAL PARTIAL BOOKING:
+//   • at +0.75R or TP1 hit → plan books 25–33% (default 30%); runner stays
+//     on the structure trail. Execution is paper-only & opt-in.
+//
+// PURE module: no exchange calls, no book writes. Enforce/shadow/off mode is
+// resolved by the caller (LIVE is forced to shadow by the engine).
+// ============================================================
+
+export const SMART_SL_TRAIL_MODES = Object.freeze(['enforce', 'shadow', 'off']);
+
+export const SMART_SL_DEFAULTS = Object.freeze({
+  minArmR: 0.60,
+  feeArmPadR: 0.20,
+  hardAtrMult: 1.2,
+  trailAtrMult: 0.6,
+  noiseArmR: 0.15,
+  noiseAtrMult: 0.25,
+  noiseSpreadMult: 2,
+  minStepR: 0.08,
+  cooldownMs: 60_000,
+  structureLookback: 8,
+  structureBufferAtr: 0.15,
+  pullbackMaxGivebackAtr: 3.0,
+  pullbackBreakAtr: 0.25,
+  atrPercentileWide: 80,
+  atrPercentileLow: 25,
+  atrPercentileWideMult: 1.20,
+  atrPercentileLowMult: 0.90,
+  risingVolRatio: 1.25,
+  fallingVolRatio: 0.85,
+  risingVolTightenMult: 0.70,
+  partialAtR: 0.75,
+  partialPctMin: 0.25,
+  partialPctMax: 0.33,
+});
+
+function _normCandleRow(c) {
+  if (!c || typeof c !== 'object') return null;
+  const pick = (keys) => {
+    for (const k of keys) {
+      const v = Number(c[k]);
+      if (Number.isFinite(v)) return v;
+    }
+    return null;
+  };
+  const close = pick(['close', 'c', 'last', 'closePrice']);
+  if (!(close > 0)) return null;
+  const open = pick(['open', 'o', 'openPrice']);
+  const high = pick(['high', 'h']);
+  const low = pick(['low', 'l']);
+  const volume = pick(['volume', 'v', 'vol', 'base_volume']);
+  const tsRaw = pick(['ts', 'time', 't', 'open_time', 'openTime', 'timestamp']);
+  const ts = tsRaw != null && tsRaw > 0 ? (tsRaw < 1e11 ? tsRaw * 1000 : tsRaw) : null;
+  const o = open != null && open > 0 ? open : close;
+  const h = high != null && high > 0 ? high : Math.max(o, close);
+  const l = low != null && low > 0 ? low : Math.min(o, close);
+  return {
+    ts, open: o, high: h, low: l, close,
+    volume: volume != null && volume >= 0 ? volume : null,
+  };
+}
+
+/** Alias-tolerant, ascending, timestamp-de-duplicated closed-candle list. */
+export function normalizeClosedCandles(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const out = [];
+  for (const r of rows) {
+    const c = _normCandleRow(r);
+    if (c) out.push(c);
+  }
+  if (out.length === 0) return [];
+  if (out.some(c => c.ts != null)) {
+    const byTs = new Map();
+    for (const c of out) {
+      const k = c.ts != null ? String(c.ts) : `nots-${byTs.size}`;
+      byTs.set(k, c);
+    }
+    return [...byTs.values()].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+  }
+  return out;
+}
+
+function _trueRanges(bars) {
+  const trs = [];
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    if (i === 0) { trs.push(Math.max(0, b.high - b.low)); continue; }
+    const pc = bars[i - 1].close;
+    trs.push(Math.max(b.high - b.low, Math.abs(b.high - pc), Math.abs(b.low - pc)));
+  }
+  return trs;
+}
+
+function _mean(arr) {
+  if (!arr.length) return null;
+  let s = 0;
+  for (const v of arr) s += v;
+  return s / arr.length;
+}
+
+/** Simple Wilder-style ATR (mean true range) from closed candles; null if <2 bars. */
+export function atrFromClosedCandles(rows, period = 14) {
+  const bars = normalizeClosedCandles(rows);
+  if (bars.length < 2) return null;
+  const trs = _trueRanges(bars);
+  const n = Math.max(2, Math.min(Math.max(1, Number(period) || 14), trs.length));
+  return _mean(trs.slice(-n));
+}
+
+/** Where today's ATR sits in its recent distribution (0..100); null if thin data. */
+export function atrPercentileFromCandles(rows, period = 14, lookback = 96) {
+  const bars = normalizeClosedCandles(rows);
+  if (bars.length < Math.max(period + 6, 20)) return null;
+  const p = Math.max(2, Number(period) || 14);
+  const trs = _trueRanges(bars);
+  const series = [];
+  for (let i = p - 1; i < trs.length; i++) {
+    const atr = _mean(trs.slice(i - p + 1, i + 1));
+    if (atr > 0) series.push(atr);
+  }
+  if (series.length < 12) return null;
+  const current = series[series.length - 1];
+  const window = series.slice(-Math.min(series.length, Math.max(12, Number(lookback) || 96)));
+  let atOrBelow = 0;
+  for (const v of window) if (v <= current) atOrBelow++;
+  return Math.round((atOrBelow / window.length) * 100);
+}
+
+function _structureFromBars(bars, isLong, atrAbs, spreadAbs, lookback) {
+  if (!Array.isArray(bars) || bars.length === 0) return null;
+  const n = Math.max(2, Math.min(Math.max(2, Number(lookback) || 8), bars.length));
+  const win = bars.slice(-n);
+  const priorWin = bars.length >= 2 ? bars.slice(-n - 1, -1) : win;
+  const lows = win.map(b => b.low).filter(v => v > 0);
+  const highs = win.map(b => b.high).filter(v => v > 0);
+  if (!lows.length || !highs.length) return null;
+  const swingLow = Math.min(...lows);
+  const swingHigh = Math.max(...highs);
+  const priorLows = priorWin.map(b => b.low).filter(v => v > 0);
+  const priorHighs = priorWin.map(b => b.high).filter(v => v > 0);
+  const priorLow = priorLows.length ? Math.min(...priorLows) : swingLow;
+  const priorHigh = priorHighs.length ? Math.max(...priorHighs) : swingHigh;
+  const last = bars[bars.length - 1];
+  const buffer = Math.max(atrAbs > 0 ? atrAbs * SMART_SL_DEFAULTS.structureBufferAtr : 0, spreadAbs || 0);
+  return {
+    lookback: n,
+    swingLow: _r6(swingLow),
+    swingHigh: _r6(swingHigh),
+    priorLow: _r6(priorLow),
+    priorHigh: _r6(priorHigh),
+    buffer: _r6(buffer),
+    structureSl: _r6(isLong ? swingLow - buffer : swingHigh + buffer),
+    closedBreak: isLong ? (last.close < priorLow) : (last.close > priorHigh),
+  };
+}
+
+function _volumeRegime(bars, isLong) {
+  if (!Array.isArray(bars) || bars.length < 3) return { regime: 'normal', volRatio: null, adverse: false };
+  const last = bars[bars.length - 1];
+  if (!(last.volume > 0)) return { regime: 'normal', volRatio: null, adverse: false };
+  const prevVols = bars.slice(Math.max(0, bars.length - 11), bars.length - 1)
+    .map(b => b.volume).filter(v => v > 0);
+  if (prevVols.length < 2) return { regime: 'normal', volRatio: null, adverse: false };
+  const avg = _mean(prevVols);
+  if (!(avg > 0)) return { regime: 'normal', volRatio: null, adverse: false };
+  const volRatio = +(last.volume / avg).toFixed(2);
+  const refClose = bars.length >= 2 ? bars[bars.length - 2].close : last.open;
+  const adverse = isLong ? last.close < refClose : last.close > refClose;
+  let regime = 'normal';
+  if (adverse && volRatio >= SMART_SL_DEFAULTS.risingVolRatio) regime = 'rising_volume_breakdown';
+  else if (adverse && volRatio <= SMART_SL_DEFAULTS.fallingVolRatio) regime = 'falling_volume_pullback';
+  else if (!adverse && volRatio >= SMART_SL_DEFAULTS.risingVolRatio) regime = 'rising_volume_continuation';
+  return { regime, volRatio, adverse };
+}
+
+/**
+ * Pure smart 2-layer SL evaluator.
+ *
+ * @param {object} input (see SMART_SL_DEFAULTS +):
+ *   mode, side, entry, initialStopLoss, currentStopLoss, peakPrice, ltp, risk,
+ *   feeFloor, volClass, momentumState, atrPct?, atrAbs?, closedCandles?,
+ *   state? (previous persisted smart state), pullbackVerdict?,
+ *   pullbackConfirmed?, spread?, spreadPct?, t1?, tp1Hit?, allowMove?,
+ *   openedAt?, now?, minArmR?, minBufferR?, minAgeMs?, minCushionR?,
+ *   minStepR?, cooldownMs?, partialEnabled?, partialBooked?, partialAtR?,
+ *   partialPct?
+ */
+export function evaluateSmartSlTrail(input = {}) {
+  const D = SMART_SL_DEFAULTS;
+  const mode = _mode(input.mode, 'off');
+  const side = String(input.side || '').toUpperCase();
+  const isLong = side === 'LONG';
+  const entry = _num(input.entry);
+  const initialSl = _num(input.initialStopLoss);
+  const currentSl = _num(input.currentStopLoss, initialSl);
+  const ltp = _num(input.ltp);
+  const risk = _num(input.risk, Math.abs(entry - initialSl));
+  const feeFloor = _num(input.feeFloor);
+  const profile = _profile(input.volClass, input.momentumState, input);
+  const now = _num(input.now, 0);
+  const openedAt = _num(input.openedAt, 0);
+  const prevState = (input.state && typeof input.state === 'object') ? input.state : {};
+
+  const bars = normalizeClosedCandles(input.closedCandles);
+  const lastBar = bars.length ? bars[bars.length - 1] : null;
+  const lastCandleTs = lastBar?.ts != null ? Number(lastBar.ts) : 0;
+  const lastCandleKey = lastBar
+    ? (lastCandleTs > 0 ? String(lastCandleTs) : `${bars.length}:${lastBar.open}:${lastBar.high}:${lastBar.low}:${lastBar.close}`)
+    : null;
+  const prevCandleKey = prevState.closedCandleKey || (Number(prevState.closedCandleTs) > 0 ? String(Number(prevState.closedCandleTs)) : null);
+  const newClosedCandle = Boolean(lastBar && lastCandleKey !== prevCandleKey);
+
+  const atrPctIn = _num(input.atrPct, 0);
+  let atrAbs = _num(input.atrAbs, 0);
+  let atrSource = atrAbs > 0 ? 'explicit' : null;
+  if (!(atrAbs > 0) && atrPctIn > 0 && entry > 0) {
+    atrAbs = entry * atrPctIn / 100;
+    atrSource = 'atrPct';
+  }
+  if (!(atrAbs > 0)) {
+    const computed = atrFromClosedCandles(bars, 14);
+    if (computed > 0) { atrAbs = computed; atrSource = 'closed_candles'; }
+  }
+  if (!(atrAbs > 0)) { atrAbs = 0; atrSource = null; }
+
+  const spreadAbs = _num(input.spread, 0) > 0
+    ? _num(input.spread, 0)
+    : (_num(input.spreadPct, 0) > 0 && entry > 0 ? entry * _num(input.spreadPct, 0) / 100 : 0);
+
+  const base = {
+    version: 'smart-sl-v1',
+    mode,
+    available: mode !== 'off',
+    active: false,
+    armed: false,
+    applied: false,
+    side: isLong ? 'LONG' : (side === 'SHORT' ? 'SHORT' : null),
+    volClass: profile.volClass,
+    momentumState: profile.momentumState,
+    atrAbs: atrAbs > 0 ? _r6(atrAbs) : null,
+    atrPct: atrAbs > 0 && entry > 0 ? +((atrAbs / entry) * 100).toFixed(3) : (atrPctIn > 0 ? +atrPctIn.toFixed(3) : null),
+    atrSource,
+    atrPercentile: null,
+    spreadAbs: spreadAbs > 0 ? _r6(spreadAbs) : null,
+    peakR: 0,
+    currentR: 0,
+    feeR: null,
+    armR: 0,
+    armPrice: null,
+    armReason: null,
+    armBlockedByAge: false,
+    hardSl: null,
+    hardSlSource: null,
+    hardAtrMult: D.hardAtrMult,
+    softSl: null,
+    prevSoftSl: null,
+    effectiveSl: null,
+    noLossSl: null,
+    noiseBandR: null,
+    noiseTerms: null,
+    givebackR: null,
+    baseGivebackR: profile.givebackR,
+    trailDist: null,
+    trailDistAtr: null,
+    trailDistR: null,
+    regime: 'normal',
+    volumeRegime: 'normal',
+    volumeRatio: null,
+    atrPercentileMult: 1,
+    volumeMult: 1,
+    pullbackVerdict: null,
+    pullbackHeld: false,
+    structure: null,
+    closedCandleTs: lastCandleTs || null,
+    newClosedCandle,
+    softReason: null,
+    hysteresis: {
+      minStepR: _num(input.minStepR, D.minStepR),
+      cooldownMs: _num(input.cooldownMs, D.cooldownMs),
+      blocked: null,
+    },
+    stepDeltaR: null,
+    proposedSl: null,
+    appliedSl: null,
+    wouldApplySl: null,
+    slChanged: false,
+    changeKind: 'none',
+    stateChanged: false,
+    state: null,
+    reason: null,
+    partialPlan: { enabled: input.partialEnabled === true, shouldBook: false, qtyPct: null, atR: null, reason: 'not_armed' },
+  };
+
+  if (mode === 'off') return { ...base, reason: 'mode_off' };
+  if (!isLong && side !== 'SHORT') return { ...base, reason: 'invalid_side' };
+  if (!(entry > 0) || !(ltp > 0) || !(risk > 0)) return { ...base, reason: 'invalid_inputs' };
+  if (!(feeFloor > 0)) return { ...base, reason: 'missing_fee_floor' };
+
+  const rawPeak = _num(input.peakPrice, entry);
+  const peak = isLong
+    ? Math.max(rawPeak, entry, ltp)
+    : Math.min(rawPeak > 0 ? rawPeak : entry, entry, ltp);
+  const peakMove = isLong ? (peak - entry) : (entry - peak);
+  const currentMove = isLong ? (ltp - entry) : (entry - ltp);
+  const peakR = peakMove / risk;
+  const currentR = currentMove / risk;
+  const feeR = Math.abs(feeFloor - entry) / risk;
+  const peakCoveredFee = isLong ? peak > feeFloor : peak < feeFloor;
+  const feeCovered = isLong ? ltp > feeFloor : ltp < feeFloor;
+
+  const minArmInput = Math.max(0, _num(input.minArmR, 0));
+  const armR = _round2(Math.max(D.minArmR, feeR + D.feeArmPadR, profile.armR, minArmInput));
+  const t1 = _num(input.t1, 0);
+  const tp1Hit = input.tp1Hit === true || (t1 > 0 && (isLong ? peak >= t1 : peak <= t1));
+  const minAgeMs = Math.max(0, _num(input.minAgeMs, 0));
+  const ageMs = (openedAt > 0 && now > 0) ? Math.max(0, now - openedAt) : null;
+  const ageBlocked = Boolean(
+    minAgeMs > 0 && ageMs != null && ageMs < minAgeMs
+    && peakR < Math.max(1.35, armR + 0.35) && !tp1Hit
+  );
+  const armReason = tp1Hit
+    ? 'tp1_hit'
+    : (peakCoveredFee && peakR >= armR)
+      ? 'peak_threshold'
+      : (!peakCoveredFee ? 'fee_not_covered' : 'below_arm_threshold');
+  const armed = Boolean(((peakCoveredFee && peakR >= armR - 1e-9) || tp1Hit) && !ageBlocked);
+
+  const atrPercentile = atrPercentileFromCandles(bars, 14, 96);
+  const volumeInfo = _volumeRegime(bars, isLong);
+  let atrPercentileMult = 1;
+  if (atrPercentile != null) {
+    if (atrPercentile >= D.atrPercentileWide) atrPercentileMult = D.atrPercentileWideMult;
+    else if (atrPercentile <= D.atrPercentileLow) atrPercentileMult = D.atrPercentileLowMult;
+  }
+  const volumeMult = volumeInfo.regime === 'rising_volume_breakdown' ? D.risingVolTightenMult : 1;
+  const baseGivebackR = profile.givebackR;
+  const givebackR = +(baseGivebackR * atrPercentileMult * volumeMult).toFixed(3);
+  const trailDist = Math.max(atrAbs > 0 ? D.trailAtrMult * atrAbs : 0, givebackR * risk);
+  const trailDistAtr = atrAbs > 0 ? +(trailDist / atrAbs).toFixed(3) : null;
+  const trailDistR = +(trailDist / risk).toFixed(3);
+
+  const structure = bars.length ? _structureFromBars(bars, isLong, atrAbs, spreadAbs, input.structureLookback) : null;
+  const pbVerdict = String(input.pullbackVerdict || '').toUpperCase() || 'UNKNOWN';
+  const bandAtr = atrAbs > 0 ? atrAbs : risk * 0.5;
+  const pullbackBandOk = Boolean(
+    structure
+    && !structure.closedBreak
+    && (isLong
+      ? (ltp >= structure.swingLow - D.pullbackBreakAtr * bandAtr && (peak - ltp) <= D.pullbackMaxGivebackAtr * bandAtr)
+      : (ltp <= structure.swingHigh + D.pullbackBreakAtr * bandAtr && (ltp - peak) <= D.pullbackMaxGivebackAtr * bandAtr))
+  );
+  const structureHold = Boolean(pbVerdict === 'PULLBACK' && structure && pullbackBandOk);
+  const confirmedReversal = Boolean(pbVerdict === 'CONFIRMED_REVERSAL' || input.pullbackConfirmed === true);
+
+  // Hard catastrophic SL: wider of initial SL and 1.2×ATR from entry.
+  const hardSlRaw = atrAbs > 0
+    ? (isLong ? Math.min(initialSl, entry - D.hardAtrMult * atrAbs) : Math.max(initialSl, entry + D.hardAtrMult * atrAbs))
+    : initialSl;
+  const hardSl = _r6(hardSlRaw);
+  const hardSlSource = Math.abs(hardSl - initialSl) < 1e-9 ? 'initial' : 'atr_1.2x';
+
+  // Noise band around fee-floor: max(0.15R, 0.25×ATR, 2×spread).
+  const noiseTerms = {
+    armR: D.noiseArmR,
+    atrR: atrAbs > 0 ? +((D.noiseAtrMult * atrAbs) / risk).toFixed(4) : 0,
+    spreadR: spreadAbs > 0 ? +((D.noiseSpreadMult * spreadAbs) / risk).toFixed(4) : 0,
+    floorR: Math.max(0, _num(input.minBufferR, 0)),
+  };
+  const noiseBandR = +Math.max(noiseTerms.armR, noiseTerms.atrR, noiseTerms.spreadR, noiseTerms.floorR).toFixed(3);
+  const noLossSl = _r6(isLong ? feeFloor + noiseBandR * risk : feeFloor - noiseBandR * risk);
+
+  const prevSoftSl = _num(prevState.softSl, 0) > 0 ? _num(prevState.softSl, 0) : 0;
+  let softSl = prevSoftSl;
+  let softReason = 'awaiting_arm';
+  let softAction = 'hold';
+  let movedThisCall = false;
+  let candidate = prevSoftSl;
+  let stepDeltaR = null;
+  let hysteresisBlocked = null;
+  let pullbackHeld = structureHold;
+
+  const minStepR = Math.max(0, _num(input.minStepR, D.minStepR));
+  const cooldownMs = Math.max(0, _num(input.cooldownMs, D.cooldownMs));
+  const prevMoveAt = _num(prevState.lastMoveAt, 0);
+  const minCushionR = peakR < 1.0 ? Math.max(0, _num(input.minCushionR, 0)) : 0;
+  const gap = Math.max(risk * 0.02, ltp * 0.0005, risk * minCushionR, spreadAbs || 0);
+
+  if (armed) {
+    const canEvaluate = newClosedCandle || prevSoftSl <= 0;
+    if (!canEvaluate) {
+      softReason = 'same_closed_candle';
+    } else if (structureHold && structure) {
+      // Pullback-aware structure hold: keep SL at/below structure low (above
+      // structure high for SHORT) instead of dragging it up to the fee-floor
+      // noise band. Strict ratchet: never loosen below an already-locked soft
+      // SL (paper/exchange stop update is ratchet-only too).
+      candidate = isLong
+        ? Math.max(prevSoftSl, structure.structureSl)
+        : Math.min(prevSoftSl > 0 ? prevSoftSl : structure.structureSl, structure.structureSl);
+      softAction = 'structure_hold';
+    } else if (volumeInfo.regime === 'falling_volume_pullback' && prevSoftSl > 0 && !confirmedReversal) {
+      candidate = prevSoftSl;
+      softAction = 'falling_volume_hold';
+      pullbackHeld = true;
+    } else {
+      const trail = isLong ? peak - trailDist : peak + trailDist;
+      candidate = isLong ? Math.max(noLossSl, trail) : Math.min(noLossSl, trail);
+      softAction = confirmedReversal ? 'confirmed_reversal_tighten' : 'closed_candle_trail';
+    }
+    if (canEvaluate && softAction !== 'falling_volume_hold') {
+      candidate = isLong ? Math.max(hardSl, candidate) : Math.min(hardSl, candidate);
+      const crossesLtp = isLong ? candidate >= (ltp - gap) : candidate <= (ltp + gap);
+      const delta = prevSoftSl > 0 ? (isLong ? candidate - prevSoftSl : prevSoftSl - candidate) : null;
+      stepDeltaR = delta != null ? +(delta / risk).toFixed(3) : null;
+      const tightens = delta != null && delta > 1e-9;
+      const loosens = delta != null && delta < -1e-9;
+      const stepOk = delta == null || Math.abs(delta) >= minStepR * risk - 1e-9;
+      const cooldownOk = !prevMoveAt || !cooldownMs || (now > 0 && (now - prevMoveAt) >= cooldownMs);
+      const bypassHysteresis = confirmedReversal || softAction === 'structure_hold';
+      let accept = false;
+      let rejectReason = null;
+      if (crossesLtp) {
+        rejectReason = (minCushionR > 0 && Math.abs(ltp - candidate) >= Math.max(risk * 0.02, ltp * 0.0005))
+          ? 'cushion_too_tight' : 'would_cross_ltp';
+      } else if (prevSoftSl <= 0) {
+        accept = true;
+      } else if (tightens) {
+        if (bypassHysteresis) accept = true;
+        else if (!stepOk) rejectReason = 'min_step_not_met';
+        else if (!cooldownOk) rejectReason = 'cooldown';
+        else accept = true;
+      } else if (loosens) {
+        // Strict ratchet: smart trail never loosens a locked soft SL.
+        rejectReason = 'no_improvement';
+      } else {
+        rejectReason = 'no_improvement';
+      }
+      if (accept) {
+        softSl = _r6(candidate);
+        movedThisCall = true;
+        softReason = softAction;
+        hysteresisBlocked = null;
+      } else {
+        softSl = prevSoftSl;
+        softReason = rejectReason || 'hold';
+        hysteresisBlocked = rejectReason;
+        if (!loosens) pullbackHeld = pullbackHeld && prevSoftSl > 0;
+      }
+    } else if (canEvaluate) {
+      softReason = 'falling_volume_hold';
+    }
+  } else {
+    softSl = prevSoftSl;
+    softReason = ageBlocked ? 'age_hold_guard' : armReason;
+  }
+
+  const effectiveSlNum = softSl > 0
+    ? (isLong ? Math.max(hardSl, softSl) : Math.min(hardSl, softSl))
+    : hardSl;
+  const effectiveSl = _r6(effectiveSlNum);
+  const currentSlNum = currentSl > 0 ? currentSl : initialSl;
+  const slChanged = currentSlNum > 0 ? Math.abs(effectiveSl - currentSlNum) > 1e-9 : true;
+  const changeKind = !slChanged
+    ? 'none'
+    : ((isLong ? effectiveSl > currentSlNum : effectiveSl < currentSlNum) ? 'tighten' : 'loosen');
+
+  const allow = input.allowMove !== false;
+  const applied = mode === 'enforce' && allow && armed;
+  const nextState = {
+    ...prevState,
+    softSl: softSl > 0 ? _r6(softSl) : null,
+    hardSl,
+    closedCandleTs: lastCandleTs || prevState.closedCandleTs || null,
+    closedCandleKey: lastCandleKey || prevCandleKey || null,
+    lastMoveAt: movedThisCall ? now : (_num(prevState.lastMoveAt, 0) || null),
+    armedAt: _num(prevState.armedAt, 0) || (armed && now > 0 ? now : null),
+    partialBooked: prevState.partialBooked === true || input.partialBooked === true,
+  };
+  // Hysteresis/candle state is ONLY consumed when the engine is enforcing
+  // with move permission. Shadow / read-only evaluations stay side-effect-free.
+  const stateChanged = Boolean(applied && (
+    (nextState.softSl ?? null) !== (prevState.softSl ?? null)
+    || nextState.closedCandleKey !== (prevState.closedCandleKey ?? null)
+    || nextState.hardSl !== (prevState.hardSl ?? null)
+    || (nextState.lastMoveAt ?? null) !== (prevState.lastMoveAt ?? null)
+    || (nextState.partialBooked === true) !== (prevState.partialBooked === true)
+  ));
+
+  // Optional partial booking plan (executed paper-only by the caller).
+  const partialEnabled = input.partialEnabled === true;
+  const partialAtR = _num(input.partialAtR, D.partialAtR);
+  const partialPctRaw = _num(input.partialPct, 0.30);
+  const partialPct = +Math.max(D.partialPctMin, Math.min(D.partialPctMax, partialPctRaw)).toFixed(2);
+  let partialPlan = { enabled: partialEnabled, shouldBook: false, qtyPct: partialPct, atR: partialAtR, reason: 'disabled' };
+  if (partialEnabled) {
+    const already = prevState.partialBooked === true || input.partialBooked === true;
+    if (already) partialPlan = { ...partialPlan, reason: 'already_booked' };
+    else if (input.allowMove === false) partialPlan = { ...partialPlan, reason: 'move_not_allowed' };
+    else if (!armed) partialPlan = { ...partialPlan, reason: armReason };
+    else if (!applied) partialPlan = { ...partialPlan, reason: 'not_enforced' };
+    else if (tp1Hit || currentR >= partialAtR) {
+      partialPlan = {
+        ...partialPlan,
+        shouldBook: true,
+        reason: tp1Hit ? 'tp1_hit' : 'partial_r_target',
+        currentR: +currentR.toFixed(2),
+        peakR: +peakR.toFixed(2),
+      };
+    } else {
+      partialPlan = { ...partialPlan, reason: 'below_partial_target', currentR: +currentR.toFixed(2), peakR: +peakR.toFixed(2) };
+    }
+  }
+
+  const reason = applied
+    ? (slChanged ? `applied_${changeKind}` : (softReason || 'hold'))
+    : (mode === 'shadow' ? 'shadow' : (allow ? (softReason || 'hold') : 'move_not_allowed'));
+
+  return {
+    ...base,
+    active: true,
+    armed,
+    armR,
+    armPrice: _r6(isLong ? entry + armR * risk : entry - armR * risk),
+    armReason,
+    armBlockedByAge: ageBlocked,
+    hardSl,
+    hardSlSource,
+    softSl: softSl > 0 ? _r6(softSl) : null,
+    prevSoftSl: prevSoftSl > 0 ? _r6(prevSoftSl) : null,
+    effectiveSl,
+    noLossSl,
+    noiseBandR,
+    noiseTerms,
+    givebackR,
+    baseGivebackR,
+    trailDist: _r6(trailDist),
+    trailDistAtr,
+    trailDistR,
+    peakR: _round2(peakR),
+    currentR: _round2(currentR),
+    feeR: _round2(feeR),
+    atrPercentile,
+    atrPercentileMult,
+    volumeMult,
+    volumeRegime: volumeInfo.regime,
+    volumeRatio: volumeInfo.volRatio,
+    regime: `${profile.volClass}${atrPercentile != null ? ` · ATR p${atrPercentile}` : ''}${volumeInfo.regime !== 'normal' ? ` · ${volumeInfo.regime}` : ''}`,
+    pullbackVerdict: pbVerdict,
+    pullbackHeld,
+    structureHold,
+    structure,
+    pullbackBandOk,
+    confirmedReversal,
+    newClosedCandle,
+    softAction,
+    softReason,
+    stepDeltaR,
+    hysteresis: { ...base.hysteresis, blocked: hysteresisBlocked },
+    applied,
+    proposedSl: applied ? effectiveSl : null,
+    appliedSl: applied ? effectiveSl : null,
+    wouldApplySl: (armed && !applied) ? effectiveSl : null,
+    slChanged,
+    changeKind,
+    stateChanged,
+    state: applied ? nextState : (prevState && Object.keys(prevState).length ? prevState : null),
+    fusion: { feeCovered, peakCoveredFee, tp1Hit, currentSlNum },
+    partialPlan,
+    reason,
+  };
+}

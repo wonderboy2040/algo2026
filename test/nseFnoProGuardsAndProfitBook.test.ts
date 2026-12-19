@@ -48,7 +48,7 @@ const mockAngelPlaceFno = vi.fn();
 const mockAngelCancel = vi.fn();
 const mockAngelStatus = vi.fn();
 const mockAngelPositions = vi.fn();
-const _angelTicks = new Map<string, { ltp: number; receivedAt: number }>();
+const _angelTicks = new Map<string, { ltp: number; receivedAt: number; exchangeTime?: number }>();
 
 vi.mock('../server/ai/angelOne.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../server/ai/angelOne.js')>();
@@ -212,13 +212,13 @@ describe('NSE F&O — 4 CoinDCX Guards + Manual Profit Book per Lot + Quota Fixe
 
   it('2) auto-closes LIVE Angel One & PAPER F&O trades cleanly when profit per lot >= profitBookPerLotINR', async () => {
     updateNseFnoConfig({ mode: 'live', liveConfirmPhrase: 'LIVE', enabled: true, profitBookPerLotINR: 600 });
-    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 120, receivedAt: Date.now() });
+    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 120, receivedAt: Date.now(), exchangeTime: Date.now() });
     const entry = await nseFnoAutoTick({});
     expect(entry.ok).toBe(true);
     expect(entry.mode).toBe('live');
 
     // Option moves +9 pts -> 9 * 75 = ₹675/lot >= ₹600 target
-    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 129, receivedAt: Date.now() });
+    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 129, receivedAt: Date.now(), exchangeTime: Date.now() });
     mockAngelStatus.mockImplementation(async (orderId: string) => {
       if (String(orderId || '').includes('-SL-')) return { orderStatus: 'TRIGGER PENDING' };
       return { orderStatus: 'TRADED', averageTradedPrice: 129 };
@@ -280,7 +280,7 @@ describe('NSE F&O — 4 CoinDCX Guards + Manual Profit Book per Lot + Quota Fixe
       }],
       closedToday: [],
     });
-    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 118, receivedAt: Date.now() });
+    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 118, receivedAt: Date.now(), exchangeTime: Date.now() });
     await watchNseFnoLivePositions();
     expect(mockUpdatePaperSl).toHaveBeenCalled();
     expect(mockUpdatePaperSl.mock.calls[0][1]).toBeGreaterThan(80);
@@ -316,21 +316,21 @@ describe('NSE F&O — 4 CoinDCX Guards + Manual Profit Book per Lot + Quota Fixe
       }],
       closedToday: [],
     });
-    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 91, receivedAt: Date.now() });
+    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 91, receivedAt: Date.now(), exchangeTime: Date.now() });
     await watchNseFnoLivePositions();
     expect(mockClosePaper).toHaveBeenCalledWith(702, expect.any(Object), 'APX_CUT');
   });
 
   it('4) UC-FLIP ON exits stalled CE & automatically opens confirmed opposing STRONG PE; daily quotas stay isolated', async () => {
     updateNseFnoConfig({ enabled: true, mode: 'paper', profitBookPerLotINR: 0, ucFlipReverse: true, dailyMaxTrades: 1 });
-    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 120, receivedAt: Date.now() });
+    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 120, receivedAt: Date.now(), exchangeTime: Date.now() });
     const pTick = await nseFnoAutoTick({});
     expect(pTick.ok).toBe(true);
     expect(pTick.mode).toBe('paper');
 
     // Paper daily quota reached (1/1), yet LIVE mode quota MUST remain completely independent (0/1)!
     updateNseFnoConfig({ mode: 'live', liveConfirmPhrase: 'LIVE', maxOrderNotionalINR: 50000 });
-    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 120, receivedAt: Date.now() });
+    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 120, receivedAt: Date.now(), exchangeTime: Date.now() });
     const liveTick = await nseFnoAutoTick({});
     expect(liveTick.ok).toBe(true);
     expect(liveTick.mode).toBe('live');
@@ -368,8 +368,8 @@ describe('NSE F&O — 4 CoinDCX Guards + Manual Profit Book per Lot + Quota Fixe
       }],
       closedToday: [],
     });
-    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 114, receivedAt: Date.now() });
-    _angelTicks.set('NIFTY|2026-12-17|24800|PE', { ltp: 116, receivedAt: Date.now() });
+    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 114, receivedAt: Date.now(), exchangeTime: Date.now() });
+    _angelTicks.set('NIFTY|2026-12-17|24800|PE', { ltp: 116, receivedAt: Date.now(), exchangeTime: Date.now() });
 
     await watchNseFnoLivePositions();
     expect(mockClosePaper).toHaveBeenCalledWith(801, expect.any(Object), 'UC_FLIP');

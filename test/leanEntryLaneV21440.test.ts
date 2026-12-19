@@ -92,6 +92,8 @@ const baseLeanCfg = {
   enabled: true,
   executionMode: 'paper',
   desks: { india: false, crypto: true },
+  // v21.52.0: lean lane is now OPT-IN — lean-behaviour cases enable it here.
+  leanEntryLane: true,
 };
 
 describe('v21.44.2 — lean-lane defaults + pure resolvers', () => {
@@ -101,22 +103,27 @@ describe('v21.44.2 — lean-lane defaults + pure resolvers', () => {
     delete process.env.MTF_AUTO_STRONG_ONLY;
   });
 
-  it('leanEntryLane defaults ON; the persisted config picks it up (no key needed)', () => {
-    expect(MTF_AUTO_DEFAULTS.leanEntryLane).toBe(true);
+  it('v21.52.0 — leanEntryLane defaults OFF (opt-in); a fresh config stays on the full gate stack', () => {
+    expect(MTF_AUTO_DEFAULTS.leanEntryLane).toBe(false);
     const cfg = loadMtfAutoConfig();
-    expect(cfg.leanEntryLane).toBe(true);
+    expect(cfg.leanEntryLane).toBe(false);
+    expect(resolveLeanLaneModes().lean).toBe(false);
   });
 
-  it('explicit false is honored; env MTF_LEAN_ENTRY_LANE=0 wins over config', () => {
-    __resetMtfAutoForTests({ config: { leanEntryLane: false } });
-    expect(loadMtfAutoConfig().leanEntryLane).toBe(false);
-    expect(resolveLeanLaneModes().lean).toBe(false);
-    // env kill-switch on a lean (default ON) config:
-    __resetMtfAutoForTests({ config: baseLeanCfg });
+  it('explicit true opts in; env MTF_LEAN_ENTRY_LANE=0 disables, =1 enables over config', () => {
+    __resetMtfAutoForTests({ config: { leanEntryLane: true } });
+    expect(loadMtfAutoConfig().leanEntryLane).toBe(true);
+    expect(resolveLeanLaneModes().lean).toBe(true);
+    // env kill-switch on an explicit lean config:
     process.env.MTF_LEAN_ENTRY_LANE = '0';
     expect(resolveLeanLaneModes().lean).toBe(false);
-    delete process.env.MTF_LEAN_ENTRY_LANE;
+    // env opt-in on the default (false) config:
+    __resetMtfAutoForTests();
+    process.env.MTF_LEAN_ENTRY_LANE = '1';
     expect(resolveLeanLaneModes().lean).toBe(true);
+    delete process.env.MTF_LEAN_ENTRY_LANE;
+    __resetMtfAutoForTests({ config: { leanEntryLane: false } });
+    expect(resolveLeanLaneModes().lean).toBe(false);
   });
 
   it('resolveLeanLaneModes matrix: lean forces every secondary gate shadow + floor 75', () => {

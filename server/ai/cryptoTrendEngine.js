@@ -25,6 +25,8 @@ import {
 import { smcVote, swingStructure } from './lib/smc.js';
 import { readPerpPositioning } from './perpIntel.js';
 import { buildLuxQuantBundle } from './luxalgoQuant.js';
+// v21.53.0 [ROOM-TO-EXTREME]: late-into-supply timing guard (OP #455).
+import { evaluateWaveRoom, describeWaveRoom } from './waveRoom.js';
 
 const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
@@ -187,6 +189,13 @@ function evaluateCryptoEntryTiming({
   const roc3 = n >= 4 && bars[n - 4].close > 0 ? ((spot - bars[n - 4].close) / bars[n - 4].close) * 100 : 0;
   const roc6 = n >= 7 && bars[n - 7].close > 0 ? ((spot - bars[n - 7].close) / bars[n - 7].close) * 100 : 0;
   const atrPctEst = atrTrig > 0 && spot > 0 ? (atrTrig / spot) * 100 : 0.35;
+  // v21.53.0 [ROOM-TO-EXTREME]: structure room, not EMA distance. A shallow
+  // pullback at the top of a long run keeps distEma21 small and barsInDirection
+  // fresh, so the old timing read said PULLBACK_READY right under resistance.
+  const waveRoom = tfDir !== 0
+    ? evaluateWaveRoom({ bars, side: tfDir === 1 ? 'LONG' : 'SHORT', atr: atrTrig, spot })
+    : { available: false, lateIntoSupply: false };
+  const lateIntoSupply = Boolean(waveRoom?.lateIntoSupply);
 
   const macdHist = macdTrig?.hist ?? null;
   const macdSlope = macdTrig?.histSlope ?? 0;
@@ -256,6 +265,10 @@ function evaluateCryptoEntryTiming({
     }
   }
 
+  if (lateIntoSupply) {
+    exhaustionReasons.push(describeWaveRoom(waveRoom) || 'late into prior range extreme — wait breakout or pullback');
+  }
+
   if (exhaustionReasons.length > 0) {
     return {
       action: 'LATE_EXHAUSTED',
@@ -264,6 +277,8 @@ function evaluateCryptoEntryTiming({
       ruleText: `${exhaustionReasons[0]}. Late entry par turant pullback reversal SL hit karta hai — Auto Live & Paper BLOCKED jab tak fresh pullback (${idealZoneLow ?? '—'}–${idealZoneHigh ?? '—'}) na aaye.`,
       allowAutoEntry: false,
       isLateOrExhausted: true,
+      lateIntoSupply,
+      waveRoom,
       barsInDirection,
       distEma21Atr,
       distVwapAtr,

@@ -445,6 +445,56 @@ describe('v21.44.2 — MTF dual-board market separation (India = NSE-only)', () 
     expect(Array.isArray(board.metalsRowsAll)).toBe(true);
     expect(board.metalsRowsAll.map((r: any) => r.symbol)).toEqual(expect.arrayContaining(['XAU', 'XAG']));
   }, 30_000);
+
+  it('pool placeholder boardSig (side:null) is treated as absence — strong rows use the strict ensemble fallback (no UNKNOWN board block)', async () => {
+    __clearDualBoardCaches();
+    const { buildDualRow } = await import('../server/ai/mtfDualBoard.js');
+    // The pool stub is not a board signal — mainAiSnapshot must not invent UNKNOWN/0
+    expect(mainAiSnapshot({ symbol: 'INJ', market: 'CRYPTO', side: null } as any)).toBeNull();
+    const base = Date.now() - 140 * 300_000;
+    const breakoutCandles = (() => {
+      const out: any[] = [];
+      let px = 150;
+      for (let i = 0; i < 140; i++) {
+        let pct = 0.0014 + Math.sin(i / 3) * 0.0008;
+        if (i >= 115 && i < 139) pct = -0.0004 + Math.sin(i) * 0.0005;
+        else if (i === 139) pct = 0.006;
+        const open = px;
+        const close = +(px * (1 + pct)).toFixed(4);
+        out.push({
+          time: base + i * 300_000,
+          open,
+          close,
+          high: +(Math.max(open, close) * 1.0008).toFixed(4),
+          low: +(Math.min(open, close) * 0.9992).toFixed(4),
+          volume: 1000 + i * 10 + (i === 139 ? 1200 : 0),
+        });
+        px = close;
+      }
+      return out;
+    })();
+    const savedUltra = process.env.MTF_DUAL_ULTRA5M;
+    delete process.env.MTF_DUAL_ULTRA5M;
+    let row: any;
+    try {
+      row = await buildDualRow({
+        symbol: 'INJ', market: 'CRYPTO',
+        boardSig: { symbol: 'INJ', market: 'CRYPTO', side: null } as any, // placeholder pool shape
+        modeId: 'PRIMARY_5M', holdMin: 90,
+        candlesFor: async () => breakoutCandles,
+      });
+    } finally {
+      if (savedUltra != null) process.env.MTF_DUAL_ULTRA5M = savedUltra;
+    }
+    expect(row.signals?.board ?? null).toBeNull();
+    expect((row.autoBlockers || []).some((b: string) => /main AI-BOARD grade UNKNOWN/i.test(String(b)))).toBe(false);
+    // Fallback is NOT relaxed: it still requires the row's own strict conditions
+    expect(row.triggerFired).toBe(true);
+    expect(row.directionVerified).toBe(true);
+    expect(row.superScore).toBeGreaterThanOrEqual(80);
+    expect(['STRONG', 'ELITE']).toContain(String(row.tier).toUpperCase());
+    expect(row.ensembleSignalAvailable).toBe(true);
+  }, 30_000);
 });
 
 // ============================================================

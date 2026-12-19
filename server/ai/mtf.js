@@ -251,16 +251,70 @@ function _resample(candles, minutes) {
   return out.length >= 30 ? out : null;
 }
 
+// v21.52.0 [TF-INTEGRITY GATE]: reject a candle series that is not on the
+// requested timeframe grid or whose tail is stale. Root cause (2026-12-19):
+// the Bybit fallback silently mapped every board TF to 60m bars, so the
+// 5m/15m board ran indicators on 1h candles (40-min-old anchor), and the
+// WS overlay appended a bogus "current" bar after a 40-minute gap.
+const FUT_TF_MS = {
+  '1m': 60_000, '5m': 300_000, '15m': 900_000,
+  '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000,
+};
+export function isValidFuturesTfSeries(rows, tf, now = Date.now()) {
+  const step = FUT_TF_MS[String(tf || '').toLowerCase()];
+  if (!step || !Array.isArray(rows) || rows.length < 30) return false;
+  const n = rows.length;
+  const lt = Number(rows[n - 1]?.time);
+  const pt = Number(rows[n - 2]?.time);
+  if (!(lt > 0) || !(pt > 0)) return false;
+  const tol = Math.max(1000, step * 0.02);
+  if (Math.abs((lt - pt) - step) > tol) return false;
+  // Recent grid consistency: >=80% of the last 20 gaps must equal the TF.
+  let okGaps = 0, total = 0;
+  for (let i = Math.max(1, n - 20); i < n; i++) {
+    const a = Number(rows[i - 1]?.time);
+    const b = Number(rows[i]?.time);
+    if (!(a > 0) || !(b > 0)) continue;
+    total++;
+    if (Math.abs((b - a) - step) <= tol) okGaps++;
+  }
+  if (total === 0 || okGaps / total < 0.8) return false;
+  // Intraday bars must sit on the TF boundary (daily/monthly sessions vary).
+  if (step < 86_400_000) {
+    const misalign = ((lt % step) + step) % step;
+    if (misalign > 1000 && misalign < step - 1000) return false;
+  }
+  // Live tail: forming bar, or at worst the last closed bar. Crypto perps
+  // trade 24/7; 2xTF + 1m grace absorbs ingest latency without ever
+  // accepting an hour-old "5m" anchor. Daily gets 3x for weekends/halts.
+  const age = Number(now) - lt;
+  const maxAge = step >= 86_400_000 ? step * 3 + 60_000 : step * 2 + 60_000;
+  if (!(age >= -5 * 60_000) || age > maxAge) return false;
+  return true;
+}
+
 // v21.23.10 [METALS-LEGS]: shared metals candle chain (fapi XAUUSDT/XAGUSDT
 // klines → Yahoo COMEX GC=F/SI=F). Per-TF VOTES scale-invariant hain isliye
 // anchor-rescale is layer par zaroori nahi (plan path rawTfCandlesUsdt me
 // ltp-anchor rescale hota hai).
+// v21.54.3 [METALS FAST LEG]: the Binance-fapi-only metals URL times out
+// from this host (~8s) and Yahoo COMEX is closed/stale on weekends, so XAU/XAG
+// candles vanished and the metals board rows never built. The generic
+// fapi→Bybit linear kline race (fetchBinanceFutKlines) answers in ~0.3s for
+// XAUUSDT/XAGUSDT and stays live 24x7 — use it first; keep fapi-metals and
+// COMEX as fallbacks.
 async function _metalsCandlesFor(base, tf) {
+  const fast = await fetchBinanceFutKlines(base, tf, 240).catch(() => null);
+  if (Array.isArray(fast) && fast.length >= 30 && isValidFuturesTfSeries(fast, tf)) {
+    return cxFutOverlayCandles(base, tf, fast);
+  }
   const res = FUT_TF_RES[String(tf || '15m').toLowerCase()] || '15';
   const fapi = await fetchMetalsFapiCandles(base, res, 240).catch(() => null);
-  if (Array.isArray(fapi) && fapi.length >= 30) return cxFutOverlayCandles(base, tf, fapi);
-  const comex = await fetchMetalsYahooCandles(base, res, 240).catch(() => null);
-  if (Array.isArray(comex) && comex.length >= 30) return cxFutOverlayCandles(base, tf, comex);
+  if (Array.isArray(fapi) && fapi.length >= 30 && isValidFuturesTfSeries(fapi, tf)) return cxFutOverlayCandles(base, tf, fapi);
+  let comex = await fetchMetalsYahooCandles(base, res, 240).catch(() => null);
+  // Yahoo has no 4h interval (returns 1h) -> resample onto the real 4h grid.
+  if (Array.isArray(comex) && String(tf || '').toLowerCase() === '4h') comex = _resample(comex, 240);
+  if (Array.isArray(comex) && comex.length >= 30 && isValidFuturesTfSeries(comex, tf)) return cxFutOverlayCandles(base, tf, comex);
   return null;
 }
 
@@ -283,12 +337,12 @@ async function _candlesFor(symbol, market, tf) {
       // a caller that already passed the full pair does not double up.
       const baseClean = String(base || '').replace(/^B-/, '').replace(/_USDT$/i, '');
       const fc = await fetchFuturesCandles(futuresPairFor(baseClean), FUT_TF_RES[tf] || '15', 240).catch(() => null);
-      if (Array.isArray(fc) && fc.length >= 30) {
+      if (Array.isArray(fc) && fc.length >= 30 && isValidFuturesTfSeries(fc, tf)) {
         return cxFutOverlayCandles(baseClean, tf, fc);
       }
       // Binance fapi fallback (USDT-M futures) + sub-second WS forming bar overlay
       const bk = await fetchBinanceFutKlines(baseClean, tf, 240).catch(() => null);
-      if (Array.isArray(bk) && bk.length >= 30) return cxFutOverlayCandles(baseClean, tf, bk);
+      if (Array.isArray(bk) && bk.length >= 30 && isValidFuturesTfSeries(bk, tf)) return cxFutOverlayCandles(baseClean, tf, bk);
       return null;
     }
 
@@ -296,7 +350,7 @@ async function _candlesFor(symbol, market, tf) {
       // US equity perps — futures candle chain, else direct Yahoo US candles (never India NSE MCP)
       const sym = String(symbol || '').toUpperCase().replace(/^GLOB_/, '');
       const fc = await fetchFuturesCandles(futuresPairFor(sym), FUT_TF_RES[tf] || '60', 240).catch(() => null);
-      if (Array.isArray(fc) && fc.length >= 30) return cxFutOverlayCandles(sym, tf, fc);
+      if (Array.isArray(fc) && fc.length >= 30 && isValidFuturesTfSeries(fc, tf)) return cxFutOverlayCandles(sym, tf, fc);
       return await _globalUsCandles(sym, tf);
     }
 
@@ -831,8 +885,10 @@ export async function chartCandles(symbol, market, tf, opts = {}) {
     // v21.37.0 [NSE-MCP]: overlay already applied by fetchIndiaCandles
     // (Groww SSE overlay bakes into the cache on write). No per-READ
     // re-apply needed — the cache holds the final overlaid series.
-    // v21.23.9 [F2]: kept for FUTURES only — CX WS overlay per-READ
-    if (mkt === 'FUTURES' || mkt === 'CRYPTO') {
+    // v21.54.3: METALS (XAU/XAG) bhi — cached REST bars + per-read WS forming
+    // bar overlay, same as crypto, so the ultrafast chart tail tracks the
+    // live CoinDCX/perp tick instead of freezing for the 15s cache TTL.
+    if (mkt === 'FUTURES' || mkt === 'CRYPTO' || mkt === 'METALS') {
       const refreshed = cxFutOverlayCandles(sym, t, base);
       if (Array.isArray(refreshed) && refreshed.length > 0) base = refreshed;
     }
@@ -920,14 +976,23 @@ export async function rawTfCandlesUsdt(symbol, tf, opts = {}) {
 
   // Metals chain
   if (isMetalsBase(base)) {
+    // v21.54.3: fast USDT-perp kline race first (fapi → Bybit linear,
+    // XAUUSDT/XAGUSDT live 24x7) — the slow fapi-only + COMEX legs kept
+    // XAU/XAG rows empty at weekends/blocked-fapi hosts.
+    const fast = await fetchBinanceFutKlines(base, tf, 240).catch(() => null);
+    if (Array.isArray(fast) && fast.length >= 30 && isValidFuturesTfSeries(fast, tf)) {
+      return { candles: cxFutOverlayCandles(base, tf, fast), ccy: 'USDT', src: 'fut-perp-metals', fx: null, base };
+    }
     const res = FUT_TF_RES[String(tf || '15m').toLowerCase()] || '15';
     const fapi = await fetchMetalsFapiCandles(base, res, 240).catch(() => null);
-    if (Array.isArray(fapi) && fapi.length >= 30) {
+    if (Array.isArray(fapi) && fapi.length >= 30 && isValidFuturesTfSeries(fapi, tf)) {
       return { candles: cxFutOverlayCandles(base, tf, fapi), ccy: 'USDT', src: 'binance-fapi-metals', fx: null, base };
     }
     const anchor = Number(opts.ltp) > 0 ? Number(opts.ltp) : null;
-    const comex = await fetchMetalsYahooCandles(base, res, 240).catch(() => null);
-    if (Array.isArray(comex) && comex.length >= 30) {
+    let comex = await fetchMetalsYahooCandles(base, res, 240).catch(() => null);
+    // Yahoo returns 1h for a 4h request -> resample onto the real 4h grid.
+    if (Array.isArray(comex) && String(tf || '').toLowerCase() === '4h') comex = _resample(comex, 240);
+    if (Array.isArray(comex) && comex.length >= 30 && isValidFuturesTfSeries(comex, tf)) {
       let candles = comex;
       if (anchor > 0) {
         const last = Number(comex[comex.length - 1]?.close) || 0;
@@ -945,21 +1010,21 @@ export async function rawTfCandlesUsdt(symbol, tf, opts = {}) {
   const res = FUT_TF_RES[String(tf || '15m').toLowerCase()];
   if (res) {
     const fc = await fetchFuturesCandles(futuresPairFor(base), res, 240).catch(() => null);
-    if (Array.isArray(fc) && fc.length >= 30) {
+    if (Array.isArray(fc) && fc.length >= 30 && isValidFuturesTfSeries(fc, tf)) {
       return { candles: cxFutOverlayCandles(base, tf, fc), ccy: 'USDT', src: 'coindcx-fut-usdt', fx: null, base };
     }
   }
 
   // Binance fapi fallback + live WS forming bar overlay
   const bk = await fetchBinanceFutKlines(base, tf, 240).catch(() => null);
-  if (Array.isArray(bk) && bk.length >= 30) {
+  if (Array.isArray(bk) && bk.length >= 30 && isValidFuturesTfSeries(bk, tf)) {
     return { candles: cxFutOverlayCandles(base, tf, bk), ccy: 'USDT', src: 'binance-fut-usdt', fx: null, base };
   }
   // Fast local 5m -> 15m resample fallback when direct 15m fetch is throttled
   if (String(tf || '').toLowerCase() === '15m') {
     const c5 = await rawTfCandlesUsdt(base, '5m', opts).catch(() => null);
     const r15 = Array.isArray(c5?.candles) ? _resample(c5.candles, 15) : null;
-    if (Array.isArray(r15) && r15.length >= 30) {
+    if (Array.isArray(r15) && r15.length >= 30 && isValidFuturesTfSeries(r15, '15m')) {
       return { candles: cxFutOverlayCandles(base, '15m', r15), ccy: 'USDT', src: `${c5.src || 'resample'}-15m`, fx: null, base };
     }
   }

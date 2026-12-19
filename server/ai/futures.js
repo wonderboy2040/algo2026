@@ -243,8 +243,18 @@ const TV_TO_BYBIT = {
   '1': '1', '3': '3', '5': '5', '15': '15', '30': '30',
   '60': '60', '120': '120', '240': '240', '360': '360', '480': '480', '720': '720',
   'D': 'D', '1D': 'D', 'W': 'W', '1W': 'W', 'M': 'M', '1M': 'M',
+  // v21.52.0 [TF-MISMATCH FIX]: board/verifier callers pass Binance-style
+  // intervals ('5m','15m','1h','4h','1d'). The old table only had numeric
+  // TV keys so every board TF fell through to '60' and Bybit served 1h bars
+  // for 5m/15m/4h/1d requests. Unknown TFs now return null instead.
+  '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30',
+  '1h': '60', '2h': '120', '4h': '240', '6h': '360', '8h': '480', '12h': '720',
+  '1d': 'D', '3d': '3D', '1w': 'W',
 };
 const _futKlineCache = new Map(); // key -> { at, candles }
+// v21.52.0: Binance fapi IP-ban cooldown (HTTP 418/429/-1003). Repeating the
+// kline call while banned only extends the ban; Bybit serves meanwhile.
+let _fapiKlineCooldownUntil = 0;
 
 export async function fetchBinanceFutKlines(base, resolution = '60', limit = 300) {
   const sym = String(base || '').toUpperCase().trim()
@@ -267,45 +277,86 @@ export async function fetchBinanceFutKlines(base, resolution = '60', limit = 300
     return candles.slice();
   };
 
-  // Leg 1 - Binance USDT-M futures (fapi)
-  try {
-    const r = await fetch(
-      `${BINANCE_FUT_KLINES}?symbol=${sym}USDT&interval=${interval}&limit=${lim}`,
-      { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(8000) },
-    );
-    if (ok(r)) {
-      const j = await r.json().catch(() => null);
-      const candles = fapiKlinesToCandles(Array.isArray(j) ? j : null);
-      if (candles) return remember(candles);
+  // v21.54.0 [PARALLEL KLINE RACE + FAST-FAIL]: Binance fapi is geo-blocked
+  // from many networks and a dead TCP/DNS attempt used to hold the whole
+  // candle chain for its full 8s timeout BEFORE Bybit was even tried (every
+  // MTF board row then hit the 4.5s row deadline -> "candle fetch timeout").
+  // Both USDT-perp venues now start together; the first valid series wins
+  // and a network-level fapi failure arms a 10-min circuit breaker (HTTP
+  // bans keep their own explicit cooldown).
+  const fetchFapiKlines = async () => {
+    if (Date.now() < _fapiKlineCooldownUntil) return null;
+    let r;
+    try {
+      r = await fetch(
+        `${BINANCE_FUT_KLINES}?symbol=${sym}USDT&interval=${interval}&limit=${lim}`,
+        { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(3000) },
+      );
+    } catch {
+      // DNS/TCP timeout or blocked egress: stop paying 3s on every symbol.
+      _fapiKlineCooldownUntil = Math.max(_fapiKlineCooldownUntil, Date.now() + 10 * 60_000);
+      return null;
     }
-  } catch { /* next leg */ }
+    if (r.status === 418 || r.status === 429 || r.status === 403) {
+      let until = 0;
+      try {
+        const txt = await r.text();
+        const m = String(txt || '').match(/banned until\s+(\d{12,})/i);
+        if (m) until = Number(m[1]);
+      } catch { /* body unreadable */ }
+      const now = Date.now();
+      _fapiKlineCooldownUntil = Math.min(now + 15 * 60_000, Math.max(now + 60_000, until + 5_000));
+      return null;
+    }
+    if (!ok(r)) {
+      // 451/5xx and similar: hold off briefly instead of retrying per symbol.
+      _fapiKlineCooldownUntil = Math.max(_fapiKlineCooldownUntil, Date.now() + 5 * 60_000);
+      return null;
+    }
+    const j = await r.json().catch(() => null);
+    return fapiKlinesToCandles(Array.isArray(j) ? j : null);
+  };
 
-  // Leg 2 - Bybit USDT linear perp (newest-first -> re-sort)
-  try {
-    const bi = TV_TO_BYBIT[String(resolution)] || TV_TO_BYBIT[interval] || '60';
-    const r = await fetch(
-      `${BYBIT_LINEAR_KLINES}?category=linear&symbol=${sym}USDT&interval=${bi}&limit=${Math.min(1000, lim)}`,
-      { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(8000) },
-    );
-    if (r.ok) {
+  const fetchBybitKlines = async () => {
+    try {
+      const bi = TV_TO_BYBIT[String(resolution)] || TV_TO_BYBIT[interval];
+      if (!bi) return null; // never silently downgrade an unknown TF to 1h
+      const r = await fetch(
+        `${BYBIT_LINEAR_KLINES}?category=linear&symbol=${sym}USDT&interval=${bi}&limit=${Math.min(1000, lim)}`,
+        { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(5000) },
+      );
+      if (!r.ok) return null;
       const j = await r.json().catch(() => null);
       const list = j?.result?.list;
-      if (Array.isArray(list) && list.length >= 30) {
-        const candles = list.map(k => ({
-          time: Number(k[0]),
-          open: num(k[1]), high: num(k[2]), low: num(k[3]),
-          close: num(k[4]), volume: num(k[5]) || 0,
-        })).filter(c => c.close > 0 && c.open > 0)
-          .sort((a, b) => a.time - b.time);
-        if (candles.length >= 30) return remember(candles);
-      }
-    }
-  } catch { /* honest null below */ }
-  return null;
+      if (!Array.isArray(list) || list.length < 30) return null;
+      const candles = list.map(k => ({
+        time: Number(k[0]),
+        open: num(k[1]), high: num(k[2]), low: num(k[3]),
+        close: num(k[4]), volume: num(k[5]) || 0,
+      })).filter(c => c.close > 0 && c.open > 0)
+        .sort((a, b) => a.time - b.time);
+      return candles.length >= 30 ? candles : null;
+    } catch { return null; }
+  };
+
+  // First valid series wins: a slow/dead Binance attempt must never hold
+  // back Bybit's ~0.7s answer. Promise.any settles on the first fulfilled
+  // leg and leaves the loser non-blocking (its own timeout bounds it).
+  const valid = (p) => p.then(c => {
+    if (c && c.length >= 30) return c;
+    throw new Error('empty');
+  });
+  try {
+    const best = await Promise.any([valid(fetchFapiKlines()), valid(fetchBybitKlines())]);
+    return remember(best);
+  } catch { return null; }
 }
 
 /** Test hook - hermetic suites clear the generic futures-kline cache. */
-export function __clearBinanceFutKlineCacheForTest() { _futKlineCache.clear(); }
+export function __clearBinanceFutKlineCacheForTest() {
+  _futKlineCache.clear();
+  _fapiKlineCooldownUntil = 0;
+}
 
 // ---------------- v21.9.0: METALS YAHOO COMEX CANDLE LEG ----------------
 // Yahoo chart API se GC=F/SI=F candles — house shape, USD domain
@@ -503,6 +554,10 @@ const PRICES_DEEP_STALE_MS = 180_000;
 // never arms it (the synth becomes the serving source).
 const SYNTH_NEG_MS = 30_000;
 let _synthDownUntil = 0;
+// v21.54.0 [FAPI FAST-FAIL]: a network-level failure (geo-block / DNS / TCP
+// hang) arms a 10-min circuit breaker for the Binance fapi *quote* legs so
+// each dark CoinDCX beat stops paying 18 hanging requests / 16s of latency.
+let _fapiQuoteDownUntil = 0;
 /**
  * Live futures prices. Returns [{ pair, base, last, mark, changePct,
  * high, low, volume }] — one row per active USDT perp. 20s default cache
@@ -520,7 +575,9 @@ export async function fetchFuturesPrices({ maxAgeMs = 20_000 } = {}) {
   if (_pricesInflight) return _pricesInflight;
   const probe = (async () => {
     try {
-      const r = await fetch(PRICES_URL, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(8000) });
+      // v21.54.0: 2.5s cap (was 8s). A dead/slow CoinDCX REST leg must not
+      // eat the whole board row budget before Bybit's ~0.5s answer is tried.
+      const r = await fetch(PRICES_URL, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(2500) });
       if (!ok(r)) throw new Error(`futures prices HTTP ${r?.status}`);
       const j = await r.json();
       const map = j?.prices && typeof j.prices === 'object' ? j.prices : null;
@@ -546,7 +603,15 @@ export async function fetchFuturesPrices({ maxAgeMs = 20_000 } = {}) {
       // full ~500-symbol 1-2MB book — the futures board scans
       // FUTURES_UNIVERSE, so the synth leg only ever needs those rows.
       if (Date.now() >= _synthDownUntil) {
-        const synth = await _binanceFutRows(FUTURES_UNIVERSE).catch(() => null);
+        // v21.54.0 [FAST FALLBACK ORDER]: Bybit linear 24h tickers answer
+        // in ~0.5s (one call). Binance fapi is unroutable on many networks
+        // (geo/ISP timeout) and its per-symbol fan-out used to hold every
+        // quote ~17s before Bybit was tried. Try Bybit first; Binance stays
+        // as the last fallback when Bybit itself is dark.
+        let synth = await _bybitLinearRows().catch(() => null);
+        if (!synth || synth.length === 0) {
+          synth = await _binanceFutRows(FUTURES_UNIVERSE).catch(() => null);
+        }
         if (synth && synth.length > 0) {
           _pricesCache = synth; _pricesAt = Date.now();
           return synth;
@@ -603,6 +668,7 @@ function _rowsFromRtPayload(j, map) {
  *  rows (~2KB total) instead of the full ~793-symbol ~1.1MB book.
  *  No bases = full book (legacy callers/discovery). */
 async function _binanceFutRows(bases) {
+  if (Date.now() < _fapiQuoteDownUntil) return null;
   // v21.13.x recheck (P2): fapi /fapi/v1/ticker/24hr IGNORES the
   // ?symbols=["A","B"] JSON-array param (live-verified: a 12-symbol
   // request returns the FULL ~793-row ~1.1MB book — single symbol= works)
@@ -618,11 +684,17 @@ async function _binanceFutRows(bases) {
       const settled = await Promise.allSettled(symbols.map(async (sym) => {
         const r = await fetch(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(sym)}`, {
           headers: { 'User-Agent': UA },
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(2500),
         });
         if (!ok(r)) throw new Error(`fapi ${sym} HTTP ${r?.status}`);
         return r.json();
       }));
+      if (settled.every(s => s.status === 'rejected')) {
+        // Every symbol failed at the network/HTTP layer → fapi is unreachable
+        // from this host; don't repeat this fan-out for 10 minutes.
+        _fapiQuoteDownUntil = Date.now() + 10 * 60_000;
+        return null;
+      }
       const raw = settled.filter(s => s.status === 'fulfilled').map(s => s.value).filter(Boolean);
       const rows = _rowsFromBinanceFut(raw, 'binance-fut');
       if (rows.length > 0) return rows;
@@ -637,7 +709,7 @@ async function _binanceFutRows(bases) {
   try {
     const r = await fetch('https://fapi.binance.com/fapi/v1/ticker/24hr', {
       headers: { 'User-Agent': UA },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(2500),
     });
     if (ok(r)) {
       const raw = await r.json();
@@ -645,12 +717,24 @@ async function _binanceFutRows(bases) {
         const rows = _rowsFromBinanceFut(raw, 'binance-fut');
         if (rows.length > 0) return rows;
       }
+    } else {
+      _fapiQuoteDownUntil = Date.now() + 10 * 60_000;
     }
-  } catch { /* next leg */ }
+  } catch {
+    // network timeout/blocked egress: arm breaker, Bybit still serves below.
+    _fapiQuoteDownUntil = Date.now() + 10 * 60_000;
+  }
+  return await _bybitLinearRows();
+}
+
+/** Bybit USDT-linear 24h tickers → house rows (source 'bybit-fut').
+ *  One small request (~0.5s) and the fastest reachable fallback on networks
+ *  where Binance fapi is blocked. */
+async function _bybitLinearRows() {
   try {
     const r = await fetch('https://api.bybit.com/v5/market/tickers?category=linear', {
       headers: { 'User-Agent': UA },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(4000),
     });
     if (ok(r)) {
       const j = await r.json();
@@ -968,32 +1052,52 @@ export async function fetchFuturesCandles(pair, resolution = '60', limit = 300) 
   // (spot) ne v20.8.2 me isi class ka yahi fix lagaya tha — ab futures
   // cache me bhi limit key ka hissa hai.
   const cacheKey = `fut:${pair}:${resolution}:${Math.max(30, Math.min(1000, Math.floor(Number(limit) || 300)))}`;
-  // v21.20.0 ULTRA-FAST TREND CAPTURE: keep 1m/5m/15m candle cache at 12s (not 3-5 minutes!)
-  // so fresh breakouts/breakdowns and reversal wicks appear on the MTF Dual Board immediately.
-  const ttl = (resolution === '1' || resolution === '5' || resolution === '15') ? 12_000 : 30_000;
+  // v21.52.0 [RATE-SHIELD]: public.coindcx.com started answering the
+  // per-symbol x per-TF fan-out with HTTP 429 + an HTML Cloudflare page.
+  // Short TFs now cache 40s (1m 30s), longer TFs 60-120s; the forming bar
+  // still refreshes every tick from the WS overlay in mtf.js. Concurrent
+  // readers share one in-flight upstream call instead of stacking fetches.
+  const ttl = (resolution === '1' || resolution === '5' || resolution === '15')
+    ? (resolution === '1' ? 30_000 : 40_000)
+    : (resolution === '60' ? 60_000 : 120_000);
   const hit = _futCandleCache.get(cacheKey);
   if (hit && Date.now() - hit.at <= ttl) return hit.candles.slice();
+  const inflight = _futCandleInflight.get(cacheKey);
+  if (inflight) {
+    const shared = await inflight;
+    return shared ? shared.slice() : null;
+  }
   // v21.23.11 [TWO-LEG CHAIN]: Leg-1 legacy candlesticks (pcode=f, the
   // true perp series) → Leg-2 official /market_data/candles (docs' CURRENT
   // endpoint, same USDT domain). Legacy leg WAF/retire/shape-drift ho to
   // desk is leg pe zinda rahegi — dono legs MIRROR-SHIELD canonicalize
   // se guzarti hain (wire shape/order chahe kuch bhi ho — output hamesha
   // canonical ascending).
-  let candles = await _fetchFuturesLegacyCandles(pair, resolution, limit).catch(() => null);
-  if (!candles || candles.length < 30) {
-    candles = await _fetchFuturesOfficialCandles(pair, resolution, limit).catch(() => null);
+  const job = (async () => {
+    let candles = await _fetchFuturesLegacyCandles(pair, resolution, limit).catch(() => null);
+    if (!candles || candles.length < 30) {
+      candles = await _fetchFuturesOfficialCandles(pair, resolution, limit).catch(() => null);
+    }
+    if (!candles || candles.length < 30) return null;
+    if (_futCandleCache.size >= 48) {
+      const entries = [..._futCandleCache.entries()].sort((a, b) => a[1].at - b[1].at);
+      for (let i = 0; i < 12; i++) _futCandleCache.delete(entries[i][0]);
+    }
+    _futCandleCache.set(cacheKey, { at: Date.now(), candles });
+    return candles;
+  })();
+  _futCandleInflight.set(cacheKey, job);
+  try {
+    const out = await job;
+    return out ? out.slice() : null;
+  } finally {
+    if (_futCandleInflight.get(cacheKey) === job) _futCandleInflight.delete(cacheKey);
   }
-  if (!candles || candles.length < 30) return null;
-  if (_futCandleCache.size >= 48) {
-    const entries = [..._futCandleCache.entries()].sort((a, b) => a[1].at - b[1].at);
-    for (let i = 0; i < 12; i++) _futCandleCache.delete(entries[i][0]);
-  }
-  _futCandleCache.set(cacheKey, { at: Date.now(), candles });
-  return candles.slice();
 }
 
 /** Leg-1: legacy public candlesticks endpoint (perp series, pcode=f). */
 async function _fetchFuturesLegacyCandles(pair, resolution, limit) {
+  if (Date.now() < _futCdxLegacyCooldownUntil) return null;
   const to = Math.floor(Date.now() / 1000);
   const from = to - Math.max(1, Math.ceil(limit * resolutionSeconds(resolution) * 1.2 / 60)) * 60;
   // v21.19.0 FIX: CoinDCX /market_data/candlesticks?pcode=f requires UPPERCASE
@@ -1001,7 +1105,22 @@ async function _fetchFuturesLegacyCandles(pair, resolution, limit) {
   // returns {"s":"no_data","data":[]}, which previously starved the entire
   // FUTURES desk of 15m/1h USDT candles!
   const url = `${CANDLES_URL}?pair=${encodeURIComponent(String(pair).toUpperCase())}&from=${from}&to=${to}&resolution=${resolution}&pcode=f`;
-  const r = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(8000) });
+  // v21.54.0: a hung legacy host gets 3.5s (was 8s) and arms the same global
+  // cooldown as a 429 — Bybit then serves the candle in ~0.4s.
+  let r;
+  try {
+    r = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(3500) });
+  } catch {
+    _futCdxLegacyCooldownUntil = Date.now() + FUT_CDCX_COOLDOWN_MS;
+    return null;
+  }
+  // v21.52.0 [RATE-SHIELD]: a 429/403/418 (rate-limit / WAF) is a global
+  // signal — keep hammering the same host for every other symbol/TF only
+  // extends the block. Back off the whole legacy leg for 60s; Bybit serves.
+  if (Number(r?.status) === 429 || Number(r?.status) === 403 || Number(r?.status) === 418) {
+    _futCdxLegacyCooldownUntil = Date.now() + FUT_CDCX_COOLDOWN_MS;
+    return null;
+  }
   if (!ok(r)) return null;
   const j = await r.json().catch(() => null);
   const raw = Array.isArray(j) ? j : (Array.isArray(j?.data) ? j.data : null);
@@ -1027,15 +1146,20 @@ async function _fetchFuturesLegacyCandles(pair, resolution, limit) {
 // domain as perp USDT — votes + USDT-priced plans dono safe) continue
 // karega. Sirf {1m,15m,1h,1d} official intervals map hote hain; '240' pe
 // ye leg skip (existing resample/fallback chain handles 4h).
-const OFFICIAL_RES_INTERVAL = { '1': '1m', '5': '5m', '15': '15m', '60': '1h', '1D': '1d' };
+const OFFICIAL_RES_INTERVAL = { '1': '1m', '15': '15m', '60': '1h', '1D': '1d' };
 async function _fetchFuturesOfficialCandles(pair, resolution, limit) {
   const interval = OFFICIAL_RES_INTERVAL[String(resolution)];
   if (!interval) return null;
+  if (Date.now() < _futCdxOfficialCooldownUntil) return null;
   try {
     const r = await fetch(
       `https://api.coindcx.com/market_data/candles?pair=${encodeURIComponent(String(pair).toUpperCase())}&interval=${interval}&limit=${Math.min(1000, Math.max(30, limit))}`,
-      { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(8000) },
+      { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(3500) },
     );
+    if (Number(r?.status) === 429 || Number(r?.status) === 403 || Number(r?.status) === 418) {
+      _futCdxOfficialCooldownUntil = Date.now() + FUT_CDCX_COOLDOWN_MS;
+      return null;
+    }
     if (!ok(r)) return null;
     const raw = await r.json().catch(() => null);
     if (!Array.isArray(raw) || raw.length === 0) return null;
@@ -1045,8 +1169,18 @@ async function _fetchFuturesOfficialCandles(pair, resolution, limit) {
   } catch { return null; }
 }
 const _futCandleCache = new Map(); // key -> { at, candles } (v12.6 TTL cache)
+// v21.52.0 [RATE-SHIELD]: per-endpoint 429/WAF cooldown + in-flight dedupe.
+const FUT_CDCX_COOLDOWN_MS = 60_000;
+let _futCdxLegacyCooldownUntil = 0;
+let _futCdxOfficialCooldownUntil = 0;
+const _futCandleInflight = new Map(); // cacheKey -> Promise<candles|null>
 /** Test hook — hermetic suites clear the candle cache between cases. */
-export function __clearFuturesCandleCacheForTest() { _futCandleCache.clear(); }
+export function __clearFuturesCandleCacheForTest() {
+  _futCandleCache.clear();
+  _futCandleInflight.clear();
+  _futCdxLegacyCooldownUntil = 0;
+  _futCdxOfficialCooldownUntil = 0;
+}
 /** v21.9.0 test hook — metals candle/price/spot caches saaf (hermetic suites). */
 export function __clearMetalsCachesForTest() {
   _metalsKlineCache.clear();
@@ -4670,6 +4804,7 @@ export async function futuresMarketsView(limit = 24) {
 export function __resetFuturesForTests() {
   _pricesCache = null; _pricesAt = 0; _pricesInflight = null;
   _synthDownUntil = 0; // v11.3: the Binance/Bybit synth negative cache
+  _fapiQuoteDownUntil = 0; // v21.54.0: fapi network-failure circuit breaker
   _instrumentMetaCache = new Map();
   _walletsTransport.mode = null;
   _walletsTransport.coolUntil = 0;

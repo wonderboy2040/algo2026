@@ -104,7 +104,19 @@ export function combineQualityVerdicts(vetoes = [], opts = {}) {
     : QUALITY_CONSENSUS_DEFAULTS.minVetoes;
   const grouped = groupQualityVetoes(vetoes);
   const forced = grouped.some(v => v.force === true);
-  const count = grouped.length;
+  // Independent-voice count: the same factual reason voiced by two gates
+  // (entryTiming + preEntryRecheck quoting the identical late-chase ratio)
+  // is ONE disagreement, not two independent gates. A gate only adds a new
+  // voice when it brings a reason no earlier gate already stated.
+  const _seenReasons = new Set();
+  let count = 0;
+  for (const v of grouped) {
+    const fresh = v.reasons
+      .map(r => String(r).trim().toLowerCase())
+      .filter(r => r && !_seenReasons.has(r));
+    if (fresh.length > 0) count++;
+    for (const r of fresh) _seenReasons.add(r);
+  }
   const blocked = mode === 'single'
     ? count >= 1
     : mode === 'consensus'

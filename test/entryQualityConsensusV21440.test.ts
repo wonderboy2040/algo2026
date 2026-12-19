@@ -113,6 +113,14 @@ describe('v21.44.0 — quality consensus primitives', () => {
       { filter: 'preEntryRecheck', reason: '0.8× ATR adverse' },
     ]);
     expect(verdict.blocked).toBe(false);
+    // v21.52.0: the SAME factual reason echoed by two gates (entryTiming +
+    // preEntryRecheck quoting the identical late-chase ratio) is one voice.
+    const echoed = combineQualityVerdicts([
+      { filter: 'entryTiming', reason: 'late chase: live already 30% of risk past LONG entry (max 10%)' },
+      { filter: 'preEntryRecheck', reason: 'late chase: live already 30% of risk past LONG entry (max 10%)' },
+    ]);
+    expect(echoed.blocked).toBe(false);
+    expect(echoed.count).toBe(1);
   });
 
   it('force blocks alone; single restores legacy; shadow/off never block', () => {
@@ -163,19 +171,19 @@ describe('v21.44.0 — quality consensus primitives', () => {
 describe('v21.44.0 — config + status contract', () => {
   beforeEach(() => { __resetMtfAutoForTests(); delete process.env.ENTRY_QUALITY_CONSENSUS; delete process.env.ENTRY_QUALITY_CONSENSUS_MIN; });
 
-  it('v21.44.1 — measure-first: defaults to SHADOW/2 (quality evidence logs, never blocks)', () => {
-    expect(MTF_AUTO_DEFAULTS.entryQualityConsensus).toBe('shadow');
+  it('v21.52.0 — measure-first: defaults to CONSENSUS/2 (two independent gates veto, one warns)', () => {
+    expect(MTF_AUTO_DEFAULTS.entryQualityConsensus).toBe('consensus');
     expect(MTF_AUTO_DEFAULTS.entryQualityConsensusMin).toBe(2);
     const cfg = loadMtfAutoConfig();
-    expect(cfg.entryQualityConsensus).toBe('shadow');
+    expect(cfg.entryQualityConsensus).toBe('consensus');
     expect(cfg.entryQualityConsensusMin).toBe(2);
-    expect(entryQualityConsensusMode()).toBe('shadow');
+    expect(entryQualityConsensusMode()).toBe('consensus');
     expect(entryQualityConsensusMin()).toBe(2);
   });
 
-  it('an explicit persisted/env value still wins (re-arm recipe)', () => {
-    __resetMtfAutoForTests({ config: { entryQualityConsensus: 'consensus' } });
-    expect(entryQualityConsensusMode()).toBe('consensus');
+  it('an explicit persisted/env value still wins (shadow opt-in / single legacy)', () => {
+    __resetMtfAutoForTests({ config: { entryQualityConsensus: 'shadow' } });
+    expect(entryQualityConsensusMode()).toBe('shadow');
   });
 
   it('persisted single/min-3 survives sanitization; env wins', () => {
@@ -206,11 +214,27 @@ describe('v21.44.0 — auto tick integration', () => {
     expect(out.shadow.some((s: any) => s.warnings?.some((w: any) => w.filter === 'preEntryRecheck'))).toBe(true);
   });
 
-  it('v21.44.1 — TWO distinct quality gates do NOT block the default (shadow) config; entry opens with warnings', async () => {
+  it('v21.52.0 — TWO independent quality gates BLOCK under the default (consensus) config', async () => {
     __resetMtfAutoForTests({ config: baseCfg });
     const { paper, calls } = fakePaper();
     const out = await mtfAutoTick({
-      // atr 1.5 vs 1% stop = 0.67× ATR → entry-quality noise stop-out.
+      // atr 1.5 vs 1% stop = 0.67× ATR → entry-quality noise stop-out, plus
+      // the independent late-chase timing reason → two distinct voices.
+      boards: { CRYPTO: boardFixture({ ltp: 100.3, atr: 1.5 }) },
+      paper,
+      now: Date.now(),
+    });
+    expect(out.opened).toHaveLength(0);
+    expect(calls.opened).toHaveLength(0);
+    expect(out.skipped.join(' ')).toMatch(/quality consensus blocked \(2\/2\)/);
+    expect(out.skipped.join(' ')).toMatch(/late chase/);
+    expect(out.skipped.join(' ')).toMatch(/noise stop-out|ATR/i);
+  });
+
+  it('explicit shadow opt-in keeps the same two gates measure-only (entry opens with warnings)', async () => {
+    __resetMtfAutoForTests({ config: { ...baseCfg, entryQualityConsensus: 'shadow' } });
+    const { paper, calls } = fakePaper();
+    const out = await mtfAutoTick({
       boards: { CRYPTO: boardFixture({ ltp: 100.3, atr: 1.5 }) },
       paper,
       now: Date.now(),
@@ -218,8 +242,7 @@ describe('v21.44.0 — auto tick integration', () => {
     expect(out.opened).toHaveLength(1);
     expect(calls.opened).toHaveLength(1);
     expect(out.skipped.join(' ')).not.toMatch(/quality consensus blocked/);
-    // the measure-first telemetry: both quality filters land as warnings
-    const w = out.shadow.flatMap(s => s.warnings || []).map((x: any) => x.filter);
+    const w = out.shadow.flatMap((s: any) => s.warnings || []).map((x: any) => x.filter);
     expect(w).toContain('preEntryRecheck');
     expect(w).toContain('entryQuality');
   });

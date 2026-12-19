@@ -260,7 +260,7 @@ import { buildAccuracyDashboard } from './accuracyDashboard.js';
 import { flagMatrixSnapshot, applyFlagChange } from './championChallenger.js';
 // v21.32.0 [PHASE B3]: latency P50/P95 lanes (honest upstream-feed measurement).
 import { latencyRecorder } from './lib/latencyStats.js';
-import { mtfAutoTick, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, symbolLeverageFor, computeWallet95Deployment, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
+import { mtfAutoTick, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, resetMtfAutoQuota, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, symbolLeverageFor, computeWallet95Deployment, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
 import { evaluateFastExitTripwire, evaluateAdverseProtectiveExit } from './tradeGuards.js';
 import { startSniper, stopSniper, sniperStatus, setSniperTriggerHandler } from './sniperEntryEngine.js';
 import {
@@ -2483,6 +2483,24 @@ export function registerAITradingRoutes(app, deps) {
       });
     } catch (e) {
       jsonError(res, 400, 'mtf auto config failed', e);
+    }
+  });
+
+  app.post('/api/ai/mtf-auto/reset-quota', (req, res) => {
+    try {
+      const out = resetMtfAutoQuota();
+      const st = mtfAutoStatus();
+      res.set('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        ...out,
+        dayQuotaCount: st?.dayQuotaCount,
+        openCount: st?.openCount,
+        enabled: st?.enabled,
+        executionMode: st?.executionMode,
+      });
+    } catch (e) {
+      jsonError(res, 500, 'mtf auto quota reset failed', e);
     }
   });
 

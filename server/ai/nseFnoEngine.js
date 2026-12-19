@@ -103,6 +103,7 @@ export const DEFAULT_NSE_FNO_CFG = {
   requireStrongBoard: true,
   allowPaperOnModelChain: false,
   cooldownMin: 15,
+  postSlLockoutMin: 30,          // 🔒 Post-SL lockout — same underlying+side, measured from EXIT time (max of cooldownMin vs this)
   productType: 'INTRADAY', // 'INTRADAY' | 'MARGIN' (-> CARRYFORWARD on Angel One)
   trailEnabled: true,
   sniperMode: true,             // 🎯 SNIPER ON — tick-by-tick Angel WS entry & fast exit monitor
@@ -121,6 +122,7 @@ function defaultState(day = istDateStr()) {
     lastRunAt: 0,
     lastDecision: null,
     cooldowns: {},
+    exitCooldowns: {},
     livePositions: [],
     events: [],
   };
@@ -157,6 +159,7 @@ export function loadNseFnoState() {
     ...defaultState(today),
     ...(s && typeof s === 'object' ? s : {}),
     cooldowns: (s?.cooldowns && typeof s.cooldowns === 'object') ? s.cooldowns : {},
+    exitCooldowns: (s?.exitCooldowns && typeof s.exitCooldowns === 'object') ? s.exitCooldowns : {},
     livePositions: Array.isArray(s?.livePositions) ? s.livePositions : [],
     events: Array.isArray(s?.events) ? s.events.slice(-80) : [],
   };
@@ -166,6 +169,7 @@ export function loadNseFnoState() {
     base.liveEntriesToday = 0;
     base.paperEntriesToday = 0;
     base.cooldowns = {};
+    base.exitCooldowns = {};
   }
   return base;
 }
@@ -215,6 +219,7 @@ export function updateNseFnoConfig(patch = {}) {
   numClamp('maxOrderNotionalINR', 1000, 1_000_000);
   numClamp('minAiScore', 60, 95);
   numClamp('cooldownMin', 1, 120);
+  numClamp('postSlLockoutMin', 0, 240);
 
   if (typeof patch.requireStrongBoard === 'boolean') next.requireStrongBoard = patch.requireStrongBoard;
   if (typeof patch.allowPaperOnModelChain === 'boolean') next.allowPaperOnModelChain = patch.allowPaperOnModelChain;
@@ -284,21 +289,111 @@ export function toggleNseFnoAuto(body = {}) {
   });
 }
 
-async function fetchLiveOptionContractQuote(underlying, strike, optType, expiry, tradingSymbol = null) {
+// Entry-time quote-quality thresholds (NSE F&O priority #1). Active-session
+// WS/batch option ticks must carry a fresh EXCHANGE time and agree with the
+// REST chain reference; stale/off-market prints (e.g. #445 SENSEX 83800 CE
+// entering at 681 then collapsing to 582 in 34s) are rejected at fill.
+const ENTRY_MAX_TICK_EXCH_AGE_MS = Math.max(5_000, Number(process.env.NSE_FNO_ENTRY_MAX_TICK_AGE_MS) || 25_000);
+const ENTRY_MAX_QUOTE_DIVERGENCE_PCT = Math.max(2, Math.min(25, Number(process.env.NSE_FNO_ENTRY_MAX_QUOTE_DIVERGENCE_PCT) || 8));
+
+async function _fetchOptionChainQuote(underlying, strike, optType, expiry) {
+  try {
+    const expOpt = expiry ? { expiry } : {};
+    const raw = underlying === 'SENSEX'
+      ? await fetchBSEOptionChain('SENSEX', expOpt)
+      : await fetchNSEOptionChain(underlying || 'NIFTY', expOpt);
+    if (!raw?.ok || !Array.isArray(raw.rows)) return null;
+    const row = raw.rows.find(r => Math.round(Number(r.strike)) === Math.round(Number(strike)));
+    if (!row) return null;
+    const leg = optType === 'PE' ? row.PE : row.CE;
+    const ltp = Number(leg?.ltp);
+    if (!Number.isFinite(ltp) || ltp <= 0) return null;
+    return {
+      ltp,
+      iv: Number(leg?.iv) || null,
+      oi: Number(leg?.oi) || null,
+      spot: Number(raw.spot) || null,
+      source: raw.source || (underlying === 'SENSEX' ? 'bse' : 'nse'),
+      expiry: raw.expiry || expiry,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Live option contract quote.
+ * `opts.forEntry` enables entry-time quote-quality validation:
+ *   • WS/batch tick ka `exchangeTime` active session me <= ENTRY_MAX_TICK_EXCH_AGE_MS
+ *   • tick LTP REST chain reference se <= ENTRY_MAX_QUOTE_DIVERGENCE_PCT% diverge na kare
+ * Rejected tick use nahi hota — fresh getLtpData ya REST chain fallback chalti hai;
+ * koi clean quote na mile to `{ ltp: 0, qualityRejected: true, error }` return hota
+ * hai jise entry call sites SKIP karte hain. Watchers/marks (`forEntry` false/absent)
+ * pehle jaise har fresh-received tick use karte hain — exit logic kabhi quote
+ * validation se block nahi hota.
+ */
+async function fetchLiveOptionContractQuote(underlying, strike, optType, expiry, tradingSymbol = null, opts = {}) {
   const activeMarket = isNseMarketOpen() || isNseOpen();
   const wsMaxAgeMs = activeMarket ? 6_000 : 15_000;
+  const forEntry = opts?.forEntry === true;
+  const maxExchAgeMs = activeMarket ? ENTRY_MAX_TICK_EXCH_AGE_MS : Math.max(ENTRY_MAX_TICK_EXCH_AGE_MS, 120_000);
+  let chainQuote = null;
+  let chainTried = false;
+  const getChainQuote = async () => {
+    if (!chainTried) {
+      chainTried = true;
+      chainQuote = await _fetchOptionChainQuote(underlying, strike, optType, expiry).catch(() => null);
+    }
+    return chainQuote;
+  };
+  let rejectReason = null;
+  const validateEntryTick = async (tick, label) => {
+    if (!forEntry) return { ok: true, quality: 'UNFILTERED' };
+    const exch = Number(tick?.exchangeTime) || 0;
+    const ageMs = exch > 0 ? Date.now() - exch : NaN;
+    if (!Number.isFinite(ageMs) || ageMs > maxExchAgeMs || ageMs < -10_000) {
+      return {
+        ok: false,
+        reason: !Number.isFinite(ageMs)
+          ? `${label} tick has no exchange time (freshness unverified)`
+          : `stale ${label} tick (exchange age ${Math.max(0, Math.round(ageMs / 1000))}s > ${Math.round(maxExchAgeMs / 1000)}s)`,
+      };
+    }
+    const cq = await getChainQuote();
+    if (cq && cq.ltp > 0) {
+      const divPct = (Math.abs(Number(tick.ltp) - cq.ltp) / cq.ltp) * 100;
+      if (divPct > ENTRY_MAX_QUOTE_DIVERGENCE_PCT) {
+        return {
+          ok: false,
+          reason: `${label} tick LTP ₹${tick.ltp} diverges ${divPct.toFixed(1)}% from chain ₹${cq.ltp} (max ${ENTRY_MAX_QUOTE_DIVERGENCE_PCT}%)`,
+        };
+      }
+      return { ok: true, quality: 'OK', exchangeAgeMs: ageMs, divergencePct: divPct };
+    }
+    // REST chain reference unavailable — fresh exchange-timed tick acceptable.
+    return { ok: true, quality: 'OK_UNVERIFIED_CHAIN', exchangeAgeMs: ageMs };
+  };
+
   // Priority 1: Live tick-by-tick Angel One WebSocket 2.0 stream
   if (angelFeedEnabled()) {
     const wsTick = getAngelContractTick({ underlying, expiry, strike, optType, tradingSymbol }, wsMaxAgeMs);
     if (wsTick && wsTick.ltp > 0) {
-      return {
-        ltp: wsTick.ltp,
-        iv: null,
-        oi: null,
-        source: wsTick.source || 'angel-ws',
-        expiry,
-        tradingSymbol: wsTick.tradingSymbol || tradingSymbol || null,
-      };
+      const qv = await validateEntryTick(wsTick, 'WS');
+      if (qv.ok) {
+        return {
+          ltp: wsTick.ltp,
+          iv: null,
+          oi: null,
+          source: wsTick.source || 'angel-ws',
+          expiry,
+          tradingSymbol: wsTick.tradingSymbol || tradingSymbol || null,
+          exchangeTime: Number(wsTick.exchangeTime) || null,
+          exchangeAgeMs: qv.exchangeAgeMs ?? null,
+          divergencePct: qv.divergencePct ?? null,
+          quality: qv.quality,
+        };
+      }
+      rejectReason = qv.reason;
     }
     // Priority 1.5: Subscribe + instant SmartAPI live option LTP fallback (batch quote / getLtpData)
     try {
@@ -310,14 +405,22 @@ async function fetchLiveOptionContractQuote(underlying, strike, optType, expiry,
         }
         const afterBatch = getAngelContractTick({ underlying, expiry, strike, optType, tradingSymbol: resolved.tradingSymbol }, 10_000);
         if (afterBatch && afterBatch.ltp > 0) {
-          return {
-            ltp: afterBatch.ltp,
-            iv: null,
-            oi: null,
-            source: afterBatch.source || 'angel-ltp',
-            expiry: resolved.expiry || expiry,
-            tradingSymbol: resolved.tradingSymbol,
-          };
+          const bv = await validateEntryTick(afterBatch, 'Batch');
+          if (bv.ok) {
+            return {
+              ltp: afterBatch.ltp,
+              iv: null,
+              oi: null,
+              source: afterBatch.source || 'angel-ltp',
+              expiry: resolved.expiry || expiry,
+              tradingSymbol: resolved.tradingSymbol,
+              exchangeTime: Number(afterBatch.exchangeTime) || null,
+              exchangeAgeMs: bv.exchangeAgeMs ?? null,
+              divergencePct: bv.divergencePct ?? null,
+              quality: bv.quality,
+            };
+          }
+          rejectReason = rejectReason || bv.reason;
         }
         if (angelConnected() && typeof angelPrivate === 'function') {
           const ltpRes = await angelPrivate('/rest/secure/angelbroking/order/v1/getLtpData', {
@@ -329,7 +432,19 @@ async function fetchLiveOptionContractQuote(underlying, strike, optType, expiry,
             },
           }).catch(() => null);
           const ltpPx = Number(ltpRes?.ltp);
-          if (ltpPx > 0) {
+          let useLtpPx = ltpPx > 0;
+          let ltpDivPct = null;
+          if (useLtpPx && forEntry) {
+            const cq = await getChainQuote();
+            if (cq && cq.ltp > 0) {
+              ltpDivPct = (Math.abs(ltpPx - cq.ltp) / cq.ltp) * 100;
+              if (ltpDivPct > ENTRY_MAX_QUOTE_DIVERGENCE_PCT) {
+                useLtpPx = false;
+                rejectReason = rejectReason || `getLtpData LTP ₹${ltpPx} diverges ${ltpDivPct.toFixed(1)}% from chain ₹${cq.ltp}`;
+              }
+            }
+          }
+          if (useLtpPx) {
             if (typeof ingestAngelParsedTick === 'function') {
               const exchType = resolved.exchangeType || (resolved.exchange === 'BFO' ? 4 : 2);
               ingestAngelParsedTick({
@@ -354,6 +469,10 @@ async function fetchLiveOptionContractQuote(underlying, strike, optType, expiry,
               source: 'angel-ltp',
               expiry: resolved.expiry || expiry,
               tradingSymbol: resolved.tradingSymbol,
+              exchangeTime: Date.now(),
+              exchangeAgeMs: forEntry ? 0 : null,
+              divergencePct: ltpDivPct,
+              quality: forEntry ? 'OK_REST_LTP' : 'UNFILTERED',
             };
           }
         }
@@ -361,28 +480,98 @@ async function fetchLiveOptionContractQuote(underlying, strike, optType, expiry,
     } catch { /* fall through to exchange chain */ }
   }
   // Priority 2: Direct exchange NSE / BSE option chain REST snapshot (pass `{ expiry }` options obj!)
-  try {
-    const expOpt = expiry ? { expiry } : {};
-    const raw = underlying === 'SENSEX'
-      ? await fetchBSEOptionChain('SENSEX', expOpt)
-      : await fetchNSEOptionChain(underlying || 'NIFTY', expOpt);
-    if (!raw?.ok || !Array.isArray(raw.rows)) return null;
-    const row = raw.rows.find(r => Math.round(Number(r.strike)) === Math.round(Number(strike)));
-    if (!row) return null;
-    const leg = optType === 'PE' ? row.PE : row.CE;
-    const ltp = Number(leg?.ltp);
-    if (!Number.isFinite(ltp) || ltp <= 0) return null;
+  const cq = await getChainQuote();
+  if (cq) {
     return {
-      ltp,
-      iv: Number(leg?.iv) || null,
-      oi: Number(leg?.oi) || null,
-      spot: Number(raw.spot) || null,
-      source: raw.source || (underlying === 'SENSEX' ? 'bse' : 'nse'),
-      expiry: raw.expiry || expiry,
+      ...cq,
+      exchangeTime: null,
+      exchangeAgeMs: null,
+      divergencePct: null,
+      quality: forEntry ? 'CHAIN_FALLBACK' : 'UNFILTERED_CHAIN',
     };
-  } catch {
-    return null;
   }
+  if (forEntry && rejectReason) {
+    return {
+      ltp: 0,
+      qualityRejected: true,
+      error: `Entry quote quality failed for ${underlying} ${strike} ${optType}: ${rejectReason}`,
+      source: 'quality-reject',
+    };
+  }
+  return null;
+}
+
+const SL_LIKE_CLOSE_RE = /(?:\bSL\b|SL[-_ ]?(?:L\b|HIT|TRAIL)|STOP[- ]?LOSS)/i;
+
+function _isSlLikeCloseReason(reason) {
+  return SL_LIKE_CLOSE_RE.test(String(reason || ''));
+}
+
+/** Stamp the EXIT moment for a closed F&O trade (cooldown from exit, not entry). */
+function _stampExitCooldown(state, mode, underlying, optType, reason) {
+  const u = String(underlying || '').toUpperCase();
+  const ot = String(optType || '').toUpperCase();
+  if (!u || !ot) return;
+  if (!state.exitCooldowns || typeof state.exitCooldowns !== 'object') state.exitCooldowns = {};
+  state.exitCooldowns[`${mode === 'live' ? 'live' : 'paper'}:${u}|${ot}`] = {
+    at: Date.now(),
+    sl: _isSlLikeCloseReason(reason),
+    reason: String(reason || '').slice(0, 120),
+  };
+}
+
+/**
+ * NSE F&O priority #2 — cooldown is measured from the last EXIT of the same
+ * underlying+side (paper closedToday / live closed positions / watcher exit
+ * stamp), not from entry. SL-like exits additionally enforce a longer
+ * `postSlLockoutMin` (default 30m) lockout. Legacy entry stamps in
+ * `state.cooldowns` still apply as a floor.
+ */
+function _isNseFnoCooldownBlocked(state, cfg, symbol, optType, nowMs = Date.now()) {
+  const mode = cfg.mode === 'live' ? 'live' : 'paper';
+  const u = String(symbol || '').toUpperCase();
+  const ot = String(optType || '').toUpperCase();
+  const key = `${mode}:${u}|${ot}`;
+  const cooldownMs = (Number(cfg.cooldownMin) || DEFAULT_NSE_FNO_CFG.cooldownMin) * 60_000;
+  const postSlMin = cfg.postSlLockoutMin == null ? DEFAULT_NSE_FNO_CFG.postSlLockoutMin : (Number(cfg.postSlLockoutMin) || 0);
+  const postSlMs = Math.max(0, postSlMin) * 60_000;
+  let blockedUntil = 0;
+
+  const entryStamp = Number(state.cooldowns?.[key]) || 0;
+  if (entryStamp > 0) blockedUntil = Math.max(blockedUntil, entryStamp + cooldownMs);
+
+  const stamped = state.exitCooldowns?.[key];
+  if (stamped && Number(stamped.at) > 0) {
+    const wait = stamped.sl ? Math.max(cooldownMs, postSlMs) : cooldownMs;
+    blockedUntil = Math.max(blockedUntil, Number(stamped.at) + wait);
+  }
+
+  const applyExit = (closedAtRaw, reason) => {
+    const closedAt = typeof closedAtRaw === 'number' ? closedAtRaw : Date.parse(String(closedAtRaw || ''));
+    if (!Number.isFinite(closedAt) || closedAt <= 0) return;
+    const wait = _isSlLikeCloseReason(reason) ? Math.max(cooldownMs, postSlMs) : cooldownMs;
+    blockedUntil = Math.max(blockedUntil, closedAt + wait);
+  };
+
+  if (mode === 'paper') {
+    let closed = [];
+    try { closed = getPaperSummary()?.closedToday || []; } catch { closed = []; }
+    for (const t of closed) {
+      if (!t || t.assetKind !== 'OPTION') continue;
+      if (String(t.underlying || '').toUpperCase() !== u) continue;
+      if (String(t.optType || '').toUpperCase() !== ot) continue;
+      if (!String(t.source || '').toLowerCase().startsWith('nse-fno')) continue;
+      applyExit(t.closedAt, t.closeReason);
+    }
+  } else {
+    for (const p of state.livePositions || []) {
+      if (!p || p.status !== 'CLOSED') continue;
+      if (String(p.underlying || '').toUpperCase() !== u) continue;
+      if (String(p.optType || '').toUpperCase() !== ot) continue;
+      applyExit(p.closedAt, p.closeReason);
+    }
+  }
+  return blockedUntil > nowMs;
 }
 
 function livePositionsDayRealizedPnl(state) {
@@ -539,7 +728,10 @@ async function _openLiveOption(candidate, lots, cfg, state) {
   }
 
   // Always verify live contract premium (Angel WS tick first, exchange chain fallback)
-  const q = await fetchLiveOptionContractQuote(candidate.symbol, candidate.strike, candidate.type, candidate.expiry, candidate.tradingSymbol);
+  const q = await fetchLiveOptionContractQuote(candidate.symbol, candidate.strike, candidate.type, candidate.expiry, candidate.tradingSymbol, { forEntry: true });
+  if (q?.qualityRejected) {
+    return { ok: false, error: q.error };
+  }
   const liveLtp = Number(q?.ltp) || (candidate.liveChain ? Number(candidate.ltp) : 0);
   if (!(liveLtp > 0)) {
     return { ok: false, error: `Live option LTP unavailable for ${candidate.name}` };
@@ -781,8 +973,11 @@ export async function executeNseFnoOrder(deps, reqBody = {}, sendTelegram = null
     }
 
     const q = (candidate.liveChain || angelFeedEnabled())
-      ? await fetchLiveOptionContractQuote(candidate.symbol, candidate.strike, candidate.type, candidate.expiry, candidate.tradingSymbol)
+      ? await fetchLiveOptionContractQuote(candidate.symbol, candidate.strike, candidate.type, candidate.expiry, candidate.tradingSymbol, { forEntry: true })
       : null;
+    if (q?.qualityRejected) {
+      return { ok: false, mode: 'paper', error: q.error };
+    }
     const fillLtp = Number(q?.ltp) || Number(candidate.ltp) || Number(candidate.entry);
     if (!(fillLtp > 0)) {
       return { ok: false, error: `No valid option premium available for ${candidate.name}` };
@@ -1013,6 +1208,7 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
             p.pnlINR = gross;
             p.netPnlINR = r2(gross - cost.estCostPerLotINR);
             p.closeReason = 'MISSED_SQOFF (Angel One auto-squared prior session)';
+            _stampExitCooldown(state, 'live', p.underlying, p.optType, p.closeReason);
             dirty = true;
             pushEvent(state, { kind: 'LIVE_CLOSE', symbol: p.underlying, contract: p.tradingSymbol, pnlINR: p.netPnlINR, reason: p.closeReason });
             closures.push({ contract: p.tradingSymbol, pnlINR: p.netPnlINR, reason: p.closeReason });
@@ -1044,6 +1240,7 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
         p.netPnlINR = r2(gross - cost.estCostPerLotINR);
         p.closeReason = 'Angel One SL-L executed';
         p.slOrderId = null;
+        _stampExitCooldown(state, 'live', p.underlying, p.optType, p.closeReason);
         dirty = true;
         pushEvent(state, { kind: 'LIVE_CLOSE', symbol: p.underlying, contract: p.tradingSymbol, pnlINR: p.netPnlINR, reason: p.closeReason });
         closures.push({ contract: p.tradingSymbol, pnlINR: p.netPnlINR, reason: p.closeReason });
@@ -1179,6 +1376,7 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
         p.netPnlINR = r2(gross - cost.estCostPerLotINR);
         p.closeReason = 'Angel One SL-L executed';
         p.slOrderId = null;
+        _stampExitCooldown(state, 'live', p.underlying, p.optType, p.closeReason);
         closures.push({ contract: p.tradingSymbol, pnlINR: p.netPnlINR, reason: p.closeReason });
         continue;
       }
@@ -1219,6 +1417,7 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
         p.pnlINR = gross;
         p.netPnlINR = r2(gross - cost.estCostPerLotINR);
         p.closeReason = exitReason;
+        _stampExitCooldown(state, 'live', p.underlying, p.optType, exitReason);
         pushEvent(state, {
           kind: exitReason.startsWith('PROFIT_BOOK') ? 'LIVE_PROFIT_BOOK' : exitReason === 'UC_FLIP_REVERSE' ? 'LIVE_UC_FLIP' : 'LIVE_CLOSE',
           symbol: p.underlying,
@@ -1278,6 +1477,7 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
               : 'FNO_GUARD';
         const closed = paperMod.closePaperTrade(t.id, { [t.symbol]: { price: ltp, ts: Date.now() } }, tag);
         if (closed?.ok) {
+          _stampExitCooldown(state, 'paper', t.underlying, t.optType, decision.exitReason);
           _paperPeakMap.delete(t.id);
           const pnlNet = closed.trade?.netPnl ?? closed.trade?.realizedPnl ?? r2((ltp - posLike.entryPrice) * posLike.lotSize * posLike.lots);
           dirty = true;
@@ -1322,7 +1522,12 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
           pushEvent(state, { kind: 'LIVE_UC_FLIP_OPEN', symbol: fl.underlying, contract: fl.candidate.name, entry: revRes.position.entryPrice, reason: `UC-FLIP reversed into ${fl.candidate.type}` });
         }
       } else {
-        const fq = await fetchLiveOptionContractQuote(fl.candidate.symbol, fl.candidate.strike, fl.candidate.type, fl.candidate.expiry, fl.candidate.tradingSymbol);
+        const fq = await fetchLiveOptionContractQuote(fl.candidate.symbol, fl.candidate.strike, fl.candidate.type, fl.candidate.expiry, fl.candidate.tradingSymbol, { forEntry: true });
+        if (fq?.qualityRejected) {
+          dirty = true;
+          pushEvent(state, { kind: 'PAPER_SKIP', symbol: fl.underlying, contract: fl.candidate.name, reason: fq.error });
+          continue;
+        }
         const fLtp = Number(fq?.ltp) || Number(fl.candidate.ltp) || Number(fl.candidate.entry);
         if (fLtp > 0) {
           const pRev = await _openPaperOption(fl.candidate, fLtp, fl.lots, 'nse-fno-uc-flip').catch(() => null);
@@ -1364,6 +1569,7 @@ export async function closeNseFnoLivePosition(positionId, reason = 'Manual F&O s
       p.netPnlINR = r2(gross - cost.estCostPerLotINR);
       p.closeReason = 'Angel One SL already executed';
       p.slOrderId = null;
+      _stampExitCooldown(state, 'live', p.underlying, p.optType, p.closeReason);
       pushEvent(state, { kind: 'LIVE_CLOSE', symbol: p.underlying, contract: p.tradingSymbol, pnlINR: p.netPnlINR, reason: p.closeReason });
       saveNseFnoState(state);
       return { ok: true, position: p };
@@ -1406,6 +1612,7 @@ export async function closeNseFnoLivePosition(positionId, reason = 'Manual F&O s
     p.pnlINR = gross;
     p.netPnlINR = r2(gross - cost.estCostPerLotINR);
     p.closeReason = reason;
+    _stampExitCooldown(state, 'live', p.underlying, p.optType, reason);
     pushEvent(state, { kind: 'LIVE_CLOSE', symbol: p.underlying, contract: p.tradingSymbol, closePrice: closePx, pnlINR: p.netPnlINR, reason });
     saveNseFnoState(state);
     return { ok: true, position: p };
@@ -1464,7 +1671,6 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       return { ok: true, idle: 'max-open-positions', openCount: modeOpen.length };
     }
 
-    const cooldownMs = (cfg.cooldownMin || 15) * 60_000;
     const minScore = cfg.mode === 'live' ? Math.max(80, cfg.minAiScore) : cfg.minAiScore;
 
     const pick = trades.find((c) => {
@@ -1488,8 +1694,7 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       );
       if (dupSym) return false;
 
-      const lastCd = Number(state.cooldowns?.[`${cfg.mode}:${c.symbol}|${c.type}`]) || 0;
-      if (lastCd && Date.now() - lastCd < cooldownMs) return false;
+      if (_isNseFnoCooldownBlocked(state, cfg, c.symbol, c.type, Date.now())) return false;
       return true;
     });
 
@@ -1522,8 +1727,14 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
     }
 
     const q = (pick.liveChain || angelFeedEnabled())
-      ? await fetchLiveOptionContractQuote(pick.symbol, pick.strike, pick.type, pick.expiry, pick.tradingSymbol)
+      ? await fetchLiveOptionContractQuote(pick.symbol, pick.strike, pick.type, pick.expiry, pick.tradingSymbol, { forEntry: true })
       : null;
+    if (q?.qualityRejected) {
+      state.lastDecision = { at: Date.now(), action: 'SKIP_PAPER', contract: pick.name, reason: q.error };
+      pushEvent(state, { kind: 'PAPER_SKIP', symbol: pick.symbol, contract: pick.name, reason: q.error });
+      saveNseFnoState(state);
+      return { ok: false, mode: 'paper', skipped: pick.name, error: q.error };
+    }
     const fillLtp = Number(q?.ltp) || Number(pick.ltp) || Number(pick.entry);
     if (!(fillLtp > 0)) {
       return { ok: false, mode: 'paper', error: `No valid LTP for ${pick.name}` };

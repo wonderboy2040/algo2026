@@ -76,7 +76,7 @@ import {
 // v21.31.0 PRE-TP1 NO-LOSS SMART TRAIL: fee-floor + volatility-classed buffer
 // and ratchet-only giveback, armed before TP1. Pure module; this file owns the
 // wiring into the PRO ladder. Trend is used only to tighten, never to loosen.
-import { evaluatePreTp1NoLossTrail } from './preTp1Trail.js';
+import { evaluatePreTp1NoLossTrail, evaluateSmartSlTrail } from './preTp1Trail.js';
 import { simulateMonteCarloRisk } from './luxalgoQuant.js';
 import { evaluateLimits } from './drawdownBreaker.js';
 import { detectRegime } from './macroRegime.js';
@@ -218,7 +218,12 @@ export const MTF_AUTO_DEFAULTS = {
   //     row/quote freshness, trap/zone/reversal row flags, risk caps,
   //     loss-churn lock, direction-lock, entry dedup, quotas.
   // `false` = full legacy gate stack (every check + every default restored).
-  leanEntryLane: true,
+  // v21.52.0 [DEFAULT REVERTED TO OFF]: the lean lane shipped default-ON
+  // (2026-11-24) but live evidence 2026-12-19 showed it bypassed every
+  // quality gate (negative MC EV, counter-HTF fidelity, structure-break,
+  // late-wave) and let weak entries through to SL. Now opt-in only
+  // (`leanEntryLane: true` or MTF_LEAN_ENTRY_LANE=1 re-enables it).
+  leanEntryLane: false,
   riskPerTradeINR: 2000,           // per-trade risk budget (qty = risk ÷ |entry−SL|)
   maxPositionsINR: 100000,         // total OPEN notional budget (linked trades)
   maxNotionalPerTradeINR: 50000,   // single trade notional cap
@@ -411,7 +416,9 @@ export const MTF_AUTO_DEFAULTS = {
   // ENTRY_QUALITY_CONSENSUS=consensus (or single / per-gate env knobs like
   // MC_ODDS_GATE / LATE_WAVE_GATE). This key stays operator-settable, so a
   // persisted config or env value always wins over the default.
-  entryQualityConsensus: 'shadow',
+  // v21.52.0: safe middle is now the DEFAULT — one quality gate warns, two
+  // independent gates veto. `shadow` (measure-only) is opt-in for tuning.
+  entryQualityConsensus: 'consensus',
   entryQualityConsensusMin: 2,
   // v21.41.0 [QUOTE FRESHNESS]: the board row can be fresh while the liveFeed
   // tick it is priced against is stale (dead WS / silent REST leg). 5s.
@@ -512,6 +519,18 @@ export const MTF_AUTO_DEFAULTS = {
   preTp1BufferRFloor: 0,
   preTp1MinAgeMs: 0,
   preTp1MinCushionR: 0,
+  // v21.53.0 [SMART 2-LAYER SL TRAIL] — user-approved 5-point design. Separate
+  // flag from legacy `preTp1Trail` (stays untouched): hard catastrophic SL +
+  // closed-candle soft trail with pullback structure-hold, noise band /
+  // hysteresis, ATR-percentile + volume regime, optional partial booking.
+  // `off` default preserves every legacy test/value; `shadow` logs proposals;
+  // `enforce` applies ratchet-only on PAPER (LIVE remains shadow-gated).
+  smartSlTrail: 'off',
+  smartSlPartialBook: false,
+  smartSlArmR: 0.60,
+  smartSlMinStepR: 0.08,
+  smartSlCooldownMs: 60_000,
+  smartSlPartialPct: 0.30,
   timeStopSkipAfterT1: false,
   maxEntryCostR: 0,
   // v21.46.x [FAST-EXIT TRIPWIRE] — closes the 3s-vs-30s desync: on the 3s
@@ -607,6 +626,10 @@ const CLAMPS = {
   preTp1BufferRFloor: [0, 0.6],
   preTp1MinAgeMs: [0, 600_000],
   preTp1MinCushionR: [0, 0.8],
+  smartSlArmR: [0.30, 2.0],
+  smartSlMinStepR: [0.02, 0.50],
+  smartSlCooldownMs: [0, 600_000],
+  smartSlPartialPct: [0.25, 0.33],
   maxEntryCostR: [0, 1.0],
   consecutiveLossPauseAfter: [0, 20],   // v21.29.0 R2: 0 = pause OFF
   consecutiveLossPauseMin: [0, 1440],   // max 24h
@@ -849,6 +872,9 @@ function _sanitizeCfg(cfg) {
   // #1–#2 proof passed; v21.32.0 G10 shadow default is now the operator
   // opt-out, not the default).
   out.preTp1Trail = normalizeGuardMode(cfg.preTp1Trail, 'enforce');
+  // v21.53.0 smart 2-layer SL trail — separate opt-in; unknown/off => off.
+  out.smartSlTrail = normalizeGuardMode(cfg.smartSlTrail, 'off');
+  out.smartSlPartialBook = cfg.smartSlPartialBook === true;
   // v21.28.0 [F1/F2 NEW FLAGS — SAFE DEFAULTS]:
   //   closedBarConfirm = false → shadow telemetry only (forming-bar signal
   //     still trades). true → auto/manual entry requires last closed bar par
@@ -920,8 +946,10 @@ function _sanitizeCfg(cfg) {
   // v21.44.2 [LEAN ENTRY LANE] — default ON; explicit opt-out only. Env
   // MTF_LEAN_ENTRY_LANE=0 restores the full legacy gate stack (the same
   // env-wins-over-config rollout convention as MTF_AUTO_STRONG_ONLY).
-  out.leanEntryLane = cfg.leanEntryLane !== false
-    && String(process.env.MTF_LEAN_ENTRY_LANE || '').trim() !== '0';
+  const leanEnv = String(process.env.MTF_LEAN_ENTRY_LANE || '').trim().toLowerCase();
+  out.leanEntryLane = leanEnv
+    ? !['0', 'false', 'off', 'no', 'disabled'].includes(leanEnv)
+    : cfg.leanEntryLane === true;
   // v21.29.0 [R3–R9] mode allowlist. Unknown/legacy values never silently
   // become enforce — each falls back to its documented default.
   out.reversalGuardV2 = normalizeGuardMode(cfg.reversalGuardV2, 'shadow');
@@ -1525,6 +1553,7 @@ export function mtfAutoGuardTelemetry(cfg = loadMtfAutoConfig()) {
       stallExit: stallExitMode(),
       entryTimingGuard: entryTimingGuardMode(),
       preTp1Trail: preTp1TrailMode(),
+      smartSlTrail: smartSlTrailMode(),
       exitPolicyV3: exitPolicyV3Mode(),
       tp1ConfirmFallback: tp1ConfirmFallbackMode(),
       // v21.35.4 — pre-trade higher-profit gates (commit-time entry-quality filters).
@@ -1921,8 +1950,8 @@ export function preEntryRecheckMode() { return _guardMode('preEntryRecheck', 'PR
 // no env + no persisted key resolves to shadow, never a silent block.
 export function entryQualityConsensusMode() {
   const env = process.env.ENTRY_QUALITY_CONSENSUS;
-  if (env != null && String(env).trim() !== '') return normalizeQualityMode(env, 'shadow');
-  return normalizeQualityMode(loadMtfAutoConfig()?.entryQualityConsensus, 'shadow');
+  if (env != null && String(env).trim() !== '') return normalizeQualityMode(env, 'consensus');
+  return normalizeQualityMode(loadMtfAutoConfig()?.entryQualityConsensus, 'consensus');
 }
 export function entryQualityConsensusMin() {
   const env = Number(process.env.ENTRY_QUALITY_CONSENSUS_MIN);
@@ -1953,8 +1982,10 @@ export function entryQualityConsensusMin() {
  */
 export function resolveLeanLaneModes(cfg = {}) {
   const c = (cfg && Object.keys(cfg).length > 0) ? cfg : loadMtfAutoConfig();
-  const lean = c.leanEntryLane !== false
-    && String(process.env.MTF_LEAN_ENTRY_LANE || '').trim() !== '0';
+  const leanEnv = String(process.env.MTF_LEAN_ENTRY_LANE || '').trim().toLowerCase();
+  const lean = leanEnv
+    ? !['0', 'false', 'off', 'no', 'disabled'].includes(leanEnv)
+    : c.leanEntryLane === true;
   const metals = c.metalsOnly === true;
   const consensusMode = lean ? 'shadow' : entryQualityConsensusMode();
   const mcMode = (lean || metals) ? 'shadow' : mcOddsGateMode();
@@ -2032,6 +2063,14 @@ export function preTp1TrailMode(override = null) {
     return normalizeGuardMode(override, 'enforce');
   }
   return _guardMode('preTp1Trail', 'PRE_TP1_TRAIL', 'enforce');
+}
+
+/** v21.53.0 smart 2-layer SL trail mode (separate flag from preTp1Trail). */
+export function smartSlTrailMode(override = null) {
+  if (override != null && String(override).trim() !== '') {
+    return normalizeGuardMode(override, 'off');
+  }
+  return _guardMode('smartSlTrail', 'SMART_SL_TRAIL', 'off');
 }
 
 /** Pure TP1 close-confirmation check. `closedCandles` MUST contain only closed
@@ -2239,6 +2278,20 @@ function _blockedDirectionDeepEval({ trade, cert, entry, initialSl, currentSl, t
     preTp1Trail: null,
     checkedAt: Date.now(),
   };
+}
+
+/** v21.53.0 — should the one-time paper-only hard backstop be placed now? */
+function _smartHardNeeded(tel, paperTrade) {
+  if (!tel || tel.mode !== 'enforce' || tel.available !== true) return false;
+  if (tel.armed === true || tel.applied === true) return false;
+  if (tel.hardSlSource !== 'atr_1.2x') return false;
+  if (!(tel.hardSl > 0) || !(tel.atrAbs > 0)) return false;
+  if (paperTrade?.smartHardStopAt != null || paperTrade?.smartHardStop != null) return false;
+  if (paperTrade?.t1Hit === true || paperTrade?.smartPartialBooked === true) return false;
+  if (paperTrade?.status === 'CLOSED') return false;
+  const cur = Number(paperTrade?.stopLoss) || 0;
+  if (!(cur > 0)) return false;
+  return String(paperTrade.direction || '').toUpperCase() === 'SHORT' ? tel.hardSl > cur : tel.hardSl < cur;
 }
 
 export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
@@ -2449,6 +2502,7 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
   let stageLabel = 'Stage 0 · Initial SL Guard';
   let candidateSl = currentSl;
   let preTp1Telemetry = null;
+  let smartSlTelemetry = null;
   const _guardCfg = liveCtx.preTp1Cfg || loadMtfAutoConfig();
   const preTp1Mode = preTp1TrailMode(liveCtx.preTp1Trail);
 
@@ -2535,6 +2589,66 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
         stageLabel += ' · TP1 touch awaiting closed-bar confirm';
       }
       preTp1Telemetry = { ...preTp1Telemetry, engineSl: +candidateSl.toFixed(6) };
+
+      // v21.53.0 [SMART 2-LAYER SL TRAIL] — separate engine/flag. Legacy
+      // `preTp1Trail` stays untouched (`off` in runtime config); smart trail
+      // owns its own mode + persisted hysteresis state. Strict ratchet-only on
+      // application; structure-hold can never loosen a locked soft SL.
+      const _smartRequestedMode = smartSlTrailMode(liveCtx.smartSlTrail);
+      // LIVE safety: the smart engine is paper-only. On a LIVE row an enforce
+      // config degrades to shadow telemetry (proposals only) — it can never
+      // tighten a real exchange stop or mutate persisted hysteresis state.
+      const _smartIsLiveRow = String(trade.executionMode || '').toUpperCase() === 'LIVE';
+      const _smartMode = (_smartIsLiveRow && _smartRequestedMode === 'enforce') ? 'shadow' : _smartRequestedMode;
+      const _prevSmartState = (liveCtx.smartSlState && typeof liveCtx.smartSlState === 'object')
+        ? liveCtx.smartSlState
+        : ((trade.smartSlTrail && typeof trade.smartSlTrail.state === 'object') ? trade.smartSlTrail.state : null);
+      const _atrPctIn = Number(profile?.atrPct);
+      smartSlTelemetry = evaluateSmartSlTrail({
+        mode: _smartMode,
+        side, entry,
+        initialStopLoss: initialSl,
+        currentStopLoss: currentSl,
+        peakPrice, ltp, risk, feeFloor,
+        volClass, momentumState,
+        atrPct: Number.isFinite(_atrPctIn) && _atrPctIn > 0 ? _atrPctIn : (Number(trade.atrPct) || 0),
+        closedCandles: liveCtx.closedCandles || null,
+        spread: Number(liveCtx.spread) > 0 ? Number(liveCtx.spread) : 0,
+        state: _prevSmartState,
+        pullbackVerdict: liveCtx.pullbackVerdict || null,
+        pullbackConfirmed: liveCtx.pullbackConfirmed === true,
+        t1, tp1Hit: tp1Touched,
+        allowMove: liveCtx.allowSlMove !== false,
+        openedAt: Number(trade.openedAt ?? trade.openedAtMs) || 0,
+        now: Number(liveCtx.now) > 0 ? Number(liveCtx.now) : Date.now(),
+        minArmR: _guardCfg?.smartSlArmR,
+        minStepR: _guardCfg?.smartSlMinStepR,
+        cooldownMs: _guardCfg?.smartSlCooldownMs,
+        partialEnabled: _guardCfg?.smartSlPartialBook === true,
+        partialPct: _guardCfg?.smartSlPartialPct,
+        partialBooked: trade.smartSlPartialBooked === true
+          || liveCtx.smartPartialBooked === true
+          || _prevSmartState?.partialBooked === true,
+      });
+      const _smartApplied = _smartMode === 'enforce' && smartSlTelemetry.applied
+        && smartSlTelemetry.slChanged && smartSlTelemetry.changeKind === 'tighten'
+        && smartSlTelemetry.proposedSl > 0;
+      if (_smartApplied) {
+        candidateSl = tightenSl(candidateSl, smartSlTelemetry.proposedSl);
+        stageCode = 'STAGE_0C_SMART_SL_TRAIL';
+        stageLabel = `Stage 0C · Smart 2-Layer SL Trail (soft SL ${smartSlTelemetry.effectiveSl} · hard SL ${smartSlTelemetry.hardSl} · ${smartSlTelemetry.softAction} · ${smartSlTelemetry.volClass})`;
+      } else if (_smartMode === 'enforce') {
+        stageCode = 'STAGE_0C_SMART_SL_TRAIL';
+        stageLabel = `Stage 0C · Smart 2-Layer SL Trail waiting/armed (SL ${smartSlTelemetry.effectiveSl} · hard ${smartSlTelemetry.hardSl} · ${smartSlTelemetry.reason || smartSlTelemetry.softReason})`;
+      } else if (_smartMode === 'shadow' && preTp1Mode === 'off') {
+        stageLabel = `Stage 0 · Initial SL Guard · SMART SL SHADOW (${smartSlTelemetry.armed ? `would trail ${smartSlTelemetry.effectiveSl}` : smartSlTelemetry.reason})`;
+      }
+      smartSlTelemetry = {
+        ...smartSlTelemetry,
+        engineSl: +candidateSl.toFixed(6),
+        requestedMode: _smartRequestedMode,
+        liveShadowGated: Boolean(_smartIsLiveRow && _smartRequestedMode === 'enforce'),
+      };
     }
   } else if (peakR >= 1.4 || (tp1Touched && peakR >= 1.25)) {
     stageCode = 'STAGE_5_RUNNER_TO_TP2';
@@ -2743,9 +2857,15 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
   // can scratch the trade, and only AFTER round-trip fees are covered. A
   // normal pullback never qualifies. Post-TP1 a confirmed reversal exits at
   // the locked fee-BE/TP1 stop - never at a fee loss.
-  const proPreTp1Scratch = proExitPolicy && !tp1Ladder && reversalConfirmed && feeCovered;
-  const proPostTp1Reversal = proExitPolicy && tp1Ladder && !tp2Touched && reversalConfirmed && feeCovered;
-  const legacyReversalProfit = !proExitPolicy && reversalConfirmed && feeCovered && currentR >= 0.12;
+  // v21.54.0 [EXIT CONFIG HONESTY]: `feeAwareReversalExit:false` is the
+  // operator's "run to SL / T1 / T2 only" switch. Before this the reversal
+  // scratch below ignored the flag and kept closing trades green/early
+  // (REVERSAL_FEE_SAFE_EXIT / proPreTp1Scratch) even after it was disabled.
+  // Default stays true so legacy callers/tests keep the old behaviour.
+  const reversalExitEnabled = liveCtx.feeAwareReversalExit !== false && trade.feeAwareReversalExit !== false;
+  const proPreTp1Scratch = reversalExitEnabled && proExitPolicy && !tp1Ladder && reversalConfirmed && feeCovered;
+  const proPostTp1Reversal = reversalExitEnabled && proExitPolicy && tp1Ladder && !tp2Touched && reversalConfirmed && feeCovered;
+  const legacyReversalProfit = reversalExitEnabled && !proExitPolicy && reversalConfirmed && feeCovered && currentR >= 0.12;
   // A gap through the pre-TP1 trail can land BELOW the fee floor: the stop did
   // its job, but the fill is not provably fee-safe. Label it honestly instead
   // of claiming the untouched initial SL was hit.
@@ -2914,6 +3034,8 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
     // v21.31.0 pre-TP1 no-loss trail telemetry (null outside the PRO pre-TP1
     // branch: TP1 already locked / TP2 hit / legacy engine).
     preTp1Trail: preTp1Telemetry,
+    // v21.53.0 smart 2-layer SL trail telemetry (null outside PRO pre-TP1 branch).
+    smartSlTrail: smartSlTelemetry,
     t2Extended,
     t2Extensions: (Number(trade.t2Extensions) || 0) + (t2Extended ? 1 : 0),
     smartTrail: smartCfg ? {
@@ -2991,6 +3113,37 @@ export function updateMtfAutoConfig(patch = {}) {
   _save(CFG_FILE(), { ...next, updatedAt: _cfgSavedAt });
   _logEvent('config', `config updated — ${JSON.stringify({ enabled: next.enabled, liveEntryPaused: next.liveEntryPaused, mode: next.mode, minScore: next.minScore, riskPerTradeINR: next.riskPerTradeINR, riskPerTradePct: next.riskPerTradePct, maxLeverage: next.maxLeverage, maxWalletDeployPct: next.maxWalletDeployPct, dailyLossPct: next.dailyLossPct, maxPositionsINR: next.maxPositionsINR, maxTradesPerDay: next.maxTradesPerDay, consecutiveLossPauseAfter: next.consecutiveLossPauseAfter, consecutiveLossPauseMin: next.consecutiveLossPauseMin, riskCapsAcknowledged: next.riskCapsAcknowledged })}`);
   return next;
+}
+
+/**
+ * v21.54.1 [OPERATOR QUOTA RESET]: give the current day a fresh auto-trade
+ * quota WITHOUT deleting or rewriting trade history. Rows that already
+ * consumed today's quota are marked `quotaResetWaived` — they stay in the book
+ * (closed history, PnL, ledger intact) but no longer count toward the cap.
+ * Open positions and all other gates (max open positions, cooldowns, loss
+ * pausing, live-arm) are untouched.
+ */
+export function resetMtfAutoQuota(now = Date.now()) {
+  const ts = Number(now) || Date.now();
+  const st = _loadState();
+  const cfg = loadMtfAutoConfig();
+  const liveSession = String(cfg.executionMode || '').toLowerCase() === 'live';
+  let waived = 0;
+  for (const b of st.book || []) {
+    if (!b || b.quotaResetWaived === true) continue;
+    if (!isSessionQuotaEntry(b, liveSession)) continue;
+    if (b.dayKey !== dayKeyFor(b.market, new Date(ts))) continue;
+    b.quotaResetWaived = true;
+    b.quotaResetWaivedAt = ts;
+    waived += 1;
+  }
+  st.dayCount = 0;
+  st.quotaResetAt = ts;
+  _state = st;
+  _persistState();
+  const cap = Number(cfg.maxTradesPerDay) || 0;
+  _logEvent('quota-reset', `operator quota reset — ${waived} row(s) waived for today; auto quota 0/${cap > 0 ? cap : '∞'} (history kept, open trades untouched)`);
+  return { ok: true, at: ts, waived, dayCount: 0, maxTradesPerDay: cap };
 }
 
 export function setMtfAutoEnabled(enabled) {
@@ -3237,6 +3390,9 @@ export function isAutoQuotaEntry(b) {
 
 /** Session-aware quota row filter shared by the tick and UC flip-reverse. */
 export function isSessionQuotaEntry(b, isLiveSession = false) {
+  // v21.54.1 [OPERATOR QUOTA RESET]: rows waived by an explicit reset keep
+  // their full history (status/pnl/ledger) but stop consuming today's quota.
+  if (b && b.quotaResetWaived === true) return false;
   return isLiveSession ? isLiveSessionEntry(b) : isAutoQuotaEntry(b);
 }
 
@@ -4454,8 +4610,11 @@ export async function mtfAutoTick(p = {}) {
         ltp: rawQuote,
         boardRow: effRow,
         closedCandles: deepCandles,
+        pullbackVerdict: _pbCls?.verdict || null,
+        pullbackConfirmed: _pbCls?.confirmed === true,
         reversalConfirmed: revByRow,
         proExitPolicy: cfg.proExitPolicy !== false,
+        feeAwareReversalExit: cfg.feeAwareReversalExit !== false,
         closeAtTp1: rowCloseAtTp1,
         // v21.31.0: this sweep may evaluate a ≤120s board snapshot. It still
         // reports pre-TP1 trail telemetry, but only the realtime tick agent
@@ -4573,6 +4732,7 @@ export async function mtfAutoTick(p = {}) {
       // evaluator stops computing it (null); `|| null` used to wipe the audit
       // trail exactly when a closed trade is inspected.
       if (deepEval.preTp1Trail) b.preTp1Trail = deepEval.preTp1Trail;
+      if (deepEval.smartSlTrail) b.smartSlTrail = deepEval.smartSlTrail;
       if (deepEval.t2Extended && Number(deepEval.t2) > 0) {
         const prevT2 = b.t2;
         b.t2 = deepEval.t2;
@@ -4605,7 +4765,9 @@ export async function mtfAutoTick(p = {}) {
         } catch { /* non-fatal — next tick retries */ }
       }
 
-      const revEval = revByRow ? evaluateFeeAwareReversalExit({
+      // v21.54.0 [EXIT CONFIG HONESTY]: honour feeAwareReversalExit:false —
+      // no reversal-based early close; SL / T1 / T2 manage the trade.
+      const revEval = (cfg.feeAwareReversalExit !== false && revByRow) ? evaluateFeeAwareReversalExit({
         side: b.side,
         entry: b.entry,
         ltp: rawQuote,
@@ -6783,10 +6945,14 @@ export function getActiveAutoTradesDeepMonitor(liveQuotes = {}, opts = {}) {
     // warna woh reversal-aware trendStatus ko price-only "LIVE WATCH" se
     // overwrite kar deta hai (flip hua tha, UI par normal pullback dikhta tha).
     const hbCandles = closedCandlesFor(b.symbol, b.execMarket || b.market, { now: hbNow });
+    const _hbBoardRow = _snapshotRowFor(b.symbol, hbNow);
+    const _pbClsHb = classifyPullbackVsReversal({ side: b.side, boardRow: _hbBoardRow, minPakkaScore: Number(cfg.pullbackReversalMinScore) || 65 });
     const mon = evaluateActiveTradeDeepMonitor(b, {
       ltp,
-      boardRow: _snapshotRowFor(b.symbol, hbNow),
+      boardRow: _hbBoardRow,
       closedCandles: hbCandles,
+      pullbackVerdict: _pbClsHb.verdict,
+      pullbackConfirmed: _pbClsHb.confirmed === true,
       // A fallback/stale book LTP may keep SL telemetry alive, but it must
       // NEVER move TP2 - only a real, sanity-checked quote can extend.
       allowTpExtension: allowTpExtension && hasFreshQuote,
@@ -6794,6 +6960,7 @@ export function getActiveAutoTradesDeepMonitor(liveQuotes = {}, opts = {}) {
       // reported (shadow telemetry) but cannot move the carried SL.
       allowSlMove: hasFreshQuote,
       proExitPolicy: cfg.proExitPolicy !== false,
+      feeAwareReversalExit: cfg.feeAwareReversalExit !== false,
       closeAtTp1: b.closeAtTp1 != null ? b.closeAtTp1 === true : cfg.closeAtTp1 !== false,
       now: hbNow,
     });
@@ -6832,6 +6999,10 @@ export function getActiveAutoTradesDeepMonitor(liveQuotes = {}, opts = {}) {
       b.smartTrail = mon.smartTrail || null;
       // [PRE-TP1 AUDIT] Preserve the last pre-TP1 shadow snapshot (see above).
       if (mon.preTp1Trail) b.preTp1Trail = mon.preTp1Trail;
+      if (mon.smartSlTrail) {
+        b.smartSlTrail = mon.smartSlTrail;
+        if (mon.smartSlTrail.applied || mon.smartSlTrail.stateChanged) bookUpdated = true;
+      }
       b.currentR = mon.currentR;
       b.peakR = mon.peakR;
       b.deepMonitorStage = mon.stageCode;
@@ -6842,7 +7013,6 @@ export function getActiveAutoTradesDeepMonitor(liveQuotes = {}, opts = {}) {
     const protection = _deepMonitorProtection(b, mon);
     const ladder = _ladderTracker(b, mon);
     const nextAction = _nextActionPreview(b, mon, protection);
-    const _pbClsHb = classifyPullbackVsReversal({ side: b.side, boardRow: _snapshotRowFor(b.symbol, hbNow), minPakkaScore: Number(cfg.pullbackReversalMinScore) || 65 });
     const flipConfirmedHb = (pullbackReversalGateMode() === 'enforce') ? _pbClsHb.confirmed : Boolean(mon.reversalDetected);
     return {
       ...mon,
@@ -7033,6 +7203,8 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     superSizingEnabled: cfg.superSizingEnabled === true,
     lastSuperSizing: [...(st.book || [])].reverse().find(b => b?.superSizing)?.superSizing || null,
     preTp1Trail: preTp1TrailMode(),
+    smartSlTrail: smartSlTrailMode(),
+    smartSlPartialBook: cfg.smartSlPartialBook === true,
     // v21.47.3 [MANUAL EXIT LEVERS] — surface the two loss-side exit guards so
     // the UI's ON/OFF toggles can read + flip them (adverse-protective cut +
     // UC flip-reverse minimal-loss exit).
@@ -7327,9 +7499,14 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     ltp,
     boardRow: effRow,
     closedCandles: saCandles,
+    pullbackVerdict: _pbClsSA?.verdict || null,
+    pullbackConfirmed: _pbClsSA?.confirmed === true,
+    spread: Number(input.spread) > 0 ? Number(input.spread) : (Number(b.spread) > 0 ? Number(b.spread) : 0),
     reversalConfirmed: revByRow,
     proExitPolicy: cfg.proExitPolicy !== false,
     closeAtTp1: rowCloseAtTp1,
+    // v21.54.0: carry the operator's reversal-exit switch into the deep monitor.
+    feeAwareReversalExit: cfg.feeAwareReversalExit !== false,
     // v21.31.0: signed tick trend (from this agent's rolling WS samples) is
     // used only to TIGHTEN the pre-TP1 no-loss trail. A stale fallback tick
     // may report telemetry but must not ratchet the stop.
@@ -7377,6 +7554,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   b.smartTrail = deepEval.smartTrail || null;
   // [PRE-TP1 AUDIT] Preserve the last pre-TP1 shadow snapshot (see above).
   if (deepEval.preTp1Trail) b.preTp1Trail = deepEval.preTp1Trail;
+  if (deepEval.smartSlTrail) b.smartSlTrail = deepEval.smartSlTrail;
   b.superAgentLastTickAt = now;
   b.superAgentLastPrice = ltp;
   b.superAgentTickCount = (Number(b.superAgentTickCount) || 0) + 1;
@@ -7454,8 +7632,64 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     }
   }
 
+  // ---- v21.53.0 SMART SL TRAIL optional partial booking (paper only, opt-in) ----
+  let smartPartialBooked = false;
+  const _smartTel = deepEval.smartSlTrail || null;
+  if (!isLivePos && cfg.smartSlPartialBook === true && livePaper?.id != null
+    && !deepEval.tp1Hit && b.t1Hit !== true && deepEval.shouldClose !== true
+    && _smartTel?.applied === true && _smartTel?.partialPlan?.shouldBook === true
+    && b.smartSlPartialBooked !== true
+    && typeof paper.bookPaperSmartPartial === 'function') {
+    let spRes = null;
+    try {
+      spRes = paper.bookPaperSmartPartial(livePaper.id, ltp, _smartTel.partialPlan.qtyPct, {
+        atR: _smartTel.partialPlan.atR,
+        reason: 'SMART_PARTIAL_BOOK',
+      });
+    } catch (e) { spRes = { ok: false, error: e?.message || 'partial book failed' }; }
+    if (spRes?.ok) {
+      smartPartialBooked = true;
+      b.smartSlPartialBooked = now;
+      b.smartSlPartialAt = now;
+      b.smartSlPartialQty = spRes.qty;
+      b.smartSlPartialPct = spRes.pct;
+      if (b.smartSlTrail) {
+        b.smartSlTrail = {
+          ...b.smartSlTrail,
+          partialPlan: { ...(b.smartSlTrail.partialPlan || {}), shouldBook: false, reason: 'booked' },
+          state: b.smartSlTrail.state ? { ...b.smartSlTrail.state, partialBooked: true } : b.smartSlTrail.state,
+        };
+      }
+      _superAgentPushAction(b, 'SMART_PARTIAL_BOOKED', `Smart trail partial ${Math.round((spRes.pct || 0.3) * 100)}% (${spRes.qty}) booked @ ${ltp} (>= +${_smartTel.partialPlan.atR}R) — runner trails on structure`, now);
+      _logEvent('smart-partial', `💰 SMART SL PARTIAL ${b.symbol} (${b.side}) @ ${ltp}: ${Math.round((spRes.pct || 0.3) * 100)}% (${spRes.qty}) booked (runner ${spRes.trade?.remainingQty ?? '—'} · SL ${b.trailedStopLoss ?? b.stopLoss})`);
+      livePaper = _superAgentMirror(typeof paper.getPaperSummary === 'function' ? paper.getPaperSummary() : summary, b.paperId) || livePaper;
+    }
+  }
+
+  // ---- v21.53.0 SMART SL TRAIL layer-1 HARD catastrophic stop (paper only) ----
+  // One-time widening to 1.2×ATR when it is farther than the initial SL, only
+  // while the soft trail is NOT armed yet. LIVE never reaches this branch.
+  if (!isLivePos && b.smartHardStopSetAt == null && livePaper?.id != null && _smartHardNeeded(deepEval.smartSlTrail, livePaper)
+    && typeof paper.setPaperSmartHardStop === 'function') {
+    let hsRes = null;
+    try { hsRes = paper.setPaperSmartHardStop(livePaper.id, deepEval.smartSlTrail.hardSl); }
+    catch (e) { hsRes = { ok: false, error: e?.message || 'hard stop failed' }; }
+    if (hsRes?.ok) {
+      if (hsRes.updated) {
+        b.stopLoss = hsRes.stopLoss;
+        b.smartHardStop = hsRes.stopLoss;
+        livePaper.stopLoss = hsRes.stopLoss;
+        _logEvent('smart-sl', `🛡️ SMART SL HARD BACKSTOP ${b.symbol} (${b.side}): SL ${hsRes.prevStopLoss} → ${hsRes.stopLoss} (1.2×ATR catastrophe guard, paper-only)`);
+      }
+      b.smartHardStopSetAt = now;
+      _superAgentPersist(false);
+    }
+  }
+
   // ---- exit decision ladder (TP2 → confirmed flip → minimal loss → fee-safe exit) ----
-  const revEval = revByRow ? evaluateFeeAwareReversalExit({
+  // v21.54.0 [EXIT CONFIG HONESTY]: feeAwareReversalExit:false disables the
+  // reversal early-exit entirely (SL / T1 / T2 remain the only exits).
+  const revEval = (cfg.feeAwareReversalExit !== false && revByRow) ? evaluateFeeAwareReversalExit({
     side: b.side,
     entry: b.entry,
     ltp,
@@ -7756,7 +7990,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     ok: true,
     side: b.side,
     state: b.superAgentState,
-    action: tp1Booked ? 'TP1_PARTIAL_BOOKED' : trailAction,
+    action: tp1Booked ? 'TP1_PARTIAL_BOOKED' : (smartPartialBooked ? 'SMART_PARTIAL_BOOKED' : trailAction),
     closed: false,
     currentR: deepEval.currentR,
     peakR: deepEval.peakR,
@@ -7764,6 +7998,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
     tp1Hit: Boolean(b.t1Hit),
     tp2Hit: Boolean(deepEval.tp2Hit),
     preTp1Trail: deepEval.preTp1Trail || null,
+    smartSlTrail: deepEval.smartSlTrail || null,
     adverseConfirmed,
     trendPct: Number.isFinite(Number(input.trendPct)) ? Number(input.trendPct) : 0,
     trendAdverse: input.trendAdverse === true,

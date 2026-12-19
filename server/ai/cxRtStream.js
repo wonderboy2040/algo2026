@@ -74,6 +74,9 @@ import {
   syncBinanceFutAccelerator, binanceFutHealthy, binanceFutStatus, setBinanceFutOnLand,
   _setBinanceFutWsFactoryForTest, _resetBinanceFutWsForTest, _setBinanceFutNowForTest, _setBinanceFutWsEnabledForTest,
 } from './binanceFutWs.js';
+import {
+  ensureBybitFutSubscribed, bybitFutHealthy, bybitFutStatus, _resetBybitFutWsForTest,
+} from './bybitFutWs.js';
 
 const POLL_MS = 2000;              // full-speed REST cadence (WS down / unproven)
 const REST_HEARTBEAT_MS = 10_000;  // REST floor cadence (WS healthy + writing)
@@ -194,11 +197,16 @@ export function cxRtClientDown() { _activeClients = Math.max(0, _activeClients -
 // byte-identical to v10.14 until CoinDCX actually goes dark.
 // ---------------------------------------------------------------
 function _syncBinanceFutTier() {
+  // v21.54.2: Bybit WS accelerator is the primary fallback when CoinDCX WS
+  // is dark; Binance only tries when NEITHER CoinDCX NOR Bybit WS is fresh.
   syncBinanceFutAccelerator({
     active: _activeClients > 0,
-    wantOpen: !_wsHealthy(),
+    wantOpen: !_wsHealthy() && !bybitFutHealthy(),
     universe: [..._futSubscribed],
   });
+  if (_futSubscribed.size > 0) {
+    try { ensureBybitFutSubscribed([..._futSubscribed]); } catch { /* non-fatal */ }
+  }
 }
 
 function _startIfNeeded() {
@@ -242,7 +250,8 @@ function _isMetalsOnly() {
   return true;
 }
 function _restIntervalMs() {
-  if (_wsHealthy()) {
+  // v21.54.2: Bybit WS 100ms ticks own FUT sub-second when CoinDCX is dark.
+  if (_wsHealthy() || bybitFutHealthy()) {
     if (_isMetalsOnly()) return METALS_REST_HEARTBEAT_MS;
     return REST_HEARTBEAT_MS;
   }
@@ -298,6 +307,12 @@ export function ensureCxRtSubscribed({ fut, glob } = {}) {
     _cancelEviction(`FUT:${base}`);
     _futRefcounts.set(base, (_futRefcounts.get(base) || 0) + 1);
     if (!_futSubscribed.has(base)) { _futSubscribed.add(base); newFut.push(base); }
+  }
+  // v21.54.2: the 100ms Bybit WS accelerator subscribes the same FUT bases
+  // (one public linear ticker socket; starts on first FUT subscription and
+  // keeps the board fed even after the browser SSE disconnect grace).
+  if (_futSubscribed.size > 0) {
+    try { ensureBybitFutSubscribed([..._futSubscribed]); } catch { /* non-fatal */ }
   }
   // v11.3: live socket → nothing to join for FUT (the book channel is
   // already joined once per socket); only GLOB grows the join list.
@@ -407,8 +422,11 @@ function _pollOnce() {
 /** v11.3: map a fetchFuturesPrices row's `source` to the liveFeed
  *  source label — honest per-tick attribution across ALL legs. */
 function _futRowSource(r) {
+  // v21.54.2: honest per-venue label (Bybit WS/REST is not CoinDCX/Binance).
+  if (r?.source === 'bybit-fut-ws') return 'bybit-fut-ws';
   if (r?.source === 'ws-book') return 'coindcx-fut-ws';
-  if (r?.source === 'binance-fut' || r?.source === 'bybit-fut') return 'binance-fut-rt';
+  if (r?.source === 'bybit-fut') return 'bybit-fut-rt';
+  if (r?.source === 'binance-fut') return 'binance-fut-rt';
   return 'coindcx-fut-rt';
 }
 
@@ -422,6 +440,11 @@ async function _pollFutures(_now) {
       for (const base of _futSubscribed) {
         const r = byBase.get(base);
         if (!r || !(r.last > 0)) continue;
+        const key = `FUT_${base}`;
+        // v21.54.2: a 100ms WS tick (Bybit/CoinDCX/Binance) is newer than any
+        // REST poll — NEVER overwrite it with the lazier REST/book snapshot.
+        const cur = getTick(key);
+        if (cur && cur.source === 'bybit-fut-ws' && tickAgeMs(cur, _nowFn()) < 3_000) { covered.add(base); continue; }
         covered.add(base);
         // v11.3 HONEST LABEL: fetchFuturesPrices now has fallback legs
         // (WS book / Binance-fut / Bybit-fut) — the tick must say which
@@ -595,7 +618,9 @@ function _binanceWsFreshFor(base) {
   // v21.44.0: ingest age (receivedAt) — `t.time` is Binance's exchange
   // epoch, and on this 3-5s-behind box the old local-vs-exchange compare
   // overstated the fresh window (REST skipped for stale symbols).
-  return !!t && t.source === 'binance-fut-ws' && tickAgeMs(t, _nowFn()) < 5000;
+  return !!t
+    && (t.source === 'binance-fut-ws' || t.source === 'bybit-fut-ws')
+    && tickAgeMs(t, _nowFn()) < 5000;
 }
 
 async function _pollGlobal(now) {
@@ -984,6 +1009,7 @@ export function _resetCxRtForTest() {
   _wsOpenedAt = 0;
   _usPremarketFn = null;
   _resetBinanceFutWsForTest(); // v10.15: the accelerator tier resets with its host
+  _resetBybitFutWsForTest();   // v21.54.2: 100ms Bybit WS accelerator resets with its host
   _resetFutBookForTest();      // v11.3: the shared book state resets with its writer
 }
 
@@ -1004,6 +1030,7 @@ export function _cxRtStateForTest() {
     glob: [..._globSubscribed],
     fallbackAt: _fallbackAt,
     binanceFut: binanceFutStatus(), // v10.15: the accelerator tier's state
+    bybitFut: bybitFutStatus(),     // v21.54.2: 100ms Bybit WS accelerator state
     book: futBookStats(),           // v11.3: the shared WS book state
   };
 }
@@ -1034,6 +1061,8 @@ export function cxRtWsStatus() {
     // v10.15: the Binance futures WS accelerator tier — the UI can show
     // "FUT ab Binance WS se sub-second" while the CoinDCX socket cools.
     binanceFut: binanceFutStatus(),
+    // v21.54.2: Bybit linear public WS — 100ms ticker pushes (FUT domain).
+    bybitFut: bybitFutStatus(),
     // v18.10: SPOT-WS tier — { enabled, connected, servable,
     // freshMarkets, markets, ageMs, cooling }. servable = a fresh
     // full book (>=25 markets): the direct ultra-fast INR pushes are

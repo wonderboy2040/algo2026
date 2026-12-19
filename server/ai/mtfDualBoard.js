@@ -68,6 +68,7 @@ import { feeBreakevenFloor, defaultRoundTripFeePct } from '../exec/sizing.js';
 // SL logic, risk caps, position caps, direction certificate untouched.
 import { getSymbolProfile, profileEntryBoost, optimizeTpTargets } from './symbolProfiles.js';
 import { fetchFuturesPrices } from './futures.js';
+import { ensureBybitFutSubscribed } from './bybitFutWs.js';
 // v21.46.x [WS-BOOK-FIRST LIVE PRICE] — the live WS book is the SAME source
 // the card/SSE price reads (cxBookState, ~1/sec). A leaf module, no cycle.
 import { futBookSnapshot } from './cxBookState.js';
@@ -155,6 +156,9 @@ function dirOfBias(bias) {
  */
 export function mainAiSnapshot(boardSig) {
   if (!boardSig) return null;
+  // A sideless candidate stub (`{ symbol, market, side: null }`) is NOT a
+  // board signal — treat it like absence so callers don't show UNKNOWN/0.
+  if (boardSig.side !== 'LONG' && boardSig.side !== 'SHORT') return null;
   return {
     side: boardSig.side ?? null,
     aiScore: boardSig.superIntel?.aiScore ?? null,
@@ -211,7 +215,11 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   // ---- alignment bonus: context AND trigger AND extended all with the side ----
   const dualAligned = dir !== 0 && trendDir === dir && trigDir === dir;
   const tripleAligned = dualAligned && ext === dir;
-  const earlyIgnition = Boolean((plan?.context?.earlyIgnition || plan?.trigger?.earlyIgnition) && !plan?.context?.exhausted && !plan?.trigger?.reversalRisk);
+  const earlyIgnition = Boolean((plan?.context?.earlyIgnition || plan?.trigger?.earlyIgnition)
+    && !plan?.context?.exhausted && !plan?.trigger?.reversalRisk
+    && !plan?.context?.lateIntoSupply && !plan?.trigger?.lateIntoSupply
+    && !plan?.trigger?.overextended);
+  const lateIntoSupply = Boolean(plan?.context?.lateIntoSupply || plan?.trigger?.lateIntoSupply);
   const reversalRisk = Boolean(plan?.trigger?.reversalRisk || plan?.context?.exhausted || plan?.trigger?.opposingFlow);
   const tfAvail = Boolean(trendFollow?.available);
   const tfDir = tfAvail ? Number(trendFollow.dir || 0) : 0;
@@ -284,7 +292,15 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   } else if (plan?.context?.exhausted) {
     cap = cap == null ? 64 : Math.min(cap, 64);
     score -= 8;
-    gates.push('deep-TF move exhausted/stretched — capped 64 (WATCH)');
+    gates.push(`deep-TF ${lateIntoSupply ? 'late into overhead supply / exhausted' : 'move exhausted/stretched'} — capped 64 (WATCH)`);
+  } else if (lateIntoSupply) {
+    // v21.53.0 [ROOM-TO-EXTREME]: fallback when the context read did not
+    // stamp `exhausted` (e.g. cached/partial plan). Buying the last ~18% of
+    // the prior 36-bar range under resistance after >=1.25 ATR of travel is
+    // structurally late — never an ELITE chase.
+    cap = cap == null ? 64 : Math.min(cap, 64);
+    score -= 8;
+    gates.push('late into prior range extreme / overhead supply — capped 64 (WATCH)');
   }
   if (trendDir != null && dir !== 0 && trendDir !== dir) { score -= 8; drivers.push('deep-TF context side ke against (−8)'); }
   if (dir !== 0 && trigDir === -dir) { score -= 10; drivers.push('action-TF flow side ke against (−10)'); }
@@ -1750,11 +1766,12 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
         && String(boardSig.side).toUpperCase() === String(fuse.side).toUpperCase()
         && ['ACTION', 'STRONG', 'ELITE'].includes(String(boardSig.grade || '').toUpperCase())
         && Number(boardSig.confidence) >= 60)
-      || (!boardSig && String(market || '').toUpperCase() === 'METALS'
+      || (!(boardSig && (boardSig.side === 'LONG' || boardSig.side === 'SHORT'))
+        && String(market || '').toUpperCase() === 'METALS'
         && Number(fuse.superScore) >= 75
         && (fuse.side === 'LONG' || fuse.side === 'SHORT')
         && fuse.triggerFired === true)
-      || (!boardSig
+      || (!(boardSig && (boardSig.side === 'LONG' || boardSig.side === 'SHORT'))
         && Number(fuse.superScore) >= 80
         && ['STRONG', 'ELITE'].includes(String(fuse.tier || '').toUpperCase())
         && (fuse.side === 'LONG' || fuse.side === 'SHORT')
@@ -2151,6 +2168,15 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   // markets keep their fixed pool (20).
   const targetPool = candidates.slice(0, _candidateUniverseSize(mkt, includeExtended));
 
+  // v21.54.2 [100ms ULTRA-FAST FUT]: keep the Bybit linear public WS subscribed
+  // for this board's bases. Board row `ltp` then seeds from futBookSnapshot()
+  // at ~100ms push freshness instead of a 0.7–5s REST snapshot, even when no
+  // browser SSE client is connected. Non-USDT desks / injected test candles
+  // never open a socket.
+  if (isUsdtPerpDesk && typeof candlesFor !== 'function') {
+    try { ensureBybitFutSubscribed(targetPool.map(r => r?.symbol)); } catch { /* non-fatal */ }
+  }
+
   // v21.22.0 ULTRA-FAST 24x7 DIRECT LIVE TICK OVERLAY: fetch real-time CoinDCX Futures prices
   // once per board scan and stamp each symbol's live price into the latest candle.
   const livePriceBySym = new Map();
@@ -2198,7 +2224,10 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   const rows = [];
   const CONCURRENCY = 6;
   const queue = [...targetPool];
-  const poolDeadline = typeof candlesFor === 'function' ? Infinity : Date.now() + 12_000;
+  // v21.54.0: upstream legs now race (~1s worst case); give a cold/slow
+  // network a 9s per-row budget instead of 4.5s (which was shorter than the
+  // old 8s Binance timeout and turned every crypto row into a timeout).
+  const poolDeadline = typeof candlesFor === 'function' ? Infinity : Date.now() + 25_000;
   const worker = async () => {
     while (queue.length) {
       if (Date.now() > poolDeadline) break;
@@ -2207,20 +2236,29 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
       const symUp = String(sig.symbol || '').toUpperCase();
       try {
         const buildP = buildDualRow({
-          symbol: symUp, market: mkt, boardSig: sig, modeId, holdMin: hold,
+          symbol: symUp, market: mkt,
+          // [BOARD-SIG PLACEHOLDER FIX]: symbols absent from the main board sit
+          // in the pool as a sideless `{ symbol, market, side: null }` stub.
+          // Passing that stub as `boardSig` made mainAiSnapshot() emit an
+          // "UNKNOWN grade/conf 0" board block AND made the strict `!boardSig`
+          // ensemble fallback (>=80 STRONG/ELITE + verified + trigger fired +
+          // no conflicts) unreachable. A sideless stub is "no board signal";
+          // no gate is relaxed — the fallback's own conditions still apply.
+          boardSig: sig && (sig.side === 'LONG' || sig.side === 'SHORT') ? sig : null,
+          modeId, holdMin: hold,
           snap: null, fx, liveLtp: livePriceBySym.get(symUp) ?? null, candlesFor,
           perpIntel: perpMap?.get(symUp) ?? null,
           _ledgerRows: sharedLedgerRows,
           _condStatsCache: sharedCondStatsCache,
         });
-        const remainMs = typeof candlesFor === 'function' ? 30_000 : Math.max(1_500, Math.min(4_500, poolDeadline - Date.now()));
+        const remainMs = typeof candlesFor === 'function' ? 30_000 : Math.max(1_500, Math.min(9_000, poolDeadline - Date.now()));
         const row = typeof candlesFor === 'function'
           ? await buildP
           : await Promise.race([
               buildP,
               new Promise(resolve => {
                 const t = setTimeout(() => resolve({
-                  ok: false, symbol: symUp, market: mkt, mode: modeId, error: 'candle fetch timeout (>4.5s)',
+                  ok: false, symbol: symUp, market: mkt, mode: modeId, error: 'candle fetch timeout (>9s)',
                   superScore: null, tier: 'NEUTRAL', side: null, autoEligible: false, autoBlockers: ['candle fetch timeout'],
                   contextTf: mode0.contextTf, triggerTf: mode0.triggerTf, holdMin: hold, asOf: Date.now(),
                 }), remainMs);
@@ -2245,7 +2283,21 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   let metalsRowsRaw = [];
   let equitySimRowsRaw = [];
   if (attachCrossDeskRows) {
-    metalsRowsRaw = await Promise.all(['XAU', 'XAG'].map(sym => {
+    // v21.54.0 [BOARD LATENCY]: cross-desk rows (XAU/XAG + equity sim) are
+    // display garnish on the crypto board. They used to run SEQUENTIALLY after
+    // the crypto rows and, when their upstream was slow (~9s), held the whole
+    // response — making even a 1s-fresh crypto row look 9s stale. Run both
+    // legs together, each capped at 2.5s (injected test candlesFor = no cap).
+    const capCrossDesk = (p) => (typeof candlesFor === 'function'
+      ? p
+      : Promise.race([
+          p,
+          new Promise(resolve => {
+            const t = setTimeout(() => resolve([]), 2_500);
+            if (typeof t.unref === 'function') t.unref();
+          }),
+        ]));
+    const metalsP = Promise.all(['XAU', 'XAG'].map(sym => {
       const existing = rows.find(r => r?.symbol === sym && r?.ok);
       if (existing) return Promise.resolve(existing);
       return buildDualRow({
@@ -2255,23 +2307,18 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
         _condStatsCache: sharedCondStatsCache,
       }).catch(() => null);
     }));
+    const equityP = Promise.all(['NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMD'].map(sym => {
+      const existing = rows.find(r => r?.symbol === sym && r?.ok);
+      if (existing) return Promise.resolve(existing);
+      return buildDualRow({
+        symbol: sym, market: 'GLOBALFUTURES', boardSig: bySym.get(sym) || null,
+        modeId, holdMin: hold, snap: null, fx, liveLtp: null, candlesFor,
+        _ledgerRows: sharedLedgerRows,
+        _condStatsCache: sharedCondStatsCache,
+      }).catch(() => null);
+    }));
+    [metalsRowsRaw, equitySimRowsRaw] = await Promise.all([capCrossDesk(metalsP), capCrossDesk(equityP)]);
     if (typeof candlesFor !== 'function') await yieldMacrotask();
-    equitySimRowsRaw = await Promise.race([
-      Promise.all(['NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMD'].map(sym => {
-        const existing = rows.find(r => r?.symbol === sym && r?.ok);
-        if (existing) return Promise.resolve(existing);
-        return buildDualRow({
-          symbol: sym, market: 'GLOBALFUTURES', boardSig: bySym.get(sym) || null,
-          modeId, holdMin: hold, snap: null, fx, liveLtp: null, candlesFor,
-          _ledgerRows: sharedLedgerRows,
-          _condStatsCache: sharedCondStatsCache,
-        }).catch(() => null);
-      })),
-      new Promise(resolve => {
-        const t = setTimeout(() => resolve([]), typeof candlesFor === 'function' ? 30_000 : 2_500);
-        if (typeof t.unref === 'function') t.unref();
-      }),
-    ]);
   }
   // v21.36.9 [METALS-ONLY VISIBILITY]: `metalsRows` keeps the legacy UI
   // contract (WATCH+ / directionVerified rows only). The auto engine's
@@ -2281,6 +2328,15 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   // the unfiltered source array; existing consumers are untouched.
   const metalsRowsAll = metalsRowsRaw.filter(Boolean).map(r => ({ ...r, checklist: undefined }));
   const metalsRows = rankDualRows(metalsRowsAll, Number(minScore || 75)).map(r => ({ ...r, checklist: undefined }));
+  // v21.54.3 [PINNED XAU/XAG VISIBLE]: a built-but-neutral XAU/XAG row must
+  // still render in the Gold & Silver lane (same sticky contract as the main
+  // trimmed array below) — never hide gold/silver just because score < bar.
+  for (const r of metalsRowsAll) {
+    const s = String(r?.symbol || '').toUpperCase();
+    if (!r?.ok || (s !== 'XAU' && s !== 'XAG')) continue;
+    if (metalsRows.some(x => String(x?.symbol || '').toUpperCase() === s)) continue;
+    metalsRows.push({ ...r, checklist: undefined, pinned: true, pinnedReason: 'STICKY — always on board' });
+  }
   const equitySimRows = rankDualRows(equitySimRowsRaw.filter(Boolean), Number(minScore || 75)).slice(0, 6).map(r => ({ ...r, checklist: undefined }));
 
   const minBar = Number(minScore || 75);

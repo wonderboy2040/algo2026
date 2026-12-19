@@ -57,11 +57,15 @@ const _tsMs = (v) => {
  * @param {object} pricesObj the parsed `prices` object of an update
  * @param {number} tsMs the update's top-level ts (ms; seconds auto-scaled)
  */
-export function mergeFutBook(pricesObj, tsMs) {
+export function mergeFutBook(pricesObj, tsMs, opts = {}) {
   if (!pricesObj || typeof pricesObj !== 'object') return 0;
   let ts = _num(tsMs);
   if (ts > 0 && ts < 1e12) ts *= 1000; // seconds → ms
   const at = Date.now();
+  // v21.54.2: per-row source attribution. CoinDCX stays the default
+  // ('ws-book'); the Bybit WS accelerator labels its rows 'bybit-fut-ws'
+  // so fetchFuturesPrices/status never misreport a Bybit tick as CoinDCX.
+  const source = String(opts?.source || '').trim() || 'ws-book';
   let merged = 0;
   for (const [rawPair, raw] of Object.entries(pricesObj)) {
     if (!raw || typeof raw !== 'object') continue;
@@ -76,6 +80,7 @@ export function mergeFutBook(pricesObj, tsMs) {
         : (prev.changePct ?? 0),
       volume: _num(raw.v) || prev.volume || 0,
       ts: ts || _tsMs(raw.btST) || _tsMs(raw.cmRT) || prev.ts || at,
+      source,
       at,
     };
     // A heartbeat-only row (no ls/mp/v/pc) still refreshes `at` — the
@@ -125,13 +130,16 @@ export function futBookSnapshot(maxAgeMs = FUT_BOOK_FRESH_MS) {
       low: 0,
       volume: row.volume || 0,
       ts: row.ts || row.at,
-      source: 'ws-book',
+      source: row.source || 'ws-book',
     });
   }
   return out;
 }
 
-/** One row lookup (tests + diagnostics). */
+/** One row lookup (public v21.54.3: bybitFutWs checks CoinDCX priority). */
+export function futBookRow(pair) {
+  return _futBookRow(pair);
+}
 function _futBookRow(pair) {
   return _book.get(String(pair || '').toUpperCase()) || null;
 }

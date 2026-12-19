@@ -51,6 +51,9 @@ import { ensureAscending } from './lib/candles.js';
 // regime change (earnings / news spike) widens the SL so a normal stop
 // doesn't get wicked out and the trade dies on the spike.
 import { atrExpansionFactor, atrExpansionMode } from './atrExpansion.js';
+// v21.53.0 [ROOM-TO-EXTREME]: late-into-supply read shared by context, trigger
+// and the trend-follow timing engine (OP #455 post-mortem).
+import { evaluateWaveRoom } from './waveRoom.js';
 import { rawTfCandles, rawTfCandlesUsdt } from './mtf.js';
 import { estimateRoundTripCost } from './tradingCosts.js';
 import { isMarketOpenFor, marketPhaseFor, freshEntriesAllowedFor, getISTParts } from '../intraday/time.js';
@@ -358,9 +361,19 @@ export function readContext(rawCandles) {
   const trend = dir === 1 ? 'UP' : dir === -1 ? 'DOWN' : rawEmaTrend;
   const distE20Atr = (a && e20 != null) ? Math.abs(last.close - e20) / a : 0;
   const distE20PctAbs = e20 ? Math.abs(((last.close - e20) / e20) * 100) : 0;
+  // v21.53.0 [ROOM-TO-EXTREME]: "early" / "not extended" must mean price still
+  // has room to the prior range extreme — not merely that the EMA has caught
+  // up after a shallow pullback at the top of a long run. Buying the last
+  // 18% of a 36-bar range, beneath the prior high after >=1.25 ATR of travel,
+  // without a confirmed break, is LATE INTO SUPPLY, not ignition.
+  const waveRoom = dir !== 0
+    ? evaluateWaveRoom({ bars: candles, side: dir === 1 ? 'LONG' : 'SHORT', atr: a, spot: last.close })
+    : { available: false, lateIntoSupply: false };
+  const lateIntoSupply = Boolean(waveRoom?.lateIntoSupply);
   const earlyIgnition = dir !== 0
     && barsInTrend >= 1 && barsInTrend <= 6
     && distE20Atr <= 1.35
+    && !lateIntoSupply
     && ((dir === 1 && fastBull && macdSlope >= 0 && (r == null || r <= 67))
       || (dir === -1 && fastBear && macdSlope <= 0 && (r == null || r >= 33)));
   const meaningfulContextBar = lastRange >= (a || 0) * 0.45 && (lastRange / Math.max(1e-9, last.close)) >= 0.0012;
@@ -375,7 +388,7 @@ export function readContext(rawCandles) {
     (dir === 1 && structure === 'LH-LL' && (stDir === -1 || ((ad == null || ad < 16) && inst8?.smc?.structure === 'RANGE')) && inst8?.smc?.structure !== 'BOS_BULL' && inst8?.smc?.structure !== 'CHOCH_BULL')
     || (dir === -1 && structure === 'HH-HL' && (stDir === 1 || ((ad == null || ad < 16) && inst8?.smc?.structure === 'RANGE')) && inst8?.smc?.structure !== 'BOS_BEAR' && inst8?.smc?.structure !== 'CHOCH_BEAR')
   );
-  const liveWaveExhausted = isRealContextTape && (
+  const liveWaveExhausted = lateIntoSupply || (isRealContextTape && (
     structureConflict
     || (dir === 1 && (
       (r != null && r > 69)
@@ -387,7 +400,7 @@ export function readContext(rawCandles) {
       || (barsInTrend >= 11 && ((r != null && r <= 41) || macdSlope >= 0 || last.close >= last.open || roc1 >= 0 || distE20Atr > 1.75))
       || Boolean(inst8?.ict?.extremeDiscountBounce)
     ))
-  );
+  ));
   const exhausted = (dir === 1 && ((r != null && r > 76 && (macdSlope < 0 || last.close <= last.open)) || (barsInTrend >= 12 && distE20Atr > 2.45 && distE20PctAbs >= 0.75) || (barsInTrend >= 9 && distE20Atr > 1.95 && distE20PctAbs >= 0.65 && macdSlope < 0)))
     || (dir === -1 && ((r != null && r < 24 && (macdSlope > 0 || last.close >= last.open)) || (barsInTrend >= 12 && distE20Atr > 2.45 && distE20PctAbs >= 0.75) || (barsInTrend >= 9 && distE20Atr > 1.95 && distE20PctAbs >= 0.65 && macdSlope > 0)))
     || liveWaveExhausted
@@ -417,6 +430,9 @@ export function readContext(rawCandles) {
   return {
     tf: null, dir, score, trend, structure,
     earlyIgnition, exhausted, wickRejection, barsInTrend,
+    // v21.53.0 [ROOM-TO-EXTREME]: late-into-supply evidence for the board cap
+    // and the auto-lane quality consensus.
+    lateIntoSupply, waveRoom,
     // v21.17.0 DEEP AUDIT: price/EMA/VWAP/ATR fields adaptive `pRound` use
     // karte hain — `r2` (2dp) sub-$10 coins (DOT $1.09, WLD $0.47, DOGE $0.084)
     // ka ATR `0` kar deta tha aur bar closes ko 2dp pe kaat deta tha.
@@ -531,6 +547,14 @@ export function readTrigger(rawCandles, side) {
   // Require both >1.65x ATR and >0.55% distance from EMA20 so compressed ATR squeezes (XAU/BNB/AVAX/DOGE)
   // are not falsely flagged overextended when only 0.03%–0.35% from EMA20.
   const overextended = a && e20 != null ? (distE20Atr > 1.65 && Math.abs(distEma20Pct ?? 0) > 0.55) : false;
+  // v21.53.0 [ROOM-TO-EXTREME]: a shallow pullback near the top of a long run
+  // resets EMA distance but NOT the wave. Buying the last ~18% of the prior
+  // 36-bar range, under resistance after >=1.25 ATR travel, is late supply —
+  // never a fresh "pullback reclaim".
+  const waveRoom = (side === 'LONG' || side === 'SHORT')
+    ? evaluateWaveRoom({ bars: candles, side, atr: a, spot: last.close })
+    : { available: false, lateIntoSupply: false };
+  const lateIntoSupply = Boolean(waveRoom?.lateIntoSupply);
 
   // v21.20.0 + v21.22.0 ANTI-REVERSAL GUARD ON ACTION TF:
   // Require a meaningful bar range (>= 0.45 * ATR and >= 0.12% of price) before flagging a rejection wick
@@ -588,13 +612,13 @@ export function readTrigger(rawCandles, side) {
       || (roc6 <= -Math.max(0.75, trigAtrPctEst * 2.25) && (distE20Atr >= 1.20 || (r != null && r <= 37) || rangePct32 <= 18))
     ))
   );
-  const reversalRisk = Boolean(wickRejection || activeBarReversal || rsiTurnExhausted || postPeakTrap);
+  const reversalRisk = Boolean(wickRejection || activeBarReversal || rsiTurnExhausted || postPeakTrap || lateIntoSupply);
   const opposingFlow = (side === 'LONG' && trigDir === -1) || (side === 'SHORT' && trigDir === 1);
 
-  const pullbackReclaim = side === 'LONG'
+  const pullbackReclaim = !lateIntoSupply && (side === 'LONG'
     ? (candles.slice(-4, -1).some(c => c.low <= (e20 ?? -Infinity) * 1.001) && last.close > e20 && last.close >= (e9 ?? last.close) && last.close >= last.open)
-    : (candles.slice(-4, -1).some(c => c.high >= (e20 ?? Infinity) * 0.999) && last.close < e20 && last.close <= (e9 ?? last.close) && last.close <= last.open);
-  const earlyIgnition = !opposingFlow && !overextended && !reversalRisk && volRatio != null && volRatio >= 1.12 && bodyPct >= 0.42 && (
+    : (candles.slice(-4, -1).some(c => c.high >= (e20 ?? Infinity) * 0.999) && last.close < e20 && last.close <= (e9 ?? last.close) && last.close <= last.open));
+  const earlyIgnition = !lateIntoSupply && !opposingFlow && !overextended && !reversalRisk && volRatio != null && volRatio >= 1.12 && bodyPct >= 0.42 && (
     side === 'LONG'
       ? (trigDir === 1 && e5 != null && e9 != null && e20 != null && last.close > e5 && e5 >= e9 && last.close > e20 && last.close > last.open && roc1 >= 0 && (roc2 >= 0.08 || roc3 >= 0.12) && macdSlope >= 0 && upperWickPct < 0.38)
       : side === 'SHORT'
@@ -661,6 +685,7 @@ export function readTrigger(rawCandles, side) {
   return {
     tf: null, dir: trigDir, netDir: r2(trigNet), roc1: r2(roc1), roc2: r2(roc2), roc3: r2(roc3),
     opposingFlow, earlyIgnition, reversalRisk, wickRejection, postPeakTrap, rangePct: r2(rangePct32),
+    lateIntoSupply, waveRoom,
     score, broke, volRatio: r2(volRatio), bodyPct: r2(bodyPct * 100),
     // v21.17.0 DEEP AUDIT: `atr`, `ema9`, `ema20`, `vwap`, `lastBar`, `prevBar`
     // adaptive `pRound` use karte hain (pehle `r2` se sub-$10 coins ka `atr` 0

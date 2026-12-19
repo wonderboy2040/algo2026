@@ -46,7 +46,7 @@ const mockAngelStatus = vi.fn();
 const mockAngelPositions = vi.fn();
 let _angelConnectedFlag = true;
 let _angelFeedFlag = true;
-const _angelTicks = new Map<string, { ltp: number; receivedAt: number }>();
+const _angelTicks = new Map<string, { ltp: number; receivedAt: number; exchangeTime?: number; source?: string; tradingSymbol?: string }>();
 
 vi.mock('../server/ai/angelOne.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../server/ai/angelOne.js')>();
@@ -136,12 +136,15 @@ import {
   scoreFnoBoardCandidate,
 } from '../server/ai/nseFnoBoard.js';
 import {
+  DEFAULT_NSE_FNO_CFG,
   updateNseFnoConfig,
   toggleNseFnoAuto,
   nseFnoAutoTick,
   executeNseFnoOrder,
   watchNseFnoLivePositions,
   nseFnoStatus,
+  loadNseFnoState,
+  saveNseFnoState,
   __resetNseFnoEngineForTests,
 } from '../server/ai/nseFnoEngine.js';
 
@@ -416,7 +419,7 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
   });
 
   it('auto paper mode prioritizes fresh Angel WS tick LTP for instant entry levels', async () => {
-    _angelTicks.set('NIFTY|2026-12-15|24800|CE', { ltp: 114.5, receivedAt: Date.now() });
+    _angelTicks.set('NIFTY|2026-12-15|24800|CE', { ltp: 114.5, receivedAt: Date.now(), exchangeTime: Date.now(), source: 'angel-ws' });
     toggleNseFnoAuto({ enabled: true, mode: 'paper' });
     const res = await nseFnoAutoTick({});
     expect(res.ok).toBe(true);
@@ -425,6 +428,104 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     const [arg] = mockOpenPaper.mock.calls[0] as [Record<string, unknown>];
     expect(arg.entry).toBeCloseTo(114.5, 2);
     expect(arg.assetKind).toBe('OPTION');
+  });
+
+  it('priority #1: auto paper entry rejects a STALE exchange-time WS tick and falls back to REST chain quote', async () => {
+    _angelTicks.set('NIFTY|2026-12-15|24800|CE', {
+      ltp: 114.5, receivedAt: Date.now(), exchangeTime: Date.now() - 60_000, source: 'angel-ws',
+    });
+    _nseChainQuote = 106.25;
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    const res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(res.mode).toBe('paper');
+    expect(mockOpenPaper).toHaveBeenCalledTimes(1);
+    const [arg] = mockOpenPaper.mock.calls[0] as [Record<string, unknown>];
+    expect(arg.entry).toBeCloseTo(106.25, 2);
+  });
+
+  it('priority #1: auto paper entry rejects a WS tick diverging >8% from the REST chain reference', async () => {
+    _angelTicks.set('NIFTY|2026-12-15|24800|CE', {
+      ltp: 140, receivedAt: Date.now(), exchangeTime: Date.now(), source: 'angel-ws',
+    });
+    _nseChainQuote = 112;
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    const res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(mockOpenPaper).toHaveBeenCalledTimes(1);
+    const [arg] = mockOpenPaper.mock.calls[0] as [Record<string, unknown>];
+    expect(arg.entry).toBeCloseTo(112, 2);
+  });
+
+  it('priority #1: WS tick with missing exchange time is not trusted at entry (freshness unverified)', async () => {
+    _angelTicks.set('NIFTY|2026-12-15|24800|CE', { ltp: 114.5, receivedAt: Date.now(), source: 'angel-ws' });
+    _nseChainQuote = 109;
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    const res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    const [arg] = mockOpenPaper.mock.calls[0] as [Record<string, unknown>];
+    expect(arg.entry).toBeCloseTo(109, 2);
+  });
+
+  it('priority #2: auto paper cooldown is measured from EXIT — SL exit 20m ago still blocks even with expired entry stamp', async () => {
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    const now = Date.now();
+    const st = loadNseFnoState();
+    st.cooldowns['paper:NIFTY|CE'] = now - 25 * 60_000; // old entry-based stamp would have expired (15m)
+    saveNseFnoState(st);
+    mockPaperSummary.mockReturnValue({
+      open: [],
+      closedToday: [{
+        id: 445, assetKind: 'OPTION', underlying: 'NIFTY', optType: 'CE',
+        source: 'nse-fno-auto-paper', closeReason: 'SL_HIT', closedAt: now - 20 * 60_000,
+      }],
+    });
+    const res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(res.idle).toBe('no-qualified-setup');
+    expect(mockOpenPaper).not.toHaveBeenCalled();
+  });
+
+  it('priority #2: non-SL exit uses 15m cooldown from exit; post-SL lockout is 30m (and config clamps)', async () => {
+    expect(DEFAULT_NSE_FNO_CFG.postSlLockoutMin).toBe(30);
+    const clamped = updateNseFnoConfig({ postSlLockoutMin: 999 });
+    expect(clamped.ok).toBe(true);
+    expect(clamped.config.postSlLockoutMin).toBe(240);
+    updateNseFnoConfig({ postSlLockoutMin: 30 });
+
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    const now = Date.now();
+    // Non-SL exit 10 min ago -> 15m cooldown blocks
+    mockPaperSummary.mockReturnValue({
+      open: [],
+      closedToday: [{ assetKind: 'OPTION', underlying: 'NIFTY', optType: 'CE', source: 'nse-fno-auto-paper', closeReason: 'PROFIT_BOOK', closedAt: now - 10 * 60_000 }],
+    });
+    let res = await nseFnoAutoTick({});
+    expect(res.idle).toBe('no-qualified-setup');
+    expect(mockOpenPaper).not.toHaveBeenCalled();
+
+    // Non-SL exit 20 min ago -> 15m cooldown expired -> entry allowed
+    mockPaperSummary.mockReturnValue({
+      open: [],
+      closedToday: [{ assetKind: 'OPTION', underlying: 'NIFTY', optType: 'CE', source: 'nse-fno-auto-paper', closeReason: 'PROFIT_BOOK', closedAt: now - 20 * 60_000 }],
+    });
+    res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(res.mode).toBe('paper');
+    expect(mockOpenPaper).toHaveBeenCalledTimes(1);
+
+    // Reset engine state; SL exit 40 min ago -> past 30m post-SL lockout -> allowed
+    __resetNseFnoEngineForTests();
+    mockOpenPaper.mockClear();
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    mockPaperSummary.mockReturnValue({
+      open: [],
+      closedToday: [{ assetKind: 'OPTION', underlying: 'NIFTY', optType: 'CE', source: 'nse-fno-auto-paper', closeReason: 'SL_TRAIL_HIT', closedAt: Date.now() - 40 * 60_000 }],
+    });
+    res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(res.mode).toBe('paper');
+    expect(mockOpenPaper).toHaveBeenCalledTimes(1);
   });
 
   it('auto live mode places Angel One NFO entry + STOPLOSS_LIMIT and prevents duplicate SELL when SL fills', async () => {
@@ -454,6 +555,16 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     const closures = await watchNseFnoLivePositions();
     expect(closures).toHaveLength(1);
     expect(closures[0].reason).toMatch(/Angel One SL-L executed/);
+    expect(mockAngelPlaceFno).not.toHaveBeenCalled();
+
+    // Priority #2: SL exit stamps exit cooldown (from exit time) and blocks immediate re-entry
+    const afterClose = loadNseFnoState();
+    expect(afterClose.exitCooldowns['live:NIFTY|CE']?.sl).toBe(true);
+    afterClose.cooldowns['live:NIFTY|CE'] = Date.now() - 20 * 60_000; // old entry stamp already expired
+    saveNseFnoState(afterClose);
+    mockAngelPlaceFno.mockClear();
+    const retry = await nseFnoAutoTick({});
+    expect(retry.idle).toBe('no-qualified-setup');
     expect(mockAngelPlaceFno).not.toHaveBeenCalled();
   });
 

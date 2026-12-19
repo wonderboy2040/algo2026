@@ -1134,6 +1134,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
       candlesFor: async (_s: string, _m: string, tf: string) => (tf === '15m' ? bull15m : bull5m),
     });
     expect(longRow.side).toBe('LONG');
+    console.log('DBG14', { dv: longRow.directionVerified, pk: longRow.pakkaDirectionLabel, tf: longRow.triggerFired, ae: longRow.autoEligible, note: (longRow as any).directionNote, conf: (longRow as any).directionConflict, reason: (longRow as any).directionReason });
     expect(longRow.directionVerified).toBe(true);
     expect(longRow.pakkaDirectionLabel).toBe('PAKKA LONG');
     expect(longRow.triggerFired).toBe(true);
