@@ -1,6 +1,13 @@
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+  // Node 22 supports this prefixed builtin but omits it from builtinModules.
+  // Keep jsdom's Vite transform from trying to bundle it as a browser module.
+  plugins: [{
+    name: 'node-sqlite-native',
+    enforce: 'pre',
+    resolveId(id) { if (id === 'node:sqlite') return { id, external: true }; },
+  }],
   test: {
     globals: true,
     environment: 'jsdom',

@@ -14,6 +14,7 @@ import 'dotenv/config';
 import express from 'express';
 import { subscribe as feedSubscribe, snapshot as feedSnapshot, feedStatus, pruneLiveFeedNow } from './liveFeed.js';
 import { cxNow, cxClockStatus, startCxClock } from './ai/cxClock.js';
+import { createTradeBatch } from './ai/cxTrades.js';
 import { createTickGate } from './lib/tickGate.js';
 import { ensureUsSubscribed, usClientUp, usClientDown, usMarketOpen as _usMarketOpen, isStaleUsQuote as _isStaleUsQuote, getUsSessionQuote, releaseUsSubscribed } from './usStream.js';
 import { initInStream, ensureInSubscribed, inClientUp, inClientDown, releaseInSubscribed } from './inStream.js';
@@ -1478,7 +1479,8 @@ app.get('/api/stream', (req, res) => {
   ensureInSubscribed(inSyms);
   if (usSyms.length) ensureUsSubscribed(usSyms);
   ensureCryptoSubscribed(cryptoSyms);
-  ensureCxRtSubscribed({ fut: futSyms, glob: globSyms });
+  const direct = req.query.cx === '100' && !inSyms.length && !usSyms.length && fastKeys.size > 0;
+  ensureCxRtSubscribed({ fut: futSyms, glob: globSyms, direct });
 
   // Notify streams a client is now active — starts polling/WebSocket if idle
   inClientUp();
@@ -1571,9 +1573,16 @@ app.get('/api/stream', (req, res) => {
   // depend on the 45s equity heartbeat) and 45s for equities. The tick still
   // carries its original exchange timestamp — a heartbeat is liveness, not
   // a fabricated price update.
+  // CoinDCX only: flush the LAST observation of every 100ms window, including
+  // tiny moves. A single sparse snapshot triggers one client render, not a
+  // second independent 100ms wait. No replay or re-stamping in quiet markets.
+  const batch = direct ? createTradeBatch(updates => {
+    _sseWrite(`event: snapshot\ndata: ${JSON.stringify(updates)}\n\n`);
+  }, enrichFeedTick, cxNow) : null;
   const shouldSendTick = createTickGate({ fastKeys, hotKeys });
   const unsub = feedSubscribe((key, tick) => {
     if (_dead || !keys.has(key)) return;
+    if (batch) { batch.push(key, tick); return; }
     const now = Date.now();
     if (!shouldSendTick(key, tick?.price, now)) return;
     _sseWrite(`event: tick\ndata: ${JSON.stringify({ key, ...enrichFeedTick(tick, now, cxNow()) })}\n\n`);
@@ -1591,6 +1600,7 @@ app.get('/api/stream', (req, res) => {
 
   req.on('close', () => {
     clearInterval(keepalive);
+    batch?.stop();
     unsub();
     // Notify streams this client left — pauses polling when no clients remain
     inClientDown();
@@ -1606,7 +1616,7 @@ app.get('/api/stream', (req, res) => {
     releaseInSubscribed(inSyms);
     releaseUsSubscribed(usSyms);
     releaseCryptoSubscribed(cryptoSyms);
-    releaseCxRtSubscribed({ fut: futSyms, glob: globSyms });
+    releaseCxRtSubscribed({ fut: futSyms, glob: globSyms, direct });
     try { res.end(); } catch { /* noop */ }
   });
 });

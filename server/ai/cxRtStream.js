@@ -61,7 +61,8 @@
 //     good tick; the SSE throttle hides sub-400ms jitter.
 // ============================================================
 import { setTick, getTick, tickAgeMs } from '../liveFeed.js';
-import { noteCxServerTime } from './cxClock.js';
+import { watchTrades, rejoinTrades, resetTrades, recentTrade, acceptTrade } from './cxTrades.js';
+import { cxNow, noteCxServerTime } from './cxClock.js';
 import { fetchFuturesPrices } from './futures.js';
 import { fetchGlobalFuturesRt, fetchGlobalQuotes, syntheticPriceAt, GLOBAL_FUTURES_UNIVERSE } from './globalFutures.js';
 import { createCxSocketIo } from './cxSocketIo.js';
@@ -298,7 +299,8 @@ function _syncRestCadence() {
 // Subscriptions (refcounted, graceful eviction — the cryptoStream
 // M2 pattern: the subscribed set must never grow forever).
 // ---------------------------------------------------------------
-export function ensureCxRtSubscribed({ fut, glob } = {}) {
+export function ensureCxRtSubscribed({ fut, glob, direct = false } = {}) {
+  if (direct) watchTrades(fut, glob, _io, 1);
   const newFut = [];
   const newGlob = [];
   for (const s of fut || []) {
@@ -340,7 +342,8 @@ export function ensureCxRtSubscribed({ fut, glob } = {}) {
   }
 }
 
-export function releaseCxRtSubscribed({ fut, glob } = {}) {
+export function releaseCxRtSubscribed({ fut, glob, direct = false } = {}) {
+  if (direct) watchTrades(fut, glob, _io, -1);
   for (const s of fut || []) {
     const base = String(s).trim().toUpperCase();
     if (!base) continue;
@@ -438,6 +441,7 @@ async function _pollFutures(_now) {
       // one pass — subscribed bases only (the whole RT book is ~100 rows)
       const byBase = new Map(rows.map(r => [r.base, r]));
       for (const base of _futSubscribed) {
+        if (recentTrade(`B-${base}_USDT`, _nowFn())) { covered.add(base); continue; }
         const r = byBase.get(base);
         if (!r || !(r.last > 0)) continue;
         const key = `FUT_${base}`;
@@ -475,6 +479,7 @@ async function _pollFutures(_now) {
     const byBase = await _binanceFutBook(missing).catch(() => null);
     if (byBase) {
       for (const base of missing) {
+        if (recentTrade(`B-${base}_USDT`, _nowFn())) { covered.add(base); continue; }
         const r = byBase.get(base);
         if (!r || !(r.last > 0)) continue;
         const chg = Number(r.changePct) || 0;
@@ -634,6 +639,7 @@ async function _pollGlobal(now) {
         if (!row || !(row.price > 0)) continue;
         covered.add(sym);
         const chg = Number(row.changePct) || 0;
+        if (recentTrade(`B-${sym}_USDC`, _nowFn())) continue;
         setTick(`GLOB_${sym}`, {
           price: row.price,
           change: chg,
@@ -666,6 +672,7 @@ async function _pollGlobal(now) {
             // v10.11 (#1): the honest source label — Finnhub served it or
             // Yahoo did; the frontend badge shows exactly which.
             const src = row.source === 'finnhub' ? 'finnhub-global-rt' : 'yahoo-global-rt';
+            if (recentTrade(`B-${sym}_USDC`, _nowFn())) continue;
             setTick(`GLOB_${sym}`, {
               price: row.price,
               change: chg,
@@ -687,6 +694,7 @@ async function _pollGlobal(now) {
         const price = syntheticPriceAt(sym, now);
         if (!(price > 0)) continue;
         const prev = syntheticPriceAt(sym, now - 24 * 3600_000);
+        if (recentTrade(`B-${sym}_USDC`, _nowFn())) continue;
         setTick(`GLOB_${sym}`, {
           price,
           change: prev > 0 ? (price / prev - 1) * 100 : 0,
@@ -749,6 +757,7 @@ function _ensureWs() {
   // is NOT carried by the book channel (live-verified: zero _USDC keys
   // in 45s of book updates) — its per-pair channels stay joined.
   io.join(FUT_BOOK_CHANNEL);
+  rejoinTrades(io);
   for (const sym of _globSubscribed) io.join(_globChannel(sym));
   _syncBinanceFutTier(); // cx socket (re)arming — the tier re-evaluates
 }
@@ -856,6 +865,17 @@ function _wsSilentContractWatchdog(now) {
  *  Price fields: p | ls | price | last_price; change: pc | change | dp;
  *  time: T | ts | btST; high/low/volume: h | l | v. */
 function _onWsEvent(name, payload) {
+  if (name === 'new-trade') {
+    const trade = acceptTrade(payload, _nowFn(), cxNow());
+    if (!trade) return;
+    const { domain, sym, price, atMs } = trade;
+    const old = getTick(`${domain}_${sym}`);
+    const prev = old?.source?.startsWith('coindcx-') ? old : null;
+    const pc = prev?.prevClose > 0 ? (price / prev.prevClose - 1) * 100 : prev?.change;
+    _landWsTick(domain, sym, { p: price, T: atMs, pc, h: Math.max(prev?.high || price, price),
+      l: Math.min(prev?.low || price, price), v: prev?.volume }, { trade: true });
+    return;
+  }
   if (name === 'currentPrices@futures#update' || name === 'currentPrices@futures#snapshot') {
     _onFutBookEvent(payload);
     return;
@@ -909,7 +929,10 @@ function _landWsTick(domain, sym, d, opts = null) {
   const key = `${domain}_${sym}`;
   // out-of-order guard — a late WS frame must never regress a newer tick
   const last = getTick(key);
-  if (last && last.time > time + 1500) return;
+  const direct = recentTrade(`B-${sym}_${domain === 'FUT' ? 'USDT' : 'USDC'}`, _nowFn());
+  if (direct && !opts?.trade && (!rawExchangeTs || time <= direct.atMs || opts?.basis === 'mark')) return;
+  if (last && last.time > time + 1500 && !opts?.trade) return;
+  const alreadyStreaming = opts?.trade && _wsHealthy();
   _wsLastTickAt = _nowFn(); // the HEALTH PROOF — REST slows to the 10s floor
   const markBasis = opts?.basis === 'mark';
   setTick(key, {
@@ -929,6 +952,7 @@ function _landWsTick(domain, sym, d, opts = null) {
   }, markBasis
     ? (domain === 'FUT' ? 'coindcx-fut-mark' : 'coindcx-glob-mark')
     : (domain === 'FUT' ? 'coindcx-fut-ws' : 'coindcx-glob-ws'));
+  if (alreadyStreaming) return; // no full subscription reconciliation per trade
   _syncRestCadence(); // the proof just landed — slow REST to the floor NOW
   if (domain === 'FUT') _syncBinanceFutTier(); // cx owns FUT again → tier stands down
 }
@@ -988,6 +1012,7 @@ function _proveWsHealth(domain, sym) {
 // Test hooks
 // ---------------------------------------------------------------
 export function _resetCxRtForTest() {
+  resetTrades();
   _futSubscribed.clear(); _globSubscribed.clear();
   _futRefcounts.clear(); _globRefcounts.clear();
   for (const t of _evictTimers.values()) clearTimeout(t);

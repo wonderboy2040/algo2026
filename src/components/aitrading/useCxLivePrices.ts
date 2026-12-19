@@ -270,6 +270,7 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
     // re-reading the token inside its buildUrl; parity now).
     const buildUrl = () => {
       const params = new URLSearchParams();
+      if (!indiaKey && (futKey || globKey)) params.set('cx', '100');
       if (spotKey) params.set('crypto', spotKey);
       if (futKey) params.set('fut', futKey);
       if (globKey) params.set('glob', globKey);
@@ -295,6 +296,7 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
       if (!dirty || document.hidden) return; // background tab → zero renders
       dirty = false;
       const incoming = new Map(buffer);
+      buffer.clear();
       setTicks(prev => {
         const next = { ...prev };
         for (const [k, v] of incoming) next[k] = v;
@@ -476,7 +478,10 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
    *  fixed). Older than 30s → null → the card falls back to its board
    *  snapshot honestly. */
   const forSignal = useCallback((market: string, symbol: string): CxLiveTick | null => {
-    const sym = String(symbol || '').trim().toUpperCase();
+    const raw = String(symbol || '').trim().toUpperCase();
+    const sym = market === 'FUTURES' || market === 'GLOBALFUTURES' || market === 'METALS'
+      ? raw.replace(/^(B-|FUT_|GLOB_)/, '').replace(/_(USDT|USDC)$/, '') : raw;
+    if (market === 'METALS') market = 'FUTURES';
     if (!sym) return null;
     const key = market === 'FUTURES' ? `FUT_${sym}` : market === 'GLOBALFUTURES' ? `GLOB_${sym}` : `IN_${sym}`;
     const t = ticks[key] || null;

@@ -58,6 +58,7 @@ import { futBookSnapshot } from './cxBookState.js';
 import { getTick as liveGetTick, tickAgeMs as liveTickAgeMs } from '../liveFeed.js';
 // v21.23.11 MIRROR-SHIELD L2: overlay forming-bar = TRUE newest bar,
 // chahe fetch-chain se kisi rare path me descending series aaye.
+import { recentTrade, tradeBar } from './cxTrades.js';
 import { ensureAscending } from './lib/candles.js';
 
 // ---- timeframe ladder (the 15m — D1 MTF-6 set + 1m/5m LTF legs) ----
@@ -309,10 +310,37 @@ export function cxSpotOverlayCandles(base, tf, candles) {
  * futures WS book's ultrafast mark/last print. Wire:
  * `rawTfCandlesUsdt` Leg-1, ultrafastVerifier FUTURES branch.
  */
+function directOverlay(pair, tf, candles, key, fallback) {
+  const trade = recentTrade(pair, _nowFn());
+  if (!trade) return _apply(key, candles, tf, fallback());
+  const ms = TF_MS[tf];
+  const bar = tradeBar(pair, ms);
+  if (!bar || !_enabled || !Array.isArray(candles) || candles.length < 2) return candles;
+  const anchor = ensureAscending(candles);
+  const tail = anchor.at(-1);
+  if (trade.atMs - Number(tail.time) >= 2 * ms) return candles;
+  const out = _apply(key, anchor, tf, trade);
+  if (out === anchor || out.at(-1)?.time !== bar.time) return out;
+  const end = out.at(-1);
+  if (out.length > anchor.length) end.open = bar.open;
+  end.high = Math.max(end.high, bar.high);
+  end.low = Math.min(end.low, bar.low);
+  return out;
+}
+
 export function cxFutOverlayCandles(base, tf, candles) {
   const b = _stripBase(base);
-  const tick = _tickFns?.fut ? _tickFns.fut(b) : _futTick(b);
-  return _apply(`fut-usdt:${b}:${tf}`, candles, tf, tick);
+  return directOverlay(`B-${b}_USDT`, tf, candles, `fut-usdt:${b}:${tf}`,
+    () => _tickFns?.fut ? _tickFns.fut(b) : _futTick(b));
+}
+
+export function cxGlobOverlayCandles(base, tf, candles) {
+  const b = String(base).toUpperCase().replace(/^(GLOB_|B-)/, '').replace(/_USDC$/, '');
+  return directOverlay(`B-${b}_USDC`, tf, candles, `glob-usdc:${b}:${tf}`, () => {
+    const t = liveGetTick(`GLOB_${b}`);
+    if (!t?.source?.startsWith('coindcx-glob-') || t.basis === 'mark' || liveTickAgeMs(t, _nowFn()) >= FUT_TICK_FRESH_MS) return null;
+    return { price: t.price, atMs: t.exchangeTime || t.time };
+  });
 }
 
 /**

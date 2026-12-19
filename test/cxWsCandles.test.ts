@@ -429,13 +429,16 @@ describe('v21.37.0 wiring pins — mtf.js + ultrafastVerifier.js (futures-only a
     expect(MTF_SRC).toContain('return { candles: cxFutOverlayCandles(base, tf, fc), ccy: \'USDT\', src: \'coindcx-fut-usdt\'');
   });
 
-  it('cxFutOverlayCandles call-site count: 13 (futures-only chain + fallback WS overlays + metals fast leg)', () => {
+  it('keeps USDT overlays separate from global USDC candles and chart refresh', () => {
     // v21.37.0 base (8) + Part 1 fallback WS overlays (+3):
     //   _metalsCandlesFor: fast fut-perp + fapi + comex (3)
-    //   _candlesFor CRYPTO/FUTURES + GLOBALFUTURES: coindcx-fut + fetchBinanceFutKlines + global (3)
+    //   _candlesFor CRYPTO/FUTURES: coindcx-fut + fetchBinanceFutKlines (2)
     //   chart refresh: cxFutOverlayCandles(sym, t, base) (1)
     //   rawTfCandlesUsdt: fut-perp-metals + binance-fapi-metals + yahoo-comex-metals + coindcx-fut-usdt + binance-fut-usdt + resample-15m (6)
-    expect((MTF_SRC.match(/cxFutOverlayCandles\(/g) || []).length).toBe(13);
+    expect((MTF_SRC.match(/cxFutOverlayCandles\(/g) || []).length).toBe(12);
+    expect(MTF_SRC).toContain('cxGlobOverlayCandles(sym, tf, fc)');
+    expect(MTF_SRC).toContain('cxGlobOverlayCandles(sym, t, base)');
+    expect(MTF_SRC).toContain('fetchFuturesCandles(`B-${sym}_USDC`');
     // v21.37.0: cxSpotOverlayCandles and indiaOverlayCandles are GONE from mtf.js
     expect((MTF_SRC.match(/cxSpotOverlayCandles\(/g) || []).length).toBe(0);
     expect((MTF_SRC.match(/indiaOverlayCandles\(/g) || []).length).toBe(0);

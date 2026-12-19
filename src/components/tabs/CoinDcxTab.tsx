@@ -378,13 +378,17 @@ export default memo(function CoinDcxTab() {
   }, [paperOpenTrades, positions]);
   const metalsSyms = useMemo(() => (metals?.signals || []).map(s => s.symbol), [metals]);
   // Put open Paper + Live + active MTF board symbols FIRST so MAX_SYMS_PER_DOMAIN (80) covers every screen widget.
+  const focus = [deep?.signal, deep?.pinned].filter(Boolean);
+  const focusList = (global: boolean) => focus.filter(s => s && (s.market === 'GLOBALFUTURES') === global && s.market !== 'CRYPTO')
+    .map(s => String(s?.symbol || '').toUpperCase().replace(/^(B-|FUT_|GLOB_)/, '').replace(/_(USDT|USDC)$/, '')).join(',');
+  const focusFut = focusList(false), focusGlob = focusList(true);
   const futWatch = useMemo(
-    () => [...new Set([...openWatchSets.fut, 'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB', 'AVAX', 'LINK', 'SUI', 'XAU', 'XAG', ...mtfWatch.fut, ...futSyms, ...metalsSyms])],
-    [openWatchSets.fut, mtfWatch.fut, futSyms, metalsSyms],
+    () => [...new Set([...focusFut.split(','), ...openWatchSets.fut, ...mtfWatch.fut, 'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB', 'AVAX', 'LINK', 'SUI', 'XAU', 'XAG', ...futSyms, ...metalsSyms])],
+    [focusFut, openWatchSets.fut, mtfWatch.fut, futSyms, metalsSyms],
   );
   const globWatch = useMemo(
-    () => [...new Set([...openWatchSets.glob, ...mtfWatch.glob, ...globSyms])],
-    [openWatchSets.glob, mtfWatch.glob, globSyms],
+    () => [...new Set([...focusGlob.split(','), ...openWatchSets.glob, ...mtfWatch.glob, ...globSyms])],
+    [focusGlob, openWatchSets.glob, mtfWatch.glob, globSyms],
   );
   const spotWatch = useMemo(
     () => {
@@ -403,6 +407,9 @@ export default memo(function CoinDcxTab() {
       const ns = us > 0 ? k.slice(0, us) : '';
       const sym = us > 0 ? k.slice(us + 1) : k;
       if (!sym) continue;
+      // Do not send stale, display-only or mark quotes to paper/MTF consumers.
+      const age = (t.feedAgeMs ?? 0) + Math.max(0, Date.now() - (t.recvAt ?? t.time));
+      if (age > 30000 || t.src?.endsWith('-mark')) continue;
       const q = { price: Number(t.price), src: t.src, ts: t.time };
       if (ns === 'FUT') {
         m[`FUT_${sym}`] = q;
@@ -609,8 +616,8 @@ export default memo(function CoinDcxTab() {
                 : cxLive.status === 'parked'
                   ? 'bg-slate-600/20 text-slate-400 border-slate-600/30'
                   : 'bg-slate-600/20 text-slate-400 border-slate-600/30'}`}
-              title="USDT perps (2s direct CoinDCX RT + WS accelerator) · USDC equity perps (2s direct RT + Yahoo fallback) — ek hi SSE connection, dono desks live, 24x7. WS cooldown = socket benched, REST 2s abhi bhi chal raha hai. Paused = tab background me tha (bandwidth park) — tab pe wapas aate hi instant live.">
-              {cxLive.status === 'live' ? `⚡ DIRECT COINDCX WS${liveAgeS != null ? ` · ${liveAgeS}s ago` : ''}${wsNote}` : cxLive.status === 'down' ? '⚡ live feed down — retrying (≤5s)' : cxLive.status === 'parked' ? '⚡ live feed paused — tab background me tha' : '⚡ live feed connecting…'}
+              title="CoinDCX trade stream · 100ms delivery windows. Actual price frequency depends on exchange activity and feed availability. REST and alternate feeds remain available on failover.">
+              {cxLive.status === 'live' ? `⚡ COINDCX · 100ms${liveAgeS != null ? ` · ${liveAgeS}s ago` : ''}${wsNote}` : cxLive.status === 'down' ? '⚡ live feed down — retrying (≤5s)' : cxLive.status === 'parked' ? '⚡ live feed paused — tab background me tha' : '⚡ live feed connecting…'}
             </span>
             <FreshnessBadge board={board} />
             <RefreshCountdown board={board} loading={loading} />
@@ -751,7 +758,7 @@ export default memo(function CoinDcxTab() {
             ? 'CoinDCX GLOBAL FUTURES + GOLD/SILVER (XAU/XAG) + EQUITY SIM — 2-Timeframe Modes (15m Deep + 5m Action · 1h Deep + 15m Action) in RT USDT'
             : desk === 'METALS'
               ? `🥇 GOLD (XAU/USDT) + SILVER (XAG/USDT) — CoinDCX commodity perps (B-XAU_USDT / B-XAG_USDT), ${models.length || 16}-model committee + Dual-TF timing`
-              : `🌍 GLOBAL EQUITY FUTURES SIM — ${models.length || 16}-model committee + Dual-TF signals`} → 8 Institutional + 10 World Top Indicators (Ledger-Calibrated Win-Rate) · 24×7 6s Direct Market Prices · 3-Seat FreeLLMAPI AI Guard · Single LIVE Auto-Trade (100% CoinDCX Wallet + <₹10k→10x / ≥₹10k→5x Leverage) · Full CoinDCX Active Position Control & Active-Trade-Only Deep Monitor (TP1/TP2 Trailing SL + Reversal Profit Book)`} />
+              : `🌍 GLOBAL EQUITY FUTURES SIM — ${models.length || 16}-model committee + Dual-TF signals`} → 8 Institutional + 10 World Top Indicators (Ledger-Calibrated Win-Rate) · 100ms live price batches · 3-Seat FreeLLMAPI AI Guard · Single LIVE Auto-Trade (100% CoinDCX Wallet + <₹10k→10x / ≥₹10k→5x Leverage) · Full CoinDCX Active Position Control & Active-Trade-Only Deep Monitor (TP1/TP2 Trailing SL + Reversal Profit Book)`} />
         </div>
         <div id="cx-mtf-dual">
           <MTFDualBoardPanel
@@ -768,7 +775,7 @@ export default memo(function CoinDcxTab() {
               void refreshPositions();
               void refresh();
             }}
-            onDeep={(sym) => onDeep({ symbol: sym, market: desk === 'METALS' ? 'METALS' : 'FUTURES' } as AISignal)}
+            onDeep={(sym) => onDeep({ symbol: sym, market: desk === 'GLOBAL' ? 'GLOBALFUTURES' : desk === 'METALS' ? 'METALS' : 'FUTURES' } as AISignal)}
           />
         </div>
       </div>

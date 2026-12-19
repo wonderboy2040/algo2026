@@ -21,6 +21,7 @@
 // is unreachable the module backs off and the existing REST chain keeps serving.
 // ============================================================
 import WebSocket from 'ws';
+import { recentTrade } from './cxTrades.js';
 import { setTick } from '../liveFeed.js';
 import { mergeFutBook, futBookRow } from './cxBookState.js';
 const CX_PRIORITY_MS = 3_000; // live CoinDCX book print owns display while fresh
@@ -55,7 +56,6 @@ let _lastMsgAt = 0;               // last frame of any kind (liveness)
 let _lastOpenedAt = 0;
 let _lastError = '';
 let _msgs = 0;
-let _tickMsgs = 0;
 let _enabled = true;
 let _wsFactory = null;
 const _nowFn = () => Date.now();
@@ -278,7 +278,7 @@ function _onMessage(buf) {
   if (hasLast) _lastTickAt = _nowFn();
   const cxRow = futBookRow(`B-${base}_USDT`);
   const cxFresh = !!cxRow && cxRow.source === 'ws-book' && (_nowFn() - Number(cxRow.at || 0)) < CX_PRIORITY_MS;
-  if (cxFresh) return;
+  if (cxFresh || recentTrade(`B-${base}_USDT`, _nowFn())) return;
   // Shared book: keep `at` fresh on every frame (heartbeat), even when the
   // delta only moved bid/ask/volume. futBookSnapshot() serves these rows.
   mergeFutBook({

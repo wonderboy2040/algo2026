@@ -30,6 +30,8 @@
 // ============================================================
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
+import { createTradeBatch } from '../server/ai/cxTrades.js';
+import { cxFutOverlayCandles, cxGlobOverlayCandles, _setCxWsCandlesEnabledForTest } from '../server/ai/cxWsCandles.js';
 const mockPrivate = vi.fn();
 const mockPrivateGET = vi.fn();
 vi.mock('../server/mcp/coindcx.js', () => ({
@@ -394,6 +396,41 @@ describe('cxRtStream — WEBSOCKET accelerator (CoinDCX futures socket)', () => 
       return s;
     });
   }
+
+  it('direct channel retains burst extremes on every grid and ignores regressions and released pairs', async () => {
+    routeFetch(() => ({ ok: false, status: 403, json: async () => ({}) }));
+    const sockets: FakeDcxWs[] = [];
+    armWs(sockets);
+    const opts = { fut: ['BTC'], glob: ['AAPL'], direct: true };
+    ensureCxRtSubscribed(opts);
+    ensureCxRtSubscribed(opts);
+    cxRtClientUp();
+    await vi.waitFor(() => expect(sockets[0]?.sent.filter(s => s.includes('@trades-futures'))).toHaveLength(2));
+    const sock = sockets[0];
+    const T = Date.now() - 300;
+    const trade = (s: string, p: number, time = T) => sock.serverMessage('42' + JSON.stringify(['new-trade', { data: JSON.stringify({ pr: 'f', s, p, T: time }) }]));
+    trade('B-BTC_USDT', 102);
+    trade('B-BTC_USDT', 97);
+    releaseCxRtSubscribed(opts);
+    trade('B-BTC_USDT', 101);
+    trade('B-BTC_USDT', 95, T - 1);
+    trade('B-AAPL_USDC', 105);
+    expect(getTick('FUT_BTC')?.price).toBe(101);
+    expect(getTick('GLOB_AAPL')?.price).toBe(105);
+    _setCxWsCandlesEnabledForTest(true);
+    try {
+      for (const [tf, ms] of [['1m', 60000], ['15m', 900000], ['1h', 3600000], ['1d', 86400000]] as const) {
+        const t = Math.floor(T / ms) * ms;
+        const bars = [t-ms, t].map(time => ({ time, open: 100, high: 100, low: 100, close: 100, volume: 5 }));
+        expect(cxFutOverlayCandles('BTC', tf, bars).at(-1)).toMatchObject({ close: 101, high: 102, low: 97, volume: 5 });
+        expect(cxGlobOverlayCandles('AAPL', tf, bars).at(-1)?.close).toBe(105);
+        expect(bars[1].close).toBe(100);
+      }
+    } finally { _setCxWsCandlesEnabledForTest(false); }
+    releaseCxRtSubscribed(opts);
+    trade('B-BTC_USDT', 109);
+    expect(getTick('FUT_BTC')?.price).toBe(101);
+  });
 
   it('a price-change event lands in liveFeed IMMEDIATELY — event-driven, no 2s REST wait', async () => {
     // EVERYTHING REST is dark — only the WS can serve this test
@@ -1124,5 +1161,29 @@ describe('cxRtStream — v11.3 FUTURES BOOK CHANNEL (attributable book updates)'
     sock.serverMessage(bookFrame({ 'B-BTC_USDT': { bmST: Date.now(), cmRT: Date.now() } }));
     expect(_cxRtStateForTest().wsHealthy).toBe(true);  // alive channel proven
     expect(getTick('FUT_BTC')).toEqual(before);        // but no price landed
+  });
+});
+
+
+describe('CoinDCX tab 100ms sparse frames', () => {
+  it('sends the final tiny move in a burst, never fabricates idle prices and cleans up', () => {
+    vi.useFakeTimers();
+    const send = vi.fn();
+    const batch = createTradeBatch(send, (t: unknown) => t, Date.now);
+    try {
+      batch.push('FUT_BTC', 95000);
+      batch.push('GLOB_AAPL', 150);
+      vi.advanceTimersByTime(99);
+      expect(send).not.toHaveBeenCalled();
+      batch.push('FUT_BTC', 95000.01);
+      vi.advanceTimersByTime(1);
+      expect(send).toHaveBeenCalledWith({ FUT_BTC: 95000.01, GLOB_AAPL: 150 });
+      vi.advanceTimersByTime(500);
+      expect(send).toHaveBeenCalledTimes(1);
+      batch.push('FUT_BTC', 95100);
+      batch.stop();
+      vi.advanceTimersByTime(200);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally { batch.stop(); vi.useRealTimers(); }
   });
 });

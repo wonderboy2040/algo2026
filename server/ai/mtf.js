@@ -37,7 +37,8 @@ import { computeIndicatorsFromCandles, atr as atrOf } from './lib/indicators.js'
 import { ensureAscending } from './lib/candles.js';
 // v21.37.0: WS candle overlay — futures-only (CX fut + Binance fapi).
 // INDIA overlay is now baked inside nseIndiaCandles.js (NSE MCP → Groww).
-import { cxFutOverlayCandles } from './cxWsCandles.js';
+import { recentTrade } from './cxTrades.js';
+import { cxFutOverlayCandles, cxGlobOverlayCandles } from './cxWsCandles.js';
 
 const TFS = ['1m', '5m', '15m', '1h', '4h', '1d'];
 const TF_WEIGHT = { '1d': 3.0, '4h': 2.4, '1h': 1.8, '15m': 1.3, '5m': 1.0, '1m': 0.6 };
@@ -348,9 +349,9 @@ async function _candlesFor(symbol, market, tf) {
 
     if (market === 'GLOBALFUTURES') {
       // US equity perps — futures candle chain, else direct Yahoo US candles (never India NSE MCP)
-      const sym = String(symbol || '').toUpperCase().replace(/^GLOB_/, '');
-      const fc = await fetchFuturesCandles(futuresPairFor(sym), FUT_TF_RES[tf] || '60', 240).catch(() => null);
-      if (Array.isArray(fc) && fc.length >= 30 && isValidFuturesTfSeries(fc, tf)) return cxFutOverlayCandles(sym, tf, fc);
+      const sym = String(symbol || '').toUpperCase().replace(/^(GLOB_|B-)/, '').replace(/_USDC$/, '');
+      const fc = await fetchFuturesCandles(`B-${sym}_USDC`, FUT_TF_RES[tf] || '60', 240).catch(() => null);
+      if (Array.isArray(fc) && fc.length >= 30 && isValidFuturesTfSeries(fc, tf)) return cxGlobOverlayCandles(sym, tf, fc);
       return await _globalUsCandles(sym, tf);
     }
 
@@ -606,15 +607,31 @@ async function _htfCandlesFor(symbol, market, tf) {
   return await _candlesFor(symbol, mkt, tf).catch(() => null);
 }
 
+// Only actively streamed CoinDCX pairs re-vote on a new print. Reuse the
+// candle arrays until their original TTL; never turn ticks into REST polls.
+function liveInput(sym, mkt) {
+  if (!['CRYPTO', 'FUTURES', 'METALS', 'GLOBALFUTURES'].includes(mkt)) return null;
+  const base = sym.replace(/^(GLOB_|FUT_|B-)/, '').replace(/_(USDT|USDC)$/, '');
+  const global = mkt === 'GLOBALFUTURES';
+  const print = recentTrade(`B-${base}_${global ? 'USDC' : 'USDT'}`);
+  if (!print) return null;
+  const overlay = global ? cxGlobOverlayCandles : cxFutOverlayCandles;
+  return { print, apply: (tf, series) => series ? overlay(base, tf, series) : null };
+}
+function reuseSnapshot(hit, live) {
+  return !live || !hit.payload?.ok || hit.print === live.print || Date.now() - hit.payload.ts < 100;
+}
+
 export async function buildHtfBiasSnapshot(symbol, market) {
   const sym = String(symbol || '').trim().toUpperCase();
   const mkt = String(market || 'INDIA').toUpperCase();
   if (!sym) return null;
   const key = `htf2:${mkt}:${sym}`;
   const hit = _htfSnapCache.get(key);
-  if (hit && Date.now() - hit.at < HTF_SNAP_TTL_MS) return hit.payload;
-
-  const [c4, c1] = await Promise.all([
+  const live = liveInput(sym, mkt);
+  const warm = hit && Date.now() - hit.at < HTF_SNAP_TTL_MS;
+  if (warm && reuseSnapshot(hit, live)) return hit.payload;
+  const [c4, c1] = warm ? [live.apply('4h', hit.c4), live.apply('1d', hit.c1)] : await Promise.all([
     _htfCandlesFor(sym, mkt, '4h'),
     _htfCandlesFor(sym, mkt, '1d'),
   ]);
@@ -646,7 +663,7 @@ export async function buildHtfBiasSnapshot(symbol, market) {
       timeframes: votes.map(v => ({ tf: v.tf, dir: v.dir, strength: v.strength, conf: v.conf })),
     };
   }
-  _htfSnapCache.set(key, { at: Date.now(), payload });
+  _htfSnapCache.set(key, { at: warm ? hit.at : Date.now(), payload, ...(mkt === 'INDIA' ? {} : { c4, c1, print: live?.print }) });
   while (_htfSnapCache.size > SNAP_CACHE_MAX) {
     const k = _htfSnapCache.keys().next().value;
     if (k === undefined) break;
@@ -666,7 +683,9 @@ export async function buildMTFSnapshot(symbol, market, opts = {}) {
 
   const key = `mtf6:${mkt}:${sym}:${side || '-'}`;
   const hit = _snapCache.get(key);
-  if (hit && Date.now() - hit.at < SNAP_TTL_MS) return hit.payload;
+  const live = liveInput(sym, mkt);
+  const warm = hit && Date.now() - hit.at < SNAP_TTL_MS;
+  if (warm && reuseSnapshot(hit, live)) return hit.payload;
   // v18.6.4: circuit — per-symbol blackout first, then the GLOBAL
   // breaker (only when many distinct symbols are dark = user offline).
   const symKey = `${mkt}:${sym}`;
@@ -674,8 +693,10 @@ export async function buildMTFSnapshot(symbol, market, opts = {}) {
   const symSkip = _mtfSkipBySym.get(symKey) || 0;
   if (now0 < symSkip || now0 < _mtfSkipUntil) return null;
 
+  const series = {};
   const jobs = TFS.map(async (tf) => {
-    const candles = await _candlesFor(sym, mkt, tf);
+    const candles = warm ? live.apply(tf, hit.series[tf]) : await _candlesFor(sym, mkt, tf);
+    series[tf] = candles;
     if (!candles) return { tf, dir: null, strength: 0, conf: 0, rsi: null, adx: null, note: 'no data' };
     return _tfVote(candles, tf);
   });
@@ -765,7 +786,7 @@ export async function buildMTFSnapshot(symbol, market, opts = {}) {
     const ltp = Number(opts.ltp) > 0 ? Number(opts.ltp)
       : (() => { for (const tf of ['15m', '5m', '1h']) { const v = byTf.get(tf); if (v?.ltp > 0) return v.ltp; } return null; })();
     if (ltp) {
-      const candles15m = await _candlesFor(sym, mkt, '15m');
+      const candles15m = live ? series['15m'] : await _candlesFor(sym, mkt, '15m');
       structureStop = _structureStop(candles15m, side, ltp);
     }
   }
@@ -790,7 +811,7 @@ export async function buildMTFSnapshot(symbol, market, opts = {}) {
     alignedWithSide, counterHtf,
   };
 
-  _snapCache.set(key, { at: Date.now(), payload: snap });
+  _snapCache.set(key, { at: warm ? hit.at : Date.now(), payload: snap, ...(mkt === 'INDIA' ? {} : { series, print: live?.print }) });
   while (_snapCache.size > SNAP_CACHE_MAX) {
     const k = _snapCache.keys().next().value;
     if (k === undefined) break;
@@ -888,7 +909,9 @@ export async function chartCandles(symbol, market, tf, opts = {}) {
     // v21.54.3: METALS (XAU/XAG) bhi — cached REST bars + per-read WS forming
     // bar overlay, same as crypto, so the ultrafast chart tail tracks the
     // live CoinDCX/perp tick instead of freezing for the 15s cache TTL.
-    if (mkt === 'FUTURES' || mkt === 'CRYPTO' || mkt === 'METALS') {
+    if (mkt === 'GLOBALFUTURES') {
+      base = cxGlobOverlayCandles(sym, t, base);
+    } else if (mkt === 'FUTURES' || mkt === 'CRYPTO' || mkt === 'METALS') {
       const refreshed = cxFutOverlayCandles(sym, t, base);
       if (Array.isArray(refreshed) && refreshed.length > 0) base = refreshed;
     }
