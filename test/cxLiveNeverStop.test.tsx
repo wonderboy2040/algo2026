@@ -73,6 +73,23 @@ describe('useCxLivePrices — v18.6.3 never-stop engine', () => {
     () => useCxLivePrices(true, spot, [], [], []),
   );
 
+  it('normalizes subscriptions and reads the same board aliases with original quote age',async()=>{
+    const {chartTickAt}=await import('../src/components/aitrading/useCxLivePrices');
+    const {result,unmount}=renderHook(()=>useCxLivePrices(true,[],['BTCUSDT','B-BTC_USDT','FUT_BTC'],[]));
+    const es=FakeEventSource.instances[0];
+    expect(new URL(es.url,'http://localhost').searchParams.get('fut')).toBe('BTC');
+    act(()=>es.serverEvent('snapshot',{FUT_BTC:{price:50,ageMs:35000,feedAgeMs:10}}));
+    const tick=result.current.forSignal('FUTURES','BTCUSDT');
+    expect(tick.price).toBe(50);
+    expect(chartTickAt(tick)).toBe(Date.now()-35000);
+    expect(chartTickAt({...tick,basis:'mark'})).toBe(0);
+    unmount();
+  });
+  it('requests 100ms batches for spot-only panels',()=>{
+    const {unmount}=renderHook(()=>useCxLivePrices(true,['BTC'],[],[]));
+    expect(FakeEventSource.instances[0].url).toContain('cx=100');
+    unmount();
+  });
   it('connects + goes live on open; ticks land in state', () => {
     const h = mount();
     const es = FakeEventSource.instances[0];

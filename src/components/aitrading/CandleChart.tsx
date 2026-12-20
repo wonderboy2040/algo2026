@@ -128,15 +128,23 @@ export const CandleChart = memo(function CandleChart({
   useEffect(() => { ltpRef.current = ltp ?? scalePrice; }, [ltp, scalePrice]);
   const reqSeq = useRef(0);
   const visionId = useRef(0);
+  // Component-local, bounded cache. Never reuse another instrument or price scale.
+  const history = useRef(new Map<string, {at:number; rows:Candle[]}>());
+  const scope = JSON.stringify([market,symbol,compact,indexSpot]);
+  const request = useRef<AbortController | null>(null);
 
   const load = useCallback(async (tfArg: Tf) => {
+    if (request.current) return;
+    const ctrl = new AbortController();
+    request.current = ctrl;
+    const timeout = setTimeout(() => ctrl.abort(), 14000);
     const seq = ++reqSeq.current;
     try {
       const q = new URLSearchParams({ symbol, market, tf: tfArg, bars: compact ? '72' : '96' });
       if (indexSpot) q.set('indexSpot','1');
       const lp = ltpRef.current;
       if (lp != null && Number.isFinite(lp) && lp > 0) q.set('ltp', String(lp));
-      const r = await apiFetch(`/api/ai/candles?${q.toString()}`, { signal: AbortSignal.timeout(15000) });
+      const r = await apiFetch(`/api/ai/candles?${q.toString()}`, { signal: ctrl.signal });
       const j: CandlesResp = await r.json().catch(() => ({ ok: false, error: 'bad response' }));
       if (!aliveRef.current || seq !== reqSeq.current) return;
       if (j?.ok && Array.isArray(j.candles)) {
@@ -146,17 +154,24 @@ export const CandleChart = memo(function CandleChart({
         const valid = j.candles.filter(c => c && [c.time,c.open,c.high,c.low,c.close].every(v => Number.isFinite(v) && v > 0)
           && c.high >= Math.max(c.open,c.close) && c.low <= Math.min(c.open,c.close));
         const clean = [...new Map(valid.map(c => [c.time,c])).values()].sort((a,b) => a.time-b.time);
-        if (clean.length >= 20) { setCandles(clean); setErr(null); }
-        else { setCandles(null); setErr(j?.error || 'candles unavailable'); }
+        if (clean.length >= 20) {
+          const cache = history.current;
+          cache.set(scope+tfArg,{at:Date.now(),rows:clean});
+          if (cache.size > 8) cache.delete([...cache.keys()][0]);
+          setCandles(clean); setErr(null);
+        }
+        else { setErr(j?.error || 'history refresh unavailable'); }
       } else {
-        setCandles(null); setErr(j?.error || 'candles unavailable');
+        setErr(j?.error || 'history refresh unavailable');
       }
     } catch {
-      if (aliveRef.current && seq === reqSeq.current) { setCandles(null); setErr('chart feed unreachable'); }
+      if (aliveRef.current && seq === reqSeq.current) { setErr('chart feed unreachable'); }
     } finally {
+      clearTimeout(timeout);
+      if (request.current === ctrl) request.current = null;
       if (aliveRef.current && seq === reqSeq.current) setLoading(false);
     }
-  }, [symbol, market, compact, indexSpot]);
+  }, [symbol, market, compact, indexSpot, scope]);
 
   const refreshMs = market === 'METALS'
     ? METALS_REFRESH_MS
@@ -171,7 +186,8 @@ export const CandleChart = memo(function CandleChart({
     visionId.current++;
     setVisionBusy(false);
     setLoading(true);
-    setCandles(null);
+    const cached = history.current.get(scope+tf);
+    setCandles(cached && Date.now()-cached.at < refreshMs ? cached.rows : null);
     setVision(null);
     setErr(null);
     const resume = () => { if (!document.hidden) void load(tf); };
@@ -185,8 +201,8 @@ export const CandleChart = memo(function CandleChart({
     // karte hain — cleanup-time .current read pe exhaustive-deps warning
     // aati thi (ref identity stable hai, semantics same).
     const seqRef = reqSeq;
-    return () => { document.removeEventListener('visibilitychange',resume); aliveRef.current = false; seqRef.current++; clearInterval(t); };
-  }, [tf, load, refreshMs]);
+    return () => { document.removeEventListener('visibilitychange',resume); aliveRef.current = false; seqRef.current++; request.current?.abort(); request.current = null; clearInterval(t); };
+  }, [tf, load, refreshMs, scope]);
 
   const H = compact ? 150 : 210;
   const W = 100; // viewBox width % — scales with container
@@ -398,7 +414,7 @@ export const CandleChart = memo(function CandleChart({
           </button>
         ))}
         {loading && <span className="text-[9px] text-slate-500">loading…</span>}
-        {!loading && err && <span className="text-[9px] text-amber-500/80" title={err}>⚠ {err}</span>}
+        {!loading && err && <span className="text-[9px] text-amber-500/80" title={err}>⚠ {err}{candles ? ' · retained history' : ''}</span>}
         {candles && (
           <span className="ml-auto text-[9px] text-slate-600 font-mono">
             {liveCandles?.length ?? candles.length} bars · {tf} · {applied ? 'tick overlay' : `history · refresh ${Math.round(refreshMs / 1000)}s`} · {timeLabel((liveCandles ?? candles)[(liveCandles ?? candles).length-1].time)} IST
@@ -415,7 +431,7 @@ export const CandleChart = memo(function CandleChart({
           {visionBusy ? '👁 analyzing…' : '👁 Vision AI'}
         </button>
       </div>
-      {!loading && view ? (
+      {view ? (
         <svg ref={svgWrapRef} viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full block" style={{ height: H }} role="img" aria-label={`${symbol} ${tf} candlestick chart`}>
           {(() => {
             const { candles: cs, min, max, levels } = view;

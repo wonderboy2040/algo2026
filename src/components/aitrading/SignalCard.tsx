@@ -1186,6 +1186,7 @@ interface Props {
   /** v10.10: LIVE direct-CoinDCX LTP (2s RT stream — /api/stream fut=/
    *  glob=/crypto= overlay). null = no live tick yet → snapshot ltp shows. */
   liveLtp?: number | null;
+  liveTickAt?: number;
   /** v10.11 (#1): which upstream served the live tick (server source label:
    *  'coindcx-fut-rt' | 'coindcx-fut-ws' | 'finnhub-global-rt' |
    *  'yahoo-global-rt' | 'binance-fut-rt' | …) → the provenance pill. */
@@ -1320,7 +1321,7 @@ function SignalAgeChip({ age }: { age: NonNullable<AISignal['signalAge']> }) {
   );
 }
 
-export const SignalCard = memo(function SignalCard({ signal, busy, onExecute, onExecuteIndia, onExecuteFutures, onExecuteGlobal, onDeep, canLive, canLiveIndia, isNew, orderBudgetINR, riskCapPct, maxLeverage, indiaBudgetINR, onPaperTrade, paperOpenForSymbol, liveLtp, liveSrc, onPrecheckFutures }: Props) {
+export const SignalCard = memo(function SignalCard({ signal, busy, onExecute, onExecuteIndia, onExecuteFutures, onExecuteGlobal, onDeep, canLive, canLiveIndia, isNew, orderBudgetINR, riskCapPct, maxLeverage, indiaBudgetINR, onPaperTrade, paperOpenForSymbol, liveLtp, liveTickAt, liveSrc, onPrecheckFutures }: Props) {
   const [expanded, setExpanded] = useState(false);
   const [slipOpen, setSlipOpen] = useState(false);
   const [ticketOpen, setTicketOpen] = useState(false);
@@ -1639,7 +1640,7 @@ export const SignalCard = memo(function SignalCard({ signal, busy, onExecute, on
           </button>
           {chartOpen && (
             <div className="mt-1.5">
-              <CandleChart symbol={signal.symbol} market={signal.market} ltp={liveLtp} scalePrice={signal.ltp} plan={plan} compact side={signal.side} />
+              <CandleChart symbol={signal.symbol} market={signal.market} ltp={liveLtp} tickAt={liveTickAt} scalePrice={signal.ltp} plan={plan} compact side={signal.side} />
             </div>
           )}
         </div>

@@ -74,6 +74,7 @@ export interface CxLiveTick {
   /** Client receipt clock — elapsed time is added to the frame ages so a
    *  tick does not keep looking fresh while the tab renders stale data. */
   recvAt?: number;
+  basis?: string;
 }
 
 export type CxLiveStatus = 'connecting' | 'live' | 'down' | 'parked';
@@ -167,6 +168,18 @@ const BACKOFF_MAX_MS = 5_000;   // v18.6.3: … capped at 5s (was 30s) — never
 const WATCHDOG_MS = 10_000;     // v18.6.3: the never-stop self-heal loop
 const SILENCE_KILL_MS = 45_000; // v18.6.3: 3 missed 15s status frames → zombie kill
 
+export function chartTickAt(t?: CxLiveTick | null) {
+  if (!t) return undefined;
+  // A mark is not a print; never advance OHLC on a mark heartbeat.
+  if (t.basis === 'mark') return 0;
+  return t.recvAt == null ? t.time : t.recvAt - Math.max(t.ageMs ?? 0, t.feedAgeMs ?? 0);
+}
+function streamBase(value: string, quote: 'USDT' | 'USDC') {
+  const raw = String(value || '').trim().toUpperCase();
+  return quote === 'USDT'
+    ? raw.replace(/^FUT_/, '').replace(/^B-/, '').replace(/^(.+?)_?USDT$/, '$1')
+    : raw.replace(/^GLOB_/, '').replace(/^B-/, '').replace(/^(.+?)_?USDC$/, '$1');
+}
 function cleanList(list: string[] | undefined | null): string[] {
   if (!Array.isArray(list)) return [];
   const seen = new Set<string>();
@@ -183,9 +196,10 @@ function cleanList(list: string[] | undefined | null): string[] {
 
 function toTick(t: Record<string, unknown>): CxLiveTick | null {
   const price = Number(t.price);
-  if (!(price > 0)) return null;
+  if (!(price > 0) || !Number.isFinite(price)) return null;
   return {
     price,
+    basis: typeof t.basis === 'string' ? t.basis : undefined,
     change: typeof t.change === 'number' ? t.change : 0,
     high: t.high != null ? Number(t.high) : undefined,
     low: t.low != null ? Number(t.low) : undefined,
@@ -218,8 +232,8 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
   // the EventSource (snapshot+refcount churn) on every re-rank. Sorted →
   // same set, same key, zero reconnects.
   const spotKey = cleanList(spot).sort().join(',');
-  const futKey = cleanList(fut).sort().join(',');
-  const globKey = cleanList(glob).sort().join(',');
+  const futKey = cleanList(fut?.map(s => streamBase(s,'USDT'))).sort().join(',');
+  const globKey = cleanList(glob?.map(s => streamBase(s,'USDC'))).sort().join(',');
   // v12.9: NSE equities ride the SAME SSE via the in= param (Groww/Yahoo
   // IN_ namespace) — the manual-trade tracker's realtime LTP source.
   const indiaKey = cleanList(india).sort().join(',');
@@ -270,7 +284,7 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
     // re-reading the token inside its buildUrl; parity now).
     const buildUrl = () => {
       const params = new URLSearchParams();
-      if (!indiaKey && (futKey || globKey)) params.set('cx', '100');
+      if (!indiaKey && (spotKey || futKey || globKey)) params.set('cx', '100');
       if (spotKey) params.set('crypto', spotKey);
       if (futKey) params.set('fut', futKey);
       if (globKey) params.set('glob', globKey);
@@ -363,7 +377,7 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
     };
 
     const connect = () => {
-      if (disposed || es) return;
+      if (disposed || parked || es) return;
       try {
         es = new EventSource(buildUrl(), { withCredentials: true });
         attach(es);
@@ -398,6 +412,8 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
           parkTimer = undefined;
           if (disposed || parked) return;
           parked = true;
+          clearTimeout(backoffTimer);
+          backoffTimer = undefined;
           try { es?.close(); } catch { /* noop */ }
           es = null;
           setStatus('parked');
@@ -480,7 +496,7 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
   const forSignal = useCallback((market: string, symbol: string): CxLiveTick | null => {
     const raw = String(symbol || '').trim().toUpperCase();
     const sym = market === 'FUTURES' || market === 'GLOBALFUTURES' || market === 'METALS'
-      ? raw.replace(/^(B-|FUT_|GLOB_)/, '').replace(/_(USDT|USDC)$/, '') : raw;
+      ? streamBase(raw, market === 'GLOBALFUTURES' ? 'USDC' : 'USDT') : raw;
     if (market === 'METALS') market = 'FUTURES';
     if (!sym) return null;
     const key = market === 'FUTURES' ? `FUT_${sym}` : market === 'GLOBALFUTURES' ? `GLOB_${sym}` : `IN_${sym}`;
@@ -511,7 +527,7 @@ export function useCxLivePrices(active: boolean, spot: string[], fut: string[], 
       : typeof t.ageMs === 'number'
         ? t.ageMs
         : typeof t.time === 'number'
-          ? Math.max(0, nowMs - t.time)
+          ? Math.max(0, (t.recvAt ?? nowMs) - t.time)
           : Infinity;
     const age = Number.isFinite(baseAge) ? baseAge + elapsed : Infinity;
     if (age > 30_000) {

@@ -1,5 +1,8 @@
 {
-  "total": 5601,
+  "base": "abae2e53ba9f40dff31bbf625f60c0c1bff6edd1",
+  "total": 5605,
+  "failed": 0,
+  "skipped": 0,
   "files": [
     {
       "name": "test/adaptAISignal.test.ts",
@@ -175,7 +178,7 @@
     },
     {
       "name": "test/cxLiveNeverStop.test.tsx",
-      "tests": 7
+      "tests": 9
     },
     {
       "name": "test/cxRealtimeV21440.test.ts",
@@ -210,12 +213,12 @@
       "tests": 38
     },
     {
-      "name": "test/directionCertificate.test.ts",
-      "tests": 30
-    },
-    {
       "name": "test/directionCertV2125.test.ts",
       "tests": 28
+    },
+    {
+      "name": "test/directionCertificate.test.ts",
+      "tests": 30
     },
     {
       "name": "test/directionConflict.test.ts",
@@ -514,16 +517,16 @@
       "tests": 14
     },
     {
-      "name": "test/manualTrades.test.ts",
-      "tests": 67
-    },
-    {
       "name": "test/manualTradeSubHold.test.ts",
       "tests": 11
     },
     {
+      "name": "test/manualTrades.test.ts",
+      "tests": 67
+    },
+    {
       "name": "test/marketChartAudit.test.tsx",
-      "tests": 8
+      "tests": 10
     },
     {
       "name": "test/marketIntel.test.ts",
@@ -666,6 +669,10 @@
       "tests": 29
     },
     {
+      "name": "test/optionSignalCards.test.ts",
+      "tests": 29
+    },
+    {
       "name": "test/optionsAiConfirm.test.ts",
       "tests": 15
     },
@@ -676,10 +683,6 @@
     {
       "name": "test/optionsDeskIntel.test.ts",
       "tests": 15
-    },
-    {
-      "name": "test/optionSignalCards.test.ts",
-      "tests": 29
     },
     {
       "name": "test/optionsScan.test.ts",
@@ -730,16 +733,16 @@
       "tests": 9
     },
     {
+      "name": "test/portSafeReduce.test.ts",
+      "tests": 13
+    },
+    {
       "name": "test/portfolioNarrative.test.ts",
       "tests": 12
     },
     {
       "name": "test/portfolioSync.test.ts",
       "tests": 44
-    },
-    {
-      "name": "test/portSafeReduce.test.ts",
-      "tests": 13
     },
     {
       "name": "test/positionConviction.test.ts",
@@ -774,12 +777,12 @@
       "tests": 14
     },
     {
-      "name": "test/profitTrailUpgrade21236.test.ts",
-      "tests": 29
-    },
-    {
       "name": "test/proTraderAuto.test.ts",
       "tests": 25
+    },
+    {
+      "name": "test/profitTrailUpgrade21236.test.ts",
+      "tests": 29
     },
     {
       "name": "test/protraderDirectionLock.test.ts",
@@ -958,12 +961,12 @@
       "tests": 21
     },
     {
-      "name": "test/superintelProfitabilityV21520.test.ts",
-      "tests": 5
-    },
-    {
       "name": "test/superUpgrade7Points.test.ts",
       "tests": 6
+    },
+    {
+      "name": "test/superintelProfitabilityV21520.test.ts",
+      "tests": 5
     },
     {
       "name": "test/supervisorGuard.test.ts",

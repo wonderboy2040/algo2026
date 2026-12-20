@@ -39,3 +39,29 @@ it('USDT board aliases share a single base for REST and WS',async()=>{
  const {chartBaseSymbol}=await import('../server/ai/mtf.js');
  for(const s of ['BTC','BTCUSDT','FUT_BTC','B-BTC_USDT']) expect(chartBaseSymbol(s)).toBe('BTC');
 });
+
+it('revisits a warm timeframe immediately and keeps validated history on a failed refresh',async()=>{
+ const rows=Array.from({length:30},(_,i)=>bar(i));
+ vi.mocked(apiFetch).mockResolvedValueOnce(new Response(JSON.stringify({ok:true,candles:rows})))
+   .mockImplementationOnce(()=>new Promise(()=>{})).mockRejectedValueOnce(new Error('offline'));
+ render(<CandleChart symbol="BTC" market="FUTURES" defaultTf="5m"/>);
+ await screen.findByRole('img',{name:/BTC 5m/});
+ fireEvent.click(screen.getByText('1h'));
+ expect(screen.queryByRole('img')).toBeNull();
+ fireEvent.click(screen.getByText('5m'));
+ expect(screen.getByRole('img',{name:/BTC 5m/})).toBeTruthy();
+ await screen.findByText(/retained history/);
+ expect(screen.getByRole('img',{name:/BTC 5m/})).toBeTruthy();
+});
+
+it('sends only the latest observation per key at 100ms and stays quiet when idle',async()=>{
+ const {createTradeBatch}=await import('../server/ai/cxTrades.js');
+ vi.useFakeTimers();
+ const send=vi.fn(); const queue=createTradeBatch(send,(t:number)=>t,Date.now);
+ try {
+  queue.push('FUT_BTC',1); queue.push('FUT_BTC',2); queue.push('IN_ETH',3);
+  vi.advanceTimersByTime(99); expect(send).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1); expect(send).toHaveBeenCalledWith({FUT_BTC:2,IN_ETH:3});
+  vi.advanceTimersByTime(500); expect(send).toHaveBeenCalledTimes(1);
+ } finally {queue.stop();vi.useRealTimers()}
+});

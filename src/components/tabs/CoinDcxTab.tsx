@@ -54,7 +54,7 @@ import { LuxAlgoQuantPanel } from '../aitrading/LuxAlgoQuantPanel';
 import { PerpIntelPanel } from '../aitrading/PerpIntelPanel';
 // v10.10: DIRECT CoinDCX ultra-fast live prices (2s RT — spot INR +
 // USDT perps + USDC global equity perps) overlaid on every card.
-import { useCxLivePrices } from '../aitrading/useCxLivePrices';
+import { useCxLivePrices, chartTickAt } from '../aitrading/useCxLivePrices';
 // v20.7.5 DEEP ANALYSIS ACCURACY UPGRADE — 15s self-recheck of the open
 // modal + freshness chips + the FULL indicator transparency grid.
 import { useDeepAutoRecheck, DeepFreshnessChip, DeepTransitionLog, DeepIndicatorGrid, DeepPinnedCompare, isPinnableSignal, deepPinVerdict, type DeepModalState } from '../aitrading/deepAnalysisExtras';
@@ -932,7 +932,7 @@ export default memo(function CoinDcxTab() {
                 {deep.pinned ? (
                   <>
                     <SignalCard signal={deep.pinned}
-                      liveLtp={liveFor(deep.pinned.market, deep.pinned.symbol)?.price ?? null}
+                      liveTickAt={chartTickAt(liveFor(deep.pinned.market, deep.pinned.symbol))} liveLtp={liveFor(deep.pinned.market, deep.pinned.symbol)?.price ?? null}
                       liveSrc={liveFor(deep.pinned.market, deep.pinned.symbol)?.src ?? null}
                       canLive={canLive} busy={busy}
                       orderBudgetINR={state?.config?.maxOrderINR} riskCapPct={board?.riskCap ?? state?.config?.maxRiskPct ?? 5}
@@ -959,7 +959,7 @@ export default memo(function CoinDcxTab() {
             {!deep.loading && deep.error && deep.pinned && (
               <>
                 <SignalCard signal={deep.pinned}
-                  liveLtp={liveFor(deep.pinned.market, deep.pinned.symbol)?.price ?? null}
+                  liveTickAt={chartTickAt(liveFor(deep.pinned.market, deep.pinned.symbol))} liveLtp={liveFor(deep.pinned.market, deep.pinned.symbol)?.price ?? null}
                   liveSrc={liveFor(deep.pinned.market, deep.pinned.symbol)?.src ?? null}
                   canLive={canLive} busy={busy}
                   orderBudgetINR={state?.config?.maxOrderINR} riskCapPct={board?.riskCap ?? state?.config?.maxRiskPct ?? 5}
@@ -979,7 +979,7 @@ export default memo(function CoinDcxTab() {
                     band (dead thesis), UNKNOWN pe verdict ka wait. */}
                 {deepCardSig && (
                   <SignalCard signal={deepCardSig}
-                    liveLtp={deepCardTick?.price ?? null}
+                    liveTickAt={chartTickAt(deepCardTick)} liveLtp={deepCardTick?.price ?? null}
                     liveSrc={deepCardTick?.src ?? null}
                     onExecuteFutures={deepCardCanExec && deepExecSig!.market === 'FUTURES' ? onExecuteFutures : undefined}
                     onPrecheckFutures={deepCardCanExec && deepExecSig!.market === 'FUTURES' ? futuresPrecheck : undefined}
@@ -1021,7 +1021,7 @@ export default memo(function CoinDcxTab() {
                     (server ltp-ratio conversion — fallback Binance USDT
                     candles bhi desk ke currency me dikhte hain). */}
                 <div className="mt-3">
-                  <CandleChart symbol={deep.signal.symbol} market={deep.signal.market} ltp={liveFor(deep.signal.market, deep.signal.symbol)?.price} scalePrice={deep.signal.ltp} plan={deep.signal.plan} defaultTf="15m" side={deep.signal.side} />
+                  <CandleChart symbol={deep.signal.symbol} market={deep.signal.market} ltp={liveFor(deep.signal.market, deep.signal.symbol)?.price} scalePrice={deep.signal.ltp} tickAt={chartTickAt(liveFor(deep.signal.market, deep.signal.symbol))} plan={deep.signal.plan} defaultTf="15m" side={deep.signal.side} />
                 </div>
                 <EdgeBlock edge={deep.edge} />
                 {/* v20.7.5: the 15s self-recheck's VISIBLE transition log —
