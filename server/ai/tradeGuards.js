@@ -550,7 +550,11 @@ export function evaluateAdverseProtectiveExit({
   const isAdverse = Number.isFinite(cur) && cur <= effectiveThresholdR;
   const noRealPeak = Number.isFinite(peak) && peak < peakRMax;
   const withinFloor = !Number.isFinite(cur) || cur >= adverseFloorR;
-  const eligible = contraSignal && isAdverse && noRealPeak && withinFloor && tp2Hit !== true;
+  // Reject missing evidence and misconfigured positive cut thresholds.
+  const validRisk = currentR != null && peakR != null && Number.isFinite(peak) &&
+    Number.isFinite(Number(effectiveThresholdR)) && effectiveThresholdR < 0 &&
+    Number.isFinite(Number(adverseFloorR)) && adverseFloorR <= effectiveThresholdR;
+  const eligible = validRisk && contraSignal && isAdverse && noRealPeak && withinFloor && tp2Hit !== true;
 
   const wouldExit = Boolean(eligible);
   const shouldExit = m === 'enforce' && eligible;

@@ -1,0 +1,10 @@
+# Algo2026 execution precision update
+
+Based on wonderboy2040/algo2026 1974cea4a3104f597bb414b1b1782691bceef89f. This is a standalone source distribution, not a push to GitHub. See RUN-FIRST.md for the original setup and .env.example for configuration. With Node 22.23 use `npm ci`, `npm run build`, `npm start` after configuration. Keep secrets and trading state outside version control. Back up existing config and journals first. Do not replace a running instance managing open positions.
+
+- CoinDCX Auto Live / Paper: check original risk before price re-anchoring when a comparable quote is available. Sniper cancels invalidated plans and rejects unstable or exhausted retests. UC reverse now rejects stale/unstable evidence, without preventing protective closes.
+- NSE F&O: live orders require a contract quote, not just the card fallback. Recheck arming/session and limits before auto live orders. Paper respects eligibility even on high scores. Reverse checks quota, eligibility and settings; chop blocks UC flip. Model paper data remains subject to your settings.
+- Shared entry filter: reject moves more than 0.5R against the setup, chases beyond 0.35R, fills retaining less than 65% of planned reward/risk and out-of-plan quotes. R = original distance to stop. These are deterministic guardrails, not learned predictions.
+- SL-Trail: adverse-tick fallback to fee floor on crossed peak proposal, subject to cushion and ratchet. APX rejects invalid thresholds; NSE earlier never-green cut needs opposite strong evidence. Existing mode settings still apply. Stops cannot guarantee fill price or prevent losses.
+
+Focused validation: `npx vitest run executionPrecision nseFno preTp1NoLoss engineFixesV21570 ucFlipReverse xauOpposite smartSlTrail mtfAuto` (233 tests). No real broker orders or return backtests. Run Paper first and review skipped entries, fees, exchange stops and order reconciliation before considering live mode. The separate download-page replay is an illustration on synthetic data, not part of the broker terminal.

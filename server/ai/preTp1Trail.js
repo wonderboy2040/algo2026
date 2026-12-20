@@ -310,10 +310,14 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   const profitLockSl = isLong
     ? entry + progressiveLockR * risk
     : entry - progressiveLockR * risk;
-  const candidate = isLong
+  let candidate = isLong
     ? Math.max(noLossSl, trailSl, profitLockSl)
     : Math.min(noLossSl, trailSl, profitLockSl);
 
+  // On a sharp adverse tick the peak lock may already be behind the quote.
+  // Salvage a fee-covered floor only if it still clears every cushion/ratchet below.
+  const fallbackLock = input.recoverFeeFloor === true && trendAdverse && (isLong ? candidate >= ltp : candidate <= ltp);
+  if (fallbackLock) candidate = noLossSl;
   const armPrice = isLong ? entry + armR * risk : entry - armR * risk;
   const lockedProfitR = isLong ? (candidate - entry) / risk : (entry - candidate) / risk;
 
@@ -331,6 +335,7 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
     adverseGear,
     progressiveLockR: _round2(progressiveLockR),
     profitLockSl: _r6(profitLockSl),
+    fallbackLock,
     trendTightened: Boolean(trendAdverse && profile.givebackR > givebackR),
     noLossSl: _r6(noLossSl),
     trailSl: _r6(trailSl),

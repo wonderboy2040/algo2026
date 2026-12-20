@@ -1,3 +1,4 @@
+import { entryBlock, unstable } from './executionPrecision.js';
 // ============================================================
 // server/ai/mtfAutoLink.js — v21.16.0 MTF AUTO-LINK (paper/auto)
 // ------------------------------------------------------------
@@ -2548,6 +2549,7 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
       // never crosses LTP. `off` restores the v21.30.0 initial-SL lock.
       preTp1Telemetry = evaluatePreTp1NoLossTrail({
         mode: preTp1Mode,
+        recoverFeeFloor: true,
         side,
         entry,
         initialStopLoss: initialSl,
@@ -4049,6 +4051,7 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
     );
     const reverseReady = Boolean(
       boardRow
+      && !unstable(boardRow)
       && normalizeSide(boardRow.side) === side
       && boardRow.directionVerified === true
       && boardRow.ensembleSignalAvailable !== false
@@ -4839,7 +4842,7 @@ export async function mtfAutoTick(p = {}) {
         // v21.46.x: gate the board-flip contra-signal on a CONFIRMED reversal,
         // so a pullback flicker can't trigger the adverse cut. The RV2
         // contraTier path above is independent (closed-candle structure).
-        boardFlipped: flipConfirmed,
+        boardFlipped: flipConfirmed && !unstable(effRow),
         tp2Hit: deepEval.tp2Hit,
         adverseThresholdR: Number(cfg.adverseProtectiveThresholdR ?? -0.35),
         neverGreenThresholdR: Number(cfg.adverseProtectiveNeverGreenR ?? -0.20),
@@ -5596,6 +5599,10 @@ export async function mtfAutoTick(p = {}) {
         if (Number(qPrice) > 0) return qPrice;
         return Number(row.ltp) > 0 ? Number(row.ltp) : null;
       })();
+      if (market === 'CRYPTO' && timingQuote != null) {
+        const veto = entryBlock(normalizeSide(row.side), entry, sl, t1, timingQuote);
+        if (veto) { out.skipped.push(`${sym}: Sniper ${veto}`); continue; }
+      }
       const timingEval = evaluateEntryTiming({
         row, side: row.side, livePrice: timingQuote, now,
         maxChaseRiskRatio: Number(cfg.preEntryMaxChaseRiskRatio) || 0.10,

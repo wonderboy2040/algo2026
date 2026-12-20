@@ -1,3 +1,4 @@
+import { entryBlock, unstable } from './executionPrecision.js';
 // ============================================================
 // server/ai/sniperEntryEngine.js — v21.57.0 [ENTRY SNIPER v2]
 // ------------------------------------------------------------
@@ -139,7 +140,7 @@ export async function evaluateSniperTick({ symbol, market, ltp, now = _now(), bo
   if (_tradingConfig()?.killSwitch) return { fired: false, reason: 'kill-switch' };
 
   const sym = String(symbol || '').toUpperCase().trim();
-  if (!sym || !(ltp > 0)) return { fired: false, reason: 'invalid-tick' };
+  if (!sym || !Number.isFinite(ltp) || !(ltp > 0)) return { fired: false, reason: 'invalid-tick' };
   if (market === 'US' || market === 'CRYPTO_SPOT') return { fired: false, reason: 'unsupported-desk' };
   if (market === 'INDIA' && cfg.desks?.india === false) return { fired: false, reason: 'india-desk-off' };
   if (market === 'CRYPTO' && cfg.desks?.crypto === false) return { fired: false, reason: 'crypto-desk-off' };
@@ -157,14 +158,14 @@ export async function evaluateSniperTick({ symbol, market, ltp, now = _now(), bo
       continue;
     }
     for (const row of _rowsOfBoard(b)) {
-      if (!row?.ok || row.stale) continue;
+      if (!row?.ok || unstable(row)) continue;
       const rSym = normalizeLinkSymbol(row.symbol, row.market || bMkt);
       if (rSym !== sym) continue;
       const side = String(row.side || '').toUpperCase();
       if (side !== 'LONG' && side !== 'SHORT') continue;
       if (row.directionVerified !== true) continue;
       const aiScore = Number(row.superScore ?? 0);
-      if (aiScore < minScore) continue;
+      if (!Number.isFinite(aiScore) || aiScore < minScore) continue;
       if (row.autoEligible !== true && !(cfg.leanEntryLane !== false && aiScore >= minScore && row.triggerFired === true)) {
         continue;
       }
@@ -182,10 +183,18 @@ export async function evaluateSniperTick({ symbol, market, ltp, now = _now(), bo
       candidates.push({ row, board: b, aiScore, entry, sl, t1, t2: Number(plan.t2) || null, side, market: bMkt || 'CRYPTO', mode: row.mode || b.mode || cfg.mode });
     }
   }
+  for (const dir of ['LONG', 'SHORT']) {
+    if (!candidates.some(c => c.side === dir)) _cancelPending(_key(sym, dir));
+  }
   if (candidates.length === 0) return { fired: false, reason: 'no-candidate' };
 
   const pick = candidates.sort((a, b) => b.aiScore - a.aiScore)[0];
   const k = _key(sym, pick.side);
+  _cancelPending(_key(sym, pick.side === 'LONG' ? 'SHORT' : 'LONG'));
+  const signature = [cfg.executionMode, pick.market, pick.mode, pick.entry, pick.sl, pick.t1].join('|');
+  if (_pending.get(k)?.signature !== signature) _cancelPending(k);
+  const invalid = entryBlock(pick.side, pick.entry, pick.sl, pick.t1, ltp, true);
+  if (invalid) { _cancelPending(k); return { fired: false, reason: invalid }; }
   const last = _lastTickAt.get(k) || 0;
   if (now - last < SNIPER_TICK_COOLDOWN_MS) return { fired: false, reason: 'tick-cooldown' };
   _lastTickAt.set(k, now);
@@ -221,7 +230,7 @@ export async function evaluateSniperTick({ symbol, market, ltp, now = _now(), bo
     const timer = setTimeout(() => _cancelPending(k), SNIPER_PENDING_TTL_MS);
     if (timer.unref) timer.unref();
     _pending.set(k, {
-      at: now, retestLevel: restingLevel, ttlTimer: timer,
+      signature, at: now, retestLevel: restingLevel, ttlTimer: timer,
       side: pick.side, market: pick.market, mode: pick.mode,
     });
     return { fired: false, reason: 'pending-limit-armed', retestLevel: restingLevel };
@@ -237,6 +246,8 @@ export async function evaluateSniperTick({ symbol, market, ltp, now = _now(), bo
     fireKind = 'LIMIT-FILL';
   }
 
+  const blocked = entryBlock(pick.side, pick.entry, pick.sl, pick.t1, ltp);
+  if (blocked) return { fired: false, reason: blocked };
   _lastFiredAt.set(k, now);
   _firedCount += 1;
   recordSniperEvent('sniper-trigger', `🎯 SNIPER ${fireKind} ${sym} ${pick.side} @ ${ltp} (score ${pick.aiScore} · ${pick.mode})`);

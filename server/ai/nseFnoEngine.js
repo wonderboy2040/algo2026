@@ -1,3 +1,4 @@
+import { optionBlock } from './executionPrecision.js';
 // ============================================================
 // server/ai/nseFnoEngine.js — v21.53 ANGEL ONE NSE F&O ENGINE
 // ------------------------------------------------------------
@@ -684,6 +685,13 @@ async function _openPaperOption(candidate, liveLtp, lots, sourceLabel) {
   } catch { /* non-fatal */ }
 
   const lv = recomputeLevelsFromLtp(liveLtp, candidate.entry, candidate.stopLoss, candidate.target);
+  if (sourceLabel !== 'nse-fno-paper') {
+    const blocked = optionBlock(candidate, liveLtp);
+    if (blocked) return { ok: false, error: `Sniper: ${blocked}` };
+    const latest = loadNseFnoConfig();
+    if (loadConfig().killSwitch || !latest.enabled || latest.mode !== 'paper' ||
+        (!candidate.liveChain && !latest.allowPaperOnModelChain)) return { ok: false, error: 'Paper entry disabled' };
+  }
   const tSym = resolved?.tradingSymbol || candidate.tradingSymbol || null;
   const res = openPaperTrade({
     symbol: `${candidate.symbol}${Math.round(candidate.strike)}${candidate.type}`,
@@ -720,7 +728,7 @@ async function _openPaperOption(candidate, liveLtp, lots, sourceLabel) {
   return { ...res, levels: lv };
 }
 
-async function _openLiveOption(candidate, lots, cfg, state) {
+async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
   const globalCfg = loadConfig();
   if (globalCfg.killSwitch) return { ok: false, error: 'Global Kill Switch is ON' };
   if (!angelConnected()) return { ok: false, error: 'Angel One SmartAPI not connected' };
@@ -738,7 +746,9 @@ async function _openLiveOption(candidate, lots, cfg, state) {
   if (q?.qualityRejected) {
     return { ok: false, error: q.error };
   }
-  const liveLtp = Number(q?.ltp) || (candidate.liveChain ? Number(candidate.ltp) : 0);
+  const liveLtp = Number(q?.ltp);
+  const blocked = optionBlock(candidate, liveLtp);
+  if (blocked) return { ok: false, error: `Sniper: ${blocked}` };
   if (!(liveLtp > 0)) {
     return { ok: false, error: `Live option LTP unavailable for ${candidate.name}` };
   }
@@ -789,6 +799,17 @@ async function _openLiveOption(candidate, lots, cfg, state) {
 
   const lv = recomputeLevelsFromLtp(liveLtp, candidate.entry, candidate.stopLoss, candidate.target);
 
+  if (loadConfig().killSwitch) return { ok: false, error: 'Kill switch active' };
+  if (automatic) {
+    const latest = loadNseFnoConfig();
+    if (!latest.enabled || latest.mode !== 'live' || !latest.liveArmedAt ||
+        latest.liveArmedAt !== cfg.liveArmedAt || !latest.underlyings?.[candidate.symbol] ||
+        state.liveEntriesToday >= latest.dailyMaxTrades || lots > latest.lotsPerTrade ||
+        notional > latest.maxOrderNotionalINR || !candidate.liveEligibleNow ||
+        !isEntryWindowOpen(dte).ok || !freshEntriesAllowedFor('INDIA', { isOption: true, isExpiryDay: dte === 0 })) {
+      return { ok: false, error: 'Auto entry blocked by current session or risk settings' };
+    }
+  }
   let entryResp;
   try {
     entryResp = await angelPlaceFnoOrder({
@@ -1076,6 +1097,7 @@ function _computeFnoGuardContext({
     perLotPnlINR,
     feeFloor,
     boardFlipped,
+    choppy: tf?.isChop === true,
     flipCandidate,
     ageMs: openedAt ? Math.max(0, Date.now() - Number(openedAt)) : 0,
     volClass: dteNow === 0 ? 'HIGH' : 'NORMAL',
@@ -1104,6 +1126,7 @@ function _evaluateFnoExitAndTrail({ cfg, ctx, posLike, ltp, istMin, dteNow }) {
   } else if (
     cfg.ucFlipReverse !== false &&
     ctx.flipCandidate &&
+    !ctx.choppy &&
     (ctx.flipCandidate.fusedScore ?? 0) >= minFlipScore &&
     ctx.boardFlipped &&
     ctx.ageMs >= 60_000 &&
@@ -1123,7 +1146,7 @@ function _evaluateFnoExitAndTrail({ cfg, ctx, posLike, ltp, istMin, dteNow }) {
       contraReason: ctx.boardFlipped ? 'Index Market-Lab & VWAP flipped' : null,
       boardFlipped: ctx.boardFlipped,
       adverseThresholdR: -0.35,
-      neverGreenThresholdR: -0.22,
+      neverGreenThresholdR: ctx.flipCandidate ? -0.22 : null,
     });
     if (apxVerdict.shouldExit && ctx.ageMs >= 45_000) {
       exitReason = `APX Guard cut (${apxVerdict.reason} @ ${apxVerdict.currentR}R)`;
@@ -1145,6 +1168,8 @@ function _evaluateFnoExitAndTrail({ cfg, ctx, posLike, ltp, istMin, dteNow }) {
       feeFloor: ctx.feeFloor,
       volClass: ctx.volClass,
       momentumState: 'STEADY',
+      tickTrendAdverse: ctx.boardFlipped,
+      recoverFeeFloor: true,
       minArmR: 0.35,
       openedAt: posLike.openedAt,
       minAgeMs: 25_000,
@@ -1520,8 +1545,20 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
 
     for (const fl of pendingFlips) {
       _flipCooldown.set(fl.underlying, Date.now());
+      const fresh = loadNseFnoConfig();
+      const c = fl.candidate;
+      const live = fl.mode === 'live';
+      const used = live ? state.liveEntriesToday : state.paperEntriesToday;
+      if (!fresh.enabled || fresh.mode !== fl.mode || !fresh.ucFlipReverse || loadConfig().killSwitch ||
+          !fresh.underlyings?.[c.symbol] || used >= fresh.dailyMaxTrades || c.fusedScore < fresh.minAiScore ||
+          !(live ? c.liveEligibleNow : c.paperEligibleNow) || !isEntryWindowOpen(c.dte).ok ||
+          !freshEntriesAllowedFor('INDIA', { isOption: true, isExpiryDay: c.dte === 0 })) {
+        pushEvent(state, { kind: 'FLIP_SKIP', symbol: c.symbol, reason: 'Protective exit only: reverse gate closed' });
+        continue;
+      }
+      fl.lots = Math.min(fl.lots, fresh.lotsPerTrade);
       if (fl.mode === 'live') {
-        const revRes = await _openLiveOption(fl.candidate, fl.lots, cfg, state).catch(() => null);
+        const revRes = await _openLiveOption(fl.candidate, fl.lots, cfg, state, true).catch(() => null);
         if (revRes?.ok) {
           state.autoTradesToday += 1;
           dirty = true;
@@ -1686,9 +1723,9 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       } else {
         if (cfg.requireStrongBoard && !c.strongBoardQualified) return false;
         if (!cfg.allowPaperOnModelChain && !c.liveChain) return false;
-        if (!c.paperEligibleNow && (c.fusedScore || 0) < minScore) return false;
+        if (!c.paperEligibleNow) return false;
       }
-      if ((c.fusedScore || 0) < minScore) return false;
+      if (!Number.isFinite(Number(c.fusedScore)) || (c.fusedScore || 0) < minScore) return false;
       const win = isEntryWindowOpen(c.dte);
       if (!win.ok) return false;
       if (!freshEntriesAllowedFor('INDIA', { isOption: true, isExpiryDay: c.dte === 0 })) return false;
@@ -1717,7 +1754,7 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
     }
 
     if (cfg.mode === 'live') {
-      const liveRes = await _openLiveOption(pick, cfg.lotsPerTrade, cfg, state);
+      const liveRes = await _openLiveOption(pick, cfg.lotsPerTrade, cfg, state, true);
       if (!liveRes.ok) {
         state.lastDecision = { at: Date.now(), action: 'SKIP_LIVE', contract: pick.name, reason: liveRes.error };
         saveNseFnoState(state);
