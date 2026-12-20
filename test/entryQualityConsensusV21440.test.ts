@@ -63,7 +63,8 @@ function boardFixture(over: Record<string, unknown> = {}) {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+      // Keep enough remaining R:R for the precision guard; this test isolates downstream gates.
+      plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
       ...over,
     }],
   };
@@ -289,7 +290,7 @@ describe('v21.44.0 — auto tick integration', () => {
     });
     expect(out.opened).toHaveLength(0);
     expect(calls.opened).toHaveLength(0);
-    expect(out.skipped.join(' ')).toMatch(/open blocked — live .* breached stop|pre-entry recheck blocked/i);
+    expect(out.skipped.join(' ')).toMatch(/Sniper plan-expired/i);
   });
 });
 

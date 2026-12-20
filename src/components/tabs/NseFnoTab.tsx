@@ -24,6 +24,7 @@ import {
   playStrongSignalChime,
   unlockAudioContext,
 } from '../../utils/soundAlert';
+import { CandleChart } from '../aitrading/CandleChart';
 import { AngelOnePanel } from '../aitrading/AngelOnePanel';
 import { PaperTradePanel } from '../intraday/PaperTradePanel';
 import type { LiveQuote } from '../intraday/types';
@@ -555,6 +556,7 @@ export function NseFnoTab() {
   const [board, setBoard] = useState<NseFnoBoardPayload | null>(null);
   const [status, setStatus] = useState<NseFnoAutoStatus | null>(null);
   const [angelStatus, setAngelStatus] = useState<AngelOneStatus | null>(null);
+  const [chartIndex, setChartIndex] = useState('NIFTY');
   const [liveTicks, setLiveTicks] = useState<Record<string, LiveTickEntry>>({});
   const [sseConnected, setSseConnected] = useState(false);
   const sseConnectedRef = useRef(false);
@@ -1607,6 +1609,18 @@ export function NseFnoTab() {
         {board?.indices?.NIFTY && <IndexStructureCard idx={board.indices.NIFTY} liveSpotTick={liveTicks.NIFTY || null} />}
         {board?.indices?.SENSEX && <IndexStructureCard idx={board.indices.SENSEX} liveSpotTick={liveTicks.SENSEX || null} />}
       </div>
+
+      <section className="space-y-2">
+        <div className="flex items-center gap-2 text-xs font-bold">
+          <span className="text-slate-300 mr-2">Index spot · not option premium</span>
+          {['NIFTY','SENSEX'].map(sym => <button key={sym} aria-pressed={chartIndex === sym}
+            className={`rounded-lg px-3 py-1.5 ${chartIndex === sym ? 'bg-cyan-400/15 text-cyan-300' : 'bg-slate-800 text-slate-400'}`}
+            onClick={() => setChartIndex(sym)}>{sym}</button>)}
+        </div>
+        <CandleChart key={chartIndex} symbol={chartIndex} market="INDIA" indexSpot defaultTf="5m"
+          ltp={board?.sessionOpen ? liveTicks[chartIndex]?.ltp : null}
+          tickAt={liveTicks[chartIndex]?.clientReceivedAt} />
+      </section>
 
       {/* STRONG TRADE BOARD */}
       <div className="space-y-3">

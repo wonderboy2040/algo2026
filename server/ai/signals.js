@@ -293,7 +293,7 @@ const YF_TICKER = {
   NIFTY: '^NSEI', BANKNIFTY: '^NSEBANK', FINNIFTY: 'NIFTY_FIN_SERVICE.NS',
   SENSEX: '^BSESN', INDIAVIX: '^INDIAVIX', BTC: 'BTC-USD',
 };
-async function fetchYahooCandles(key, range = '3mo', interval = '1d') {
+export async function fetchYahooCandles(key, range = '3mo', interval = '1d') {
   const t = YF_TICKER[key];
   if (!t) return null;
   try {

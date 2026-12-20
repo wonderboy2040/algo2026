@@ -212,7 +212,7 @@ describe('v20.7.9 [W1-W8] wiring source-contracts', () => {
 
   it('CoinDCX deep modal chart overlays the LIVE ltp (not the frozen snapshot)', () => {
     const s = cx();
-    expect(s).toMatch(/ltp=\{liveFor\(deep\.signal\.market, deep\.signal\.symbol\)\?\.price \?\? deep\.signal\.ltp\}/);
+    expect(s).toContain('ltp={liveFor(deep.signal.market, deep.signal.symbol)?.price} scalePrice={deep.signal.ltp}');
   });
 
   it('DeepModalState carries pinned + pinnedAt (the state contract)', () => {

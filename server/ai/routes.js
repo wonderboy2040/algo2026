@@ -128,7 +128,7 @@ import {
   optionsAutoTick, optionsAutoStatus, setOptionsAutoEnabled,
 } from './optionsAutoEntry.js';
 // v21.52: NSE F&O Weekly Expiry Strong Trade Board + Auto Live/Paper engine
-import { buildNseFnoBoard } from './nseFnoBoard.js';
+import { buildNseFnoBoard, indexSpotChart } from './nseFnoBoard.js';
 import {
   nseFnoStatus,
   toggleNseFnoAuto,
@@ -766,7 +766,9 @@ export function registerAITradingRoutes(app, deps) {
       const tf = String(req.query.tf || '15m').toLowerCase();
       const ltp = Number(req.query.ltp);
       const bars = parseInt(req.query.bars, 10) || 96;
-      const out = await chartCandles(symbol, market, tf, { ltp: Number.isFinite(ltp) ? ltp : undefined, bars });
+      const out = req.query.indexSpot === '1' && market === 'INDIA'
+        ? await indexSpotChart(symbol, tf)
+        : await chartCandles(symbol, market, tf, { ltp: Number.isFinite(ltp) ? ltp : undefined, bars });
       res.set('Cache-Control', 'no-cache');
       res.json(out);
     } catch (e) {

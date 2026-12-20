@@ -319,6 +319,11 @@ async function _metalsCandlesFor(base, tf) {
   return null;
 }
 
+export function chartBaseSymbol(symbol) {
+  const raw = String(symbol || '').toUpperCase().replace(/^FUT_/, '').replace(/^B-/, '');
+  return raw.replace(/^(.+?)_?USDT$/, '$1');
+}
+
 async function _candlesFor(symbol, market, tf) {
   try {
     const base = String(symbol || '').toUpperCase().replace(/^(FUT_|GLOB_)/, '');
@@ -336,7 +341,7 @@ async function _candlesFor(symbol, market, tf) {
       // Accept both bare base (BTC) and full pair (B-BTC_USDT).
       // Strip existing B- prefix / _USDT suffix before re-prefixing so
       // a caller that already passed the full pair does not double up.
-      const baseClean = String(base || '').replace(/^B-/, '').replace(/_USDT$/i, '');
+      const baseClean = chartBaseSymbol(base);
       const fc = await fetchFuturesCandles(futuresPairFor(baseClean), FUT_TF_RES[tf] || '15', 240).catch(() => null);
       if (Array.isArray(fc) && fc.length >= 30 && isValidFuturesTfSeries(fc, tf)) {
         return cxFutOverlayCandles(baseClean, tf, fc);
@@ -912,7 +917,7 @@ export async function chartCandles(symbol, market, tf, opts = {}) {
     if (mkt === 'GLOBALFUTURES') {
       base = cxGlobOverlayCandles(sym, t, base);
     } else if (mkt === 'FUTURES' || mkt === 'CRYPTO' || mkt === 'METALS') {
-      const refreshed = cxFutOverlayCandles(sym, t, base);
+      const refreshed = cxFutOverlayCandles(mkt === 'METALS' ? sym : chartBaseSymbol(sym), t, base);
       if (Array.isArray(refreshed) && refreshed.length > 0) base = refreshed;
     }
   }

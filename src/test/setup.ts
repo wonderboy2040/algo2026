@@ -49,11 +49,9 @@ _installStorageShim('sessionStorage');
 // (the 28 that already set their own) keep winning — they set the env
 // before THEY import the store.
 // ============================================================
-if (!process.env.SMARTAI_DATA_DIR) {
-  try {
-    process.env.SMARTAI_DATA_DIR = mkdtempSync(path.join(os.tmpdir(), 'smartai-test-data-'));
-  } catch { /* best-effort: fall back to default resolution */ }
-}
+// Always isolate tests from inherited server data paths.
+const isolatedStore = mkdtempSync(path.join(os.tmpdir(), 'smartai-test-data-'));
+process.env.SMARTAI_DATA_DIR = isolatedStore;
 
 // ============================================================
 // v21.24.0 TEST-INFRA HYGIENE (MTF AUTO): mtfAutoLink ka apna
@@ -64,11 +62,8 @@ if (!process.env.SMARTAI_DATA_DIR) {
 // ke liye hermetic default; per-file overrides (jo apna env set karte
 // hain) pehle ki tarah jeet-te hain.
 // ============================================================
-if (!process.env.MTF_AUTO_DATA_DIR) {
-  try {
-    process.env.MTF_AUTO_DATA_DIR = mkdtempSync(path.join(os.tmpdir(), 'smartai-test-mtf-'));
-  } catch { /* best-effort: fall back to default resolution */ }
-}
+const isolatedMtf = mkdtempSync(path.join(os.tmpdir(), 'smartai-test-mtf-'));
+process.env.MTF_AUTO_DATA_DIR = isolatedMtf;
 
 // ============================================================
 // v21.11 TEST-STABILITY PIN: Superintelligence accuracy suite ab
@@ -111,27 +106,18 @@ process.env.AI_ENABLE_META_ENSEMBLE ??= 'false';
 process.env.AI_DISABLE_PERP_INTEL ??= 'true';
 
 // ============================================================
-// v21.11 TEST-LEAK CLEANUP (permanent) — 34 suites app/ root me
-// `.test-data-*` dirs chhod jaati thi (user ke box pe 15 dirs / 260KB
-// junk jam gaya tha). vitest 4 me globalTeardown option nahi hai, isliye
-// setup-file ka afterAll use hota hai — har test FILE ke baad LIFO me
-// chalta hai (file ke apne afterAll pehle, ye cleanup sabse aakhri me).
-// fileParallelism:false hai — koi concurrent file apna dir use nahi kar
-// raha hota cleanup ke waqt.
-// v21.12 FIX: `path` duplicate-import + `afterAll` bina-import (v21.11
-// leak-cleanup block ke saath aaya, typecheck us waqt re-run nahi hua).
-// ============================================================
-import { readdirSync, rmSync } from 'node:fs';
+// Only remove this suite's own fixtures. A cwd-wide sweep races concurrent suites.
+import { rmSync } from 'node:fs';
 import { afterAll } from 'vitest';
 
 afterAll(() => {
-  try {
-    for (const name of readdirSync(process.cwd())) {
-      if (name.startsWith('.test-data-')) {
-        try {
-          rmSync(path.join(process.cwd(), name), { recursive: true, force: true });
-        } catch { /* never fail the suite on cleanup */ }
-      }
+  const owned = new Set([isolatedStore, isolatedMtf]);
+  for (const dir of [process.env.SMARTAI_DATA_DIR, process.env.MTF_AUTO_DATA_DIR]) {
+    if (dir && path.dirname(path.resolve(dir)) === process.cwd() && path.basename(dir).startsWith('.test-data-')) {
+      owned.add(path.resolve(dir));
     }
-  } catch { /* cwd unreadable — skip */ }
+  }
+  for (const dir of owned) {
+    try { rmSync(dir, {recursive:true, force:true}); } catch { /* locked by OS */ }
+  }
 });

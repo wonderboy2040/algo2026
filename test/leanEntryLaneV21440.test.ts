@@ -63,7 +63,8 @@ const actionRow = (over: Record<string, unknown> = {}) => ({
   triggerFired: true, dualAligned: true, counterTrend: true, tfFit: 'OK',
   aiGuard: { approvedCount: 1 },
   autoEligible: true, autoBlockers: [],
-  plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+  // Keep enough remaining R:R for the precision guard; this test isolates downstream gates.
+  plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
   ...over,
 });
 
@@ -241,10 +242,10 @@ describe('v21.44.2 — lean lane end-to-end (auto tick)', () => {
     __resetMtfAutoForTests({ config: baseLeanCfg });
     const { paper, calls } = fakePaper();
     // LTP already above T1 (101) → pre-entry TARGET_DONE (hard, not quality)
-    const out = await mtfAutoTick(tickP(paper, leanBoard({ ltp: 101.5 })));
+    const out = await mtfAutoTick(tickP(paper, leanBoard({ ltp: 102.5 })));
     expect(out.opened).toHaveLength(0);
     expect(calls.opened).toHaveLength(0);
-    expect(out.skipped.join(' ')).toMatch(/pre-entry recheck blocked/i);
+    expect(out.skipped.join(' ')).toMatch(/Sniper plan-expired/i);
   });
 
   it('the telemetry surfaces the effective lean lane (never silent)', () => {

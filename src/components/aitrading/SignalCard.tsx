@@ -1639,7 +1639,7 @@ export const SignalCard = memo(function SignalCard({ signal, busy, onExecute, on
           </button>
           {chartOpen && (
             <div className="mt-1.5">
-              <CandleChart symbol={signal.symbol} market={signal.market} ltp={(liveLtp != null && liveLtp > 0 ? liveLtp : signal.ltp)} plan={plan} compact side={signal.side} />
+              <CandleChart symbol={signal.symbol} market={signal.market} ltp={liveLtp} scalePrice={signal.ltp} plan={plan} compact side={signal.side} />
             </div>
           )}
         </div>

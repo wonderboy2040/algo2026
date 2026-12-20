@@ -1,0 +1,1289 @@
+{
+  "total": 5601,
+  "files": [
+    {
+      "name": "test/adaptAISignal.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/adaptiveTargetsV21330.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/agent.test.ts",
+      "tests": 47
+    },
+    {
+      "name": "test/agentMemory.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/aiEnsemble.test.ts",
+      "tests": 54
+    },
+    {
+      "name": "test/aiFast.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/aiOrders.test.ts",
+      "tests": 35
+    },
+    {
+      "name": "test/aiProviders.test.ts",
+      "tests": 11
+    },
+    {
+      "name": "test/aiSecrets.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/apiError.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/askAiResilience.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/autoTradeSuperAgent.test.ts",
+      "tests": 11
+    },
+    {
+      "name": "test/backtest.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/bandwidthTelemetry.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/blackScholes.test.ts",
+      "tests": 18
+    },
+    {
+      "name": "test/boardFreshness.test.tsx",
+      "tests": 12
+    },
+    {
+      "name": "test/boardResilience.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/botlabAiDeciders.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/botlabBotRuntime.test.ts",
+      "tests": 34
+    },
+    {
+      "name": "test/botlabDualArms.test.ts",
+      "tests": 15
+    },
+    {
+      "name": "test/botlabEngine.test.ts",
+      "tests": 18
+    },
+    {
+      "name": "test/botlabJev.test.ts",
+      "tests": 25
+    },
+    {
+      "name": "test/browserAgentCdp.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/browserOrderForm.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/bseOptionChain.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/bybitFutWsV21542.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/candleLiveTick.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/championChallengerV21330.test.ts",
+      "tests": 26
+    },
+    {
+      "name": "test/circuitLimitGuard.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/clearClosedPositions.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/coindcx.test.ts",
+      "tests": 27
+    },
+    {
+      "name": "test/coindcxGet.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/coindcxIpBindingV21291.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/consensus.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/council.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/councilDebate.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/cryptoAgent.test.ts",
+      "tests": 27
+    },
+    {
+      "name": "test/cryptoAutoAuditAndMcp.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/cryptoBoardFallback.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/cryptoCounterTape.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/cryptoPricesFilter.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/cryptoTickerChain.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/cryptoTrendUpgrade.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/cxLiveNeverStop.test.tsx",
+      "tests": 7
+    },
+    {
+      "name": "test/cxRealtimeV21440.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/cxRtStream.test.ts",
+      "tests": 37
+    },
+    {
+      "name": "test/cxSocketIo.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/cxSpotWs.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/cxWsCandles.test.ts",
+      "tests": 32
+    },
+    {
+      "name": "test/dataDirIsolation2127.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/deepRecheckV1013.server.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/directionCert212311.test.ts",
+      "tests": 38
+    },
+    {
+      "name": "test/directionCertificate.test.ts",
+      "tests": 30
+    },
+    {
+      "name": "test/directionCertV2125.test.ts",
+      "tests": 28
+    },
+    {
+      "name": "test/directionConflict.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/directionGateReadiness.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/directionIntegrity.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/directionInvariantsV21330.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/directionLock.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/directionLockRelease.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/directionProof.test.ts",
+      "tests": 20
+    },
+    {
+      "name": "test/directionReport.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/durable.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/eliteAutoFireV2126.test.ts",
+      "tests": 18
+    },
+    {
+      "name": "test/engineChain.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/engineChainUnify.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/engineFixesV21570.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/engineV4.test.ts",
+      "tests": 32
+    },
+    {
+      "name": "test/entryGates.test.ts",
+      "tests": 24
+    },
+    {
+      "name": "test/entryQualityConsensusV21440.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/entryQualityV21330.test.ts",
+      "tests": 24
+    },
+    {
+      "name": "test/entryQuoteFreshnessV21410.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/eventGuard.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/eventLoopPerfHotfix.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/execFixes.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/execPort.test.ts",
+      "tests": 33
+    },
+    {
+      "name": "test/executionPrecision.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/exitConfigHonestyV21540.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/exitPolicyV3V21280.test.ts",
+      "tests": 20
+    },
+    {
+      "name": "test/expertPicks.test.ts",
+      "tests": 18
+    },
+    {
+      "name": "test/expertPicksResilience.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/featureVectorV21330.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/finnhubQuote.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/freellmapiJsonCacheV21410.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/freellmapiJsonMode.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/futures.test.ts",
+      "tests": 56
+    },
+    {
+      "name": "test/futuresResilience.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/gateConsolidationV21400.test.ts",
+      "tests": 15
+    },
+    {
+      "name": "test/globalFutures.test.ts",
+      "tests": 26
+    },
+    {
+      "name": "test/globalFuturesFinnhubFallback.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/globalFuturesRt.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/globalInstruments.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/globalRisk.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/growwApi.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/growwQuote.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/healthMonitor.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/indiaAgent.test.ts",
+      "tests": 37
+    },
+    {
+      "name": "test/indiaBoardTiered.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/indiaOrders.test.ts",
+      "tests": 27
+    },
+    {
+      "name": "test/indiaUniverse.test.ts",
+      "tests": 27
+    },
+    {
+      "name": "test/indicatorsV2.test.ts",
+      "tests": 31
+    },
+    {
+      "name": "test/indicatorsV21280.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/indmoneyMcp.test.ts",
+      "tests": 53
+    },
+    {
+      "name": "test/instrumentCase2126.test.ts",
+      "tests": 2
+    },
+    {
+      "name": "test/intradayCrypto.test.ts",
+      "tests": 15
+    },
+    {
+      "name": "test/intradayMtfConfluence.test.ts",
+      "tests": 24
+    },
+    {
+      "name": "test/intradayTapeAlignment.test.ts",
+      "tests": 18
+    },
+    {
+      "name": "test/intradayTvChunking.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/kellySizing.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/lateEntrySupplyV21530.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/launcherAutoBuild.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/leanEntryLaneV21440.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/leverage.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/liquidityCascadeV21440.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/liveArmReadinessV21300.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/liveMomentum.test.ts",
+      "tests": 4
+    },
+    {
+      "name": "test/liveRecheck212310.test.ts",
+      "tests": 48
+    },
+    {
+      "name": "test/liveSourceBadge.test.tsx",
+      "tests": 15
+    },
+    {
+      "name": "test/liveTp1PartialV21280.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/llmChainEnv.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/llmScanBudget2127.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/llmSentinel.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/llmValidator.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/luxalgoQuantV21550.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/luxalgoUpgradePart1And2.test.ts",
+      "tests": 4
+    },
+    {
+      "name": "test/mandateFreeze.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/manualLaneParityV21390.test.ts",
+      "tests": 23
+    },
+    {
+      "name": "test/manualReversal.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/manualTrades.test.ts",
+      "tests": 67
+    },
+    {
+      "name": "test/manualTradeSubHold.test.ts",
+      "tests": 11
+    },
+    {
+      "name": "test/marketChartAudit.test.tsx",
+      "tests": 8
+    },
+    {
+      "name": "test/marketIntel.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/mcpAgents.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/mcpAudit.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/mesh.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/metaEnsemble.test.ts",
+      "tests": 11
+    },
+    {
+      "name": "test/metaModelV21330.test.ts",
+      "tests": 27
+    },
+    {
+      "name": "test/monitorTelemetryV21280.test.ts",
+      "tests": 27
+    },
+    {
+      "name": "test/movers.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/mtf6.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/mtfAB.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/mtfAutoApiHonesty.test.ts",
+      "tests": 4
+    },
+    {
+      "name": "test/mtfAutoEntry.test.ts",
+      "tests": 18
+    },
+    {
+      "name": "test/mtfAutoLink.test.ts",
+      "tests": 54
+    },
+    {
+      "name": "test/mtfAutoPhase0.test.ts",
+      "tests": 28
+    },
+    {
+      "name": "test/mtfAutoReanchor.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/mtfAutoTestIsolation.test.ts",
+      "tests": 2
+    },
+    {
+      "name": "test/mtfBoard.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/mtfBoardAiLane.test.ts",
+      "tests": 11
+    },
+    {
+      "name": "test/mtfClosedBarV21280.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/mtfDeepFuseV21366.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/mtfDeepWarmV21367.test.ts",
+      "tests": 2
+    },
+    {
+      "name": "test/mtfDirectionParity2126.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/mtfDualBoard.test.ts",
+      "tests": 43
+    },
+    {
+      "name": "test/mtfEntryTimingV21300.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/mtfRegimeV21300.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/mtfRowLedgerPersistence.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/mtfScorecardV21280.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/mtfSuperIntel.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/mtfUsdtDomain.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/mtfVoteV2.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/nearMissAutoTrade.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/nseFnoBoardAndEngine.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/nseFnoProGuardsAndProfitBook.test.ts",
+      "tests": 4
+    },
+    {
+      "name": "test/openMausBotBridge.test.ts",
+      "tests": 2
+    },
+    {
+      "name": "test/optionPaperTrade.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/optionsAiConfirm.test.ts",
+      "tests": 15
+    },
+    {
+      "name": "test/optionsAutoEntry.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/optionsDeskIntel.test.ts",
+      "tests": 15
+    },
+    {
+      "name": "test/optionSignalCards.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/optionsScan.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/optionsUpgradeV21460.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/optionsWinRate.test.ts",
+      "tests": 11
+    },
+    {
+      "name": "test/orderFlowDepth.test.ts",
+      "tests": 27
+    },
+    {
+      "name": "test/orderHygieneR1.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/paperDeskCryptoInrAndRtV21560.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/paperHistory.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/patientEntry.test.ts",
+      "tests": 18
+    },
+    {
+      "name": "test/perpIntel.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/perpIntelS4V21300.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/phase2.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/pinAuth.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/portfolioNarrative.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/portfolioSync.test.ts",
+      "tests": 44
+    },
+    {
+      "name": "test/portSafeReduce.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/positionConviction.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/positionManager.test.ts",
+      "tests": 11
+    },
+    {
+      "name": "test/positionManagerV21340.test.ts",
+      "tests": 24
+    },
+    {
+      "name": "test/positionsStream.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/preEntryGateV21380.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/preTp1NoLossTrailV21310.test.ts",
+      "tests": 26
+    },
+    {
+      "name": "test/preTradeGatesV21363.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/proExitPolicy21261.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/profitTrailUpgrade21236.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/proTraderAuto.test.ts",
+      "tests": 25
+    },
+    {
+      "name": "test/protraderDirectionLock.test.ts",
+      "tests": 2
+    },
+    {
+      "name": "test/quotaResetV21541.test.ts",
+      "tests": 2
+    },
+    {
+      "name": "test/ramGovernor.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/realtimeWsStreams.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/recheck212315.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/reconciler.test.ts",
+      "tests": 23
+    },
+    {
+      "name": "test/regimeReweight.test.ts",
+      "tests": 26
+    },
+    {
+      "name": "test/reversalEngine.test.ts",
+      "tests": 26
+    },
+    {
+      "name": "test/riskAnalytics.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/riskArmR2V21290.test.ts",
+      "tests": 18
+    },
+    {
+      "name": "test/routeMount.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/routeStrategyV21365.test.ts",
+      "tests": 15
+    },
+    {
+      "name": "test/runtimeFreezeAndMcpFixes.test.ts",
+      "tests": 4
+    },
+    {
+      "name": "test/safeReduceV21280.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/sectors.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/selfHealGuard.test.ts",
+      "tests": 31
+    },
+    {
+      "name": "test/settings.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/signalCardCurrency.test.tsx",
+      "tests": 6
+    },
+    {
+      "name": "test/signalDirectionInversion.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/signalFamiliesV21330.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/signalFidelityV21370.test.ts",
+      "tests": 28
+    },
+    {
+      "name": "test/signalLifecycleV21330.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/signalRecheck.test.ts",
+      "tests": 31
+    },
+    {
+      "name": "test/signalTrust.test.ts",
+      "tests": 44
+    },
+    {
+      "name": "test/signalVerifier.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/siteAgents.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/siteRecheck212312.test.ts",
+      "tests": 56
+    },
+    {
+      "name": "test/siteRecheck212313.test.ts",
+      "tests": 28
+    },
+    {
+      "name": "test/sizing.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/slReadBackV21280.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/smartMoneyUpgradesV21450.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/smartSlTrailV21530.test.ts",
+      "tests": 27
+    },
+    {
+      "name": "test/smartTrail21240.test.ts",
+      "tests": 23
+    },
+    {
+      "name": "test/sseCapLocalAuth.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/stabilityHangFix.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/staleGates.test.tsx",
+      "tests": 14
+    },
+    {
+      "name": "test/stockOptionsCtx.test.ts",
+      "tests": 3
+    },
+    {
+      "name": "test/strategiesClassic.test.ts",
+      "tests": 23
+    },
+    {
+      "name": "test/strategyGuard.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/strategyLab.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/streamFeeds.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/streamWatchSetPriority.test.ts",
+      "tests": 4
+    },
+    {
+      "name": "test/superIntel.test.ts",
+      "tests": 23
+    },
+    {
+      "name": "test/superIntelFallback.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/superintelProfitabilityV21520.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/superUpgrade7Points.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/supervisorGuard.test.ts",
+      "tests": 54
+    },
+    {
+      "name": "test/tapetideMcp.test.ts",
+      "tests": 23
+    },
+    {
+      "name": "test/telegramPush.test.ts",
+      "tests": 36
+    },
+    {
+      "name": "test/telegramWebhook.test.ts",
+      "tests": 34
+    },
+    {
+      "name": "test/tickBatcher.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/tickGateV21440.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/topFive.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/topFiveQuorumEnv.test.ts",
+      "tests": 2
+    },
+    {
+      "name": "test/tp1FallbackV21290.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/tradeApproval.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/tradeGuardsR3R11V21290.test.ts",
+      "tests": 31
+    },
+    {
+      "name": "test/tradePlanner.test.ts",
+      "tests": 24
+    },
+    {
+      "name": "test/tradingCosts.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/trailing.test.ts",
+      "tests": 10
+    },
+    {
+      "name": "test/ucFlipReverse21238.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/ultrafastVerifier.test.ts",
+      "tests": 23
+    },
+    {
+      "name": "test/useBotsParse.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/v101AgentAccuracy.test.ts",
+      "tests": 24
+    },
+    {
+      "name": "test/v114FullRecheck.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/v115ExecFallback.test.ts",
+      "tests": 11
+    },
+    {
+      "name": "test/v115ManualTrackerResilience.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/v116MeshModels.test.ts",
+      "tests": 33
+    },
+    {
+      "name": "test/v118FullCommittee.test.ts",
+      "tests": 20
+    },
+    {
+      "name": "test/v121AutoTradeFix.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/v1810UltraFast.test.ts",
+      "tests": 15
+    },
+    {
+      "name": "test/v1864EngineAudit.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/v1864FreshnessAudit.test.ts",
+      "tests": 15
+    },
+    {
+      "name": "test/v1864UiAudit.test.tsx",
+      "tests": 6
+    },
+    {
+      "name": "test/v189IndiaClock.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/v189IntradayGuard.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/v189ProTraderRecheck.test.ts",
+      "tests": 15
+    },
+    {
+      "name": "test/v2010LiveGuard.test.ts",
+      "tests": 28
+    },
+    {
+      "name": "test/v2012SiteHardening.test.ts",
+      "tests": 39
+    },
+    {
+      "name": "test/v201DeepAudit.test.tsx",
+      "tests": 8
+    },
+    {
+      "name": "test/v202DeepAudit.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/v203DeepAudit.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/v2078SiteAudit.test.ts",
+      "tests": 26
+    },
+    {
+      "name": "test/v2079DeepPinLive.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/v2082BotlabHardening.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/v2084FullSiteRecheck.test.ts",
+      "tests": 31
+    },
+    {
+      "name": "test/v2085AutoTradeTp.test.ts",
+      "tests": 26
+    },
+    {
+      "name": "test/v2090DeepAudit.test.ts",
+      "tests": 66
+    },
+    {
+      "name": "test/v2091DeepAudit.test.ts",
+      "tests": 63
+    },
+    {
+      "name": "test/v2093DeepAudit.test.ts",
+      "tests": 31
+    },
+    {
+      "name": "test/v2094DeepAudit.test.ts",
+      "tests": 29
+    },
+    {
+      "name": "test/v2111Recheck.test.ts",
+      "tests": 5
+    },
+    {
+      "name": "test/v2111SuperIntelUpgrade.test.tsx",
+      "tests": 13
+    },
+    {
+      "name": "test/v2112MasterSwitch.test.ts",
+      "tests": 23
+    },
+    {
+      "name": "test/v2113MomentumCapture.test.ts",
+      "tests": 24
+    },
+    {
+      "name": "test/v2113xDeepRecheck.test.ts",
+      "tests": 16
+    },
+    {
+      "name": "test/v2118SuperIntelUpgrade.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/v2121FuturesInrMarginAutoFix.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/v2122NinePointSuperUpgrade.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/v21320DataQuality.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/v21320Features.test.ts",
+      "tests": 8
+    },
+    {
+      "name": "test/v21320LedgerEnrichment.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/v21320PhaseA.test.ts",
+      "tests": 14
+    },
+    {
+      "name": "test/v213Issues.test.ts",
+      "tests": 36
+    },
+    {
+      "name": "test/v214DeepRecheck.test.ts",
+      "tests": 26
+    },
+    {
+      "name": "test/v214StreamQuotes.test.ts",
+      "tests": 6
+    },
+    {
+      "name": "test/v2170FreshSignals.test.ts",
+      "tests": 19
+    },
+    {
+      "name": "test/v2180MetalsDesk.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/v2Models.test.ts",
+      "tests": 27
+    },
+    {
+      "name": "test/v611-core.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/v612-core.test.ts",
+      "tests": 49
+    },
+    {
+      "name": "test/v613-core.test.ts",
+      "tests": 25
+    },
+    {
+      "name": "test/v67-core.test.ts",
+      "tests": 34
+    },
+    {
+      "name": "test/v69-core.test.ts",
+      "tests": 12
+    },
+    {
+      "name": "test/v70-pro-trader.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/v701-realtime.test.ts",
+      "tests": 7
+    },
+    {
+      "name": "test/v702-audit.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/visionSeat.test.ts",
+      "tests": 4
+    },
+    {
+      "name": "test/voiceNotes.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/volTrail21237.test.ts",
+      "tests": 55
+    },
+    {
+      "name": "test/weeklyReview.test.ts",
+      "tests": 13
+    },
+    {
+      "name": "test/wickFilter.test.ts",
+      "tests": 21
+    },
+    {
+      "name": "test/winProb.test.ts",
+      "tests": 22
+    },
+    {
+      "name": "test/wrongSignalRemoval2124.test.ts",
+      "tests": 17
+    },
+    {
+      "name": "test/wsFeedView.test.ts",
+      "tests": 9
+    },
+    {
+      "name": "test/xauOppositeEntryAndReversalFix.test.ts",
+      "tests": 7
+    }
+  ]
+}

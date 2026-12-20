@@ -513,7 +513,8 @@ describe('v21.23.7 S9b — mtfAutoTick entry stamps vol class + t1ClosePct', () 
         superScore: 85, tier: 'ELITE', side: 'LONG', dir: 1, grade: 'A',
         triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
         autoEligible: true, autoBlockers: [],
-        plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+        // Keep enough remaining R:R for the precision guard; this test isolates downstream gates.
+        plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
         context: { atrPct: 2.2, dir: 1 },
         drivers: ['x'],
       }],

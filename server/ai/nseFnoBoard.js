@@ -43,7 +43,8 @@ import {
   supertrend,
 } from './lib/indicators.js';
 import { evaluateStrategies } from './lib/strategies/index.js';
-import { fetchYahoo5mCandles, fetchYahooIntradayCandles } from './signals.js';
+import { canonicalizeCandles as canonicalIndexBars } from './lib/candles.js';
+import { fetchYahooCandles, fetchYahoo5mCandles, fetchYahooIntradayCandles } from './signals.js';
 import {
   detectSweep,
   detectOrderBlock,
@@ -1598,4 +1599,29 @@ export async function buildNseFnoBoard(deps, opts = {}) {
 export function __clearNseFnoBoardCacheForTests() {
   liveLabs.clear();
   _boardCache = { at: 0, promise: null, data: null };
+}
+
+// Display only. Do not use an option premium or scale a historical index to a new quote.
+const indexHistory = new Map();
+export async function indexSpotChart(symbol, tf) {
+  if (!NSE_FNO_INDICES.includes(symbol) || !['5m','15m','1h','1d'].includes(tf)) {
+    return {ok:false,error:'Unsupported index or interval'};
+  }
+  const key = `${symbol}:${tf}`;
+  const cached = indexHistory.get(key);
+  let rows = cached?.rows;
+  let fetchedAt = cached?.at;
+  if (!rows || Date.now() - fetchedAt > (tf === '1d' ? 300000 : tf === '1h' ? 60000 : 15000)) {
+    rows = tf === '5m' ? await fetchYahoo5mCandles(symbol)
+      : tf === '15m' ? await fetchYahooIntradayCandles(symbol, 'INDIA')
+      : await fetchYahooCandles(symbol, tf === '1d' ? '1y' : '1mo', tf);
+    fetchedAt = Date.now();
+    if (rows?.length) indexHistory.set(key,{at:fetchedAt,rows});
+  }
+  if (angelFeedEnabled() && (tf === '5m' || tf === '15m')) {
+    rows = getAngelStitchedBars(symbol, parseInt(tf,10), rows || []);
+  }
+  const candles = canonicalIndexBars(rows,{label:key,minBars:20});
+  if (!candles) return {ok:false,error:'Index history unavailable'};
+  return {ok:true, symbol, tf, fetchedAt, candles:candles.slice(-96)};
 }

@@ -91,9 +91,10 @@ const px = (v: number) => {
 };
 
 export const CandleChart = memo(function CandleChart({
-  symbol, market, ltp, plan, compact = false, defaultTf = '15m', side = null,
+  symbol, market, ltp, tickAt, scalePrice, indexSpot = false, plan, compact = false, defaultTf = '15m', side = null,
 }: {
   symbol: string; market: string; ltp?: number | null; plan?: ChartPlan | null;
+  tickAt?: number; scalePrice?: number | null; indexSpot?: boolean;
   compact?: boolean; defaultTf?: Tf; side?: string | null;
 }) {
   // v21.0: normalize side — deep-signal types me side: string hai; vision
@@ -123,14 +124,16 @@ export const CandleChart = memo(function CandleChart({
   //     land AFTER a 15m switch and paint the wrong chart under the 15m
   //     label (aliveRef alone re-arms on every effect re-run, so it only
   //     ever guarded unmount).
-  const ltpRef = useRef<number | null | undefined>(ltp);
-  useEffect(() => { ltpRef.current = ltp; }, [ltp]);
+  const ltpRef = useRef<number | null | undefined>(ltp ?? scalePrice);
+  useEffect(() => { ltpRef.current = ltp ?? scalePrice; }, [ltp, scalePrice]);
   const reqSeq = useRef(0);
+  const visionId = useRef(0);
 
   const load = useCallback(async (tfArg: Tf) => {
     const seq = ++reqSeq.current;
     try {
       const q = new URLSearchParams({ symbol, market, tf: tfArg, bars: compact ? '72' : '96' });
+      if (indexSpot) q.set('indexSpot','1');
       const lp = ltpRef.current;
       if (lp != null && Number.isFinite(lp) && lp > 0) q.set('ltp', String(lp));
       const r = await apiFetch(`/api/ai/candles?${q.toString()}`, { signal: AbortSignal.timeout(15000) });
@@ -140,7 +143,9 @@ export const CandleChart = memo(function CandleChart({
         // v20.3: validate every OHLC field — the endpoint has a 3-source
         // fallback chain and one malformed row (null high) used to poison
         // min/max → NaN → every SVG coordinate (whole chart blank).
-        const clean = j.candles.filter((c) => c && [c.open, c.high, c.low, c.close].every((v) => Number.isFinite(v)));
+        const valid = j.candles.filter(c => c && [c.time,c.open,c.high,c.low,c.close].every(v => Number.isFinite(v) && v > 0)
+          && c.high >= Math.max(c.open,c.close) && c.low <= Math.min(c.open,c.close));
+        const clean = [...new Map(valid.map(c => [c.time,c])).values()].sort((a,b) => a.time-b.time);
         if (clean.length >= 20) { setCandles(clean); setErr(null); }
         else { setCandles(null); setErr(j?.error || 'candles unavailable'); }
       } else {
@@ -151,7 +156,7 @@ export const CandleChart = memo(function CandleChart({
     } finally {
       if (aliveRef.current && seq === reqSeq.current) setLoading(false);
     }
-  }, [symbol, market, compact]);
+  }, [symbol, market, compact, indexSpot]);
 
   const refreshMs = market === 'METALS'
     ? METALS_REFRESH_MS
@@ -163,7 +168,14 @@ export const CandleChart = memo(function CandleChart({
 
   useEffect(() => {
     aliveRef.current = true;
+    visionId.current++;
+    setVisionBusy(false);
     setLoading(true);
+    setCandles(null);
+    setVision(null);
+    setErr(null);
+    const resume = () => { if (!document.hidden) void load(tf); };
+    document.addEventListener('visibilitychange',resume);
     void load(tf);
     const t = setInterval(() => {
       if (document.hidden) return; // D16: hidden tab → skip (battery/API budget)
@@ -173,15 +185,26 @@ export const CandleChart = memo(function CandleChart({
     // karte hain — cleanup-time .current read pe exhaustive-deps warning
     // aati thi (ref identity stable hai, semantics same).
     const seqRef = reqSeq;
-    return () => { aliveRef.current = false; seqRef.current++; clearInterval(t); };
+    return () => { document.removeEventListener('visibilitychange',resume); aliveRef.current = false; seqRef.current++; clearInterval(t); };
   }, [tf, load, refreshMs]);
 
   const H = compact ? 150 : 210;
   const W = 100; // viewBox width % — scales with container
 
-  // Display series = server anchor + the live tick prop (SSE-driven on the
-  // crypto desks). The raw `candles` stay untouched for the next fetch.
-  const liveCandles = useMemo(() => mergeLiveTick(candles, ltp, tf), [candles, ltp, tf]);
+  const [overlay,setOverlay] = useState<{anchor:Candle[]; bars:Candle[]; applied:boolean} | null>(null);
+  useEffect(() => {
+    if (!candles) { setOverlay(null); return; }
+    const now = Date.now();
+    const stamp = tickAt ?? now;
+    const eligible = now >= stamp && now-stamp < 30000;
+    setOverlay(prev => {
+      const bars = prev?.anchor === candles ? prev.bars : candles;
+      const merged = eligible ? mergeLiveTick(bars,ltp,tf,stamp) : bars;
+      return {anchor:candles, bars:merged ?? bars, applied:merged !== bars};
+    });
+  },[candles,ltp,tf,tickAt]);
+  const liveCandles = overlay && overlay.anchor === candles ? overlay.bars : candles;
+  const applied = !!overlay?.applied && overlay.anchor === candles;
 
   const view = useMemo(() => {
     if (!liveCandles || liveCandles.length < 2) return null;
@@ -190,7 +213,7 @@ export const CandleChart = memo(function CandleChart({
     if (plan?.stopLoss != null && Number.isFinite(plan.stopLoss)) levels.push(['SL', plan.stopLoss]);
     if (plan?.target1 != null && Number.isFinite(plan.target1)) levels.push(['T1', plan.target1]);
     if (plan?.target2 != null && Number.isFinite(plan.target2)) levels.push(['T2', plan.target2]);
-    if (ltp != null && Number.isFinite(ltp)) levels.push(['LTP', ltp]);
+    if (applied && ltp != null && Number.isFinite(ltp)) levels.push(['LTP', ltp]);
     let min = Infinity, max = -Infinity;
     for (const c of liveCandles) { min = Math.min(min, c.low); max = Math.max(max, c.high); }
     for (const [, v] of levels) { min = Math.min(min, v); max = Math.max(max, v); }
@@ -198,7 +221,7 @@ export const CandleChart = memo(function CandleChart({
     const pad = (max - min) * 0.06;
     min -= pad; max += pad;
     return { candles: liveCandles, levels, min, max };
-  }, [liveCandles, plan, ltp]);
+  }, [liveCandles, plan, ltp, applied]);
 
   // LuxAlgo lightweight visual overlay: 25-bar Linear Regression Channel + FVG 50% + Volumetric OB + Swing H/L + PDH/PDL
   const luxOverlay = useMemo(() => {
@@ -307,6 +330,7 @@ export const CandleChart = memo(function CandleChart({
   const runVisionCheck = useCallback(async () => {
     const svgEl = svgWrapRef.current;
     if (!svgEl || visionBusy) return;
+    const id = ++visionId.current;
     setVisionBusy(true);
     setVision(null);
     try {
@@ -345,11 +369,11 @@ export const CandleChart = memo(function CandleChart({
         signal: AbortSignal.timeout(120_000),
       });
       const j: VisionVerdict = await r.json().catch(() => ({ ok: false, error: 'bad response' }));
-      setVision(j?.ok ? j : { ok: false, error: j?.error || `vision check failed (HTTP ${r.status})` });
+      if (visionId.current === id) setVision(j?.ok ? j : { ok: false, error: j?.error || `vision check failed (HTTP ${r.status})` });
     } catch (e) {
-      setVision({ ok: false, error: String((e as Error)?.message || e).slice(0, 160) });
+      if (visionId.current === id) setVision({ ok: false, error: String((e as Error)?.message || e).slice(0, 160) });
     } finally {
-      setVisionBusy(false);
+      if (visionId.current === id) setVisionBusy(false);
     }
   }, [symbol, market, sideNorm, tf, visionBusy]);
 
@@ -377,7 +401,7 @@ export const CandleChart = memo(function CandleChart({
         {!loading && err && <span className="text-[9px] text-amber-500/80" title={err}>⚠ {err}</span>}
         {candles && (
           <span className="ml-auto text-[9px] text-slate-600 font-mono">
-            {liveCandles?.length ?? candles.length} bars · {tf} · {Number(ltp) > 0 ? 'live tick' : `refresh ${Math.round(refreshMs / 1000)}s`}
+            {liveCandles?.length ?? candles.length} bars · {tf} · {applied ? 'tick overlay' : `history · refresh ${Math.round(refreshMs / 1000)}s`} · {timeLabel((liveCandles ?? candles)[(liveCandles ?? candles).length-1].time)} IST
           </span>
         )}
         <button onClick={() => setShowLux(s => !s)}
@@ -391,7 +415,7 @@ export const CandleChart = memo(function CandleChart({
           {visionBusy ? '👁 analyzing…' : '👁 Vision AI'}
         </button>
       </div>
-      {view ? (
+      {!loading && view ? (
         <svg ref={svgWrapRef} viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full block" style={{ height: H }} role="img" aria-label={`${symbol} ${tf} candlestick chart`}>
           {(() => {
             const { candles: cs, min, max, levels } = view;

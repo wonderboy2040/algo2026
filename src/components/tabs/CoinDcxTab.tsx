@@ -1021,7 +1021,7 @@ export default memo(function CoinDcxTab() {
                     (server ltp-ratio conversion — fallback Binance USDT
                     candles bhi desk ke currency me dikhte hain). */}
                 <div className="mt-3">
-                  <CandleChart symbol={deep.signal.symbol} market={deep.signal.market} ltp={liveFor(deep.signal.market, deep.signal.symbol)?.price ?? deep.signal.ltp} plan={deep.signal.plan} defaultTf="15m" side={deep.signal.side} />
+                  <CandleChart symbol={deep.signal.symbol} market={deep.signal.market} ltp={liveFor(deep.signal.market, deep.signal.symbol)?.price} scalePrice={deep.signal.ltp} plan={deep.signal.plan} defaultTf="15m" side={deep.signal.side} />
                 </div>
                 <EdgeBlock edge={deep.edge} />
                 {/* v20.7.5: the 15s self-recheck's VISIBLE transition log —

@@ -1,0 +1,15 @@
+# Algo2026 — source update & verification
+
+Base: wonderboy2040/algo2026 @ 0797b7e320f4e98068e8a770068f3f19892db739. This ZIP is the updated Vite/Express application, not the separate release dashboard. No push to GitHub. Read RUN-FIRST.md before installation. Use a clean checkout and separate test credentials. Do not overwrite your existing local configuration or journals. Keep live mode disabled during validation.
+
+## Results
+Node 22.23.4, npm ci --ignore-scripts, npm run typecheck, npm run lint, npm run check:version, npm test -- --fileParallelism --maxWorkers=5 (5,601 passing tests, 321 suites; see audit-results.json), npm run build, npm run check:routes (122 distinct client paths matched). No tests skipped in that run. The repo defaults to sequential tests; npm test works as the standard command. Do not run tests in a production trading directory.
+
+## Changes and limitations
+- Dedicated F&O spot chart: NIFTY / SENSEX, 5m / 15m / 1h / 1d, short intervals use the board historical readers with Angel minute stitching when enabled. Index spot is not option premium. Yahoo history can be delayed, rate limited or unavailable. No fabricated substitute series.
+- CoinDCX futures: normalize common USDT board aliases across initial REST and cached chart overlays. Public BTC futures pcode=f responses checked for resolutions 5, 15, 60, 1D; 120 bars per response. Spot /candles does not support a direct 5m request. NIFTY and SENSEX public history sampled for all four chart intervals. These are read-only samples, not sustained feed or order tests.
+- Guard candle input quality: de-duplicate before minimum-bar checks, handle local timestamp inversions, reject nonfinite prices, normalize NSE timestamps and keep daily equity history out of intraday fallback. Preserve intrabar extremes between anchor refreshes; separate snapshot scaling from tick overlays; clear stale chart and vision state after timeframe changes.
+- Updated outdated integration fixtures to exercise downstream gates behind the new hard remaining-R:R veto. Added a 1:1 chased-entry rejection test. No production execution thresholds were loosened. Isolate test data and cleanup to avoid cross-suite deletion.
+
+## Before any live use
+The tests include simulated order paths, indicator and strategy checks, not an exhaustive audit of every feature, trade or return. No broker login, authenticated SSE/WS soak, real paper session against account data, live order, fill, OCO/SL acceptance or reconciliation was performed. Do not infer profitability or live readiness. Start in paper mode with live arming off. In session compare OHLC and indicator inputs against the matching broker instrument and time boundary; verify expiry, lot size, premium vs underlying, INR vs USDT and tick age. Exercise entry, duplicate prevention, stop/target, partial exits, disconnect, reconnect, restart/reconciliation and kill-switch with controlled paper data. Check risk settings and unresolved positions independently before considering real orders.

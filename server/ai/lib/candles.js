@@ -127,6 +127,7 @@ export function parseCandleRow(x) {
 }
 
 function finishRow(timeRaw, open, high, low, close, volume) {
+  if (![open, high, low, close].every(Number.isFinite)) return null;
   if (!(open > 0) || !(close > 0) || !(high > 0) || !(low > 0)) return null;
   if (!(high >= Math.max(open, close) - 1e-12) || !(low <= Math.min(open, close) + 1e-12)) {
     // geometry sanity — a wrong-scale/paise row is dropped, not kept
@@ -237,14 +238,16 @@ export function canonicalizeCandles(rawRows, opts = {}) {
   const label = String(opts.label || 'candles');
   const minBars = Math.max(2, Math.floor(Number(opts.minBars) || 2));
   if (!Array.isArray(rawRows) || rawRows.length === 0) return null;
-  const parsed = [];
+  const unique = new Map();
   let dropped = 0;
   for (const x of rawRows) {
     const c = parseCandleRow(x);
-    if (c) parsed.push(c); else dropped++;
+    if (!c || unique.has(c.time)) dropped++;
+    if (c) unique.set(c.time, c); // last wire update wins; no double-counted volume
   }
+  const parsed = [...unique.values()];
+  _stats.droppedRows += dropped;
   if (parsed.length < minBars) {
-    _stats.droppedRows += dropped;
     _stats.lastLabel = label; _stats.lastAt = Date.now();
     _stats.lastDetail = { label, rows: rawRows.length, dropped, orientation: 'unknown', outBars: 0, rejected: 'below-minBars' };
     _pushRecent({ label, rows: rawRows.length, dropped, orientation: 'unknown', outBars: 0, at: _stats.lastAt, rejected: 'below-minBars' });
@@ -258,6 +261,8 @@ export function canonicalizeCandles(rawRows, opts = {}) {
   } else {
     out = parsed.slice().sort((a, b) => a.time - b.time); // asc/mixed/unknown → stable ascending
   }
+  // Dominant descending direction can include isolated inversions.
+  if (out.some((bar,i) => i > 0 && bar.time < out[i-1].time)) out.sort((a,b) => a.time-b.time);
   _stats.canonicalized++;
   _stats.lastLabel = label; _stats.lastAt = Date.now();
   _stats.lastDetail = { label, rows: rawRows.length, dropped, orientation, outBars: out.length };

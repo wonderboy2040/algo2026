@@ -759,7 +759,7 @@ export default memo(function IndiaIntradayTab() {
                     saath candles (SignalCard ka lazy toggle yahan default
                     open hai — deep analysis me chart FIRST-CLASS hai). */}
                 <div className="mt-3">
-                  <CandleChart symbol={deep.signal.symbol} market={deep.signal.market} ltp={liveFor(deep.signal.symbol)?.price ?? deep.signal.ltp} plan={deep.signal.plan} defaultTf="15m" side={deep.signal.side} />
+                  <CandleChart symbol={deep.signal.symbol} market={deep.signal.market} ltp={liveFor(deep.signal.symbol)?.price} scalePrice={deep.signal.ltp} plan={deep.signal.plan} defaultTf="15m" side={deep.signal.side} />
                 </div>
                 <EdgeBlock edge={deep.edge} />
                 {/* v20.7.5: the 15s self-recheck's VISIBLE transition log. */}

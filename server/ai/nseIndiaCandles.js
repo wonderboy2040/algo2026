@@ -1,3 +1,4 @@
+import { canonicalizeCandles } from './lib/candles.js';
 // ============================================================
 // server/ai/nseIndiaCandles.js — NSE MCP + Groww Realtime India Data
 // ------------------------------------------------------------
@@ -15,7 +16,7 @@
 import { callNseMcpTool, nseMcpHealth, __noteNseMcpFail, __noteNseMcpSuccess } from './nseMcp.js';
 import { nseWindow } from '../inStream.js';
 
-const num = (v) => (Number.isFinite(v) ? v : null);
+
 
 // ---------------- caches ----------------
 
@@ -130,57 +131,35 @@ function _candlesCacheSet(key, candles) {
   }
 }
 
-function normalizeCandles(data, _tf) {
-  if (!data || typeof data !== 'object') return null;
-
-  // Shape A: { candles: [{time, open, high, low, close, volume}, ...] }
-  if (Array.isArray(data.candles)) {
-    return data.candles
-      .map(c => ({
-        time: Number(c.time || c.timestamp || c.date) * (c.time < 1e12 ? 1000 : 1),
-        open: num(c.open),
-        high: num(c.high),
-        low: num(c.low),
-        close: num(c.close),
-        volume: Number(c.volume || c.vol || 0),
-      }))
-      .filter(c => c.close > 0 && c.open > 0)
-      .sort((a, b) => a.time - b.time);
-  }
-
-  // Shape B: [{t, o, h, l, c, v}, ...]
-  if (Array.isArray(data) && data.length > 0 && data[0].t !== undefined) {
-    return data
-      .map(c => ({
-        time: Number(c.t) < 1e12 ? Number(c.t) * 1000 : Number(c.t),
-        open: num(c.o), high: num(c.h), low: num(c.l), close: num(c.c),
-        volume: Number(c.v || c.volume || 0),
-      }))
-      .filter(c => c.close > 0 && c.open > 0)
-      .sort((a, b) => a.time - b.time);
-  }
-
-  return null;
+export function normalizeCandles(data, tf) {
+  const rows = Array.isArray(data) ? data : data?.candles;
+  if (!Array.isArray(rows)) return null;
+  return canonicalizeCandles(rows.map(row => {
+    if (!row || Array.isArray(row)) return row;
+    const stamp = row.time ?? row.timestamp ?? row.t ?? row.date;
+    if (stamp == null) return row;
+    const time = Number.isFinite(Number(stamp)) ? Number(stamp) : Date.parse(String(stamp));
+    return { ...row, time };
+  }), {label: `nse:${tf}`});
 }
 
-async function fetchNseCandlesDirect(symbol, _tf, limit) {
+async function fetchNseCandlesDirect(symbol, tf, limit) {
+  if (tf !== '1d') return null; // equity history is daily, never an intraday fallback
   // NSE candles endpoint
-  const url = `https://www.nseindia.com/api/historical/equity?symbol=${encodeURIComponent(symbol)}&from=${new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10)}&to=${new Date().toISOString().slice(0, 10)}`;
+  const url = `https://www.nseindia.com/api/historical/equity?symbol=${encodeURIComponent(symbol)}&from=${new Date(Date.now() - Math.min(730, Math.max(90, limit * 2)) * 86400000).toISOString().slice(0, 10)}&to=${new Date().toISOString().slice(0, 10)}`;
 
   try {
     const data = await nseFetch(url);
     if (!data?.data || !Array.isArray(data.data)) return null;
 
     // NSE historical format: {date, open, high, low, close, volume, ...}
-    return data.data
-      .slice(-limit)
-      .map(r => ({
-        time: new Date(r.date).getTime(),
-        open: num(r.open), high: num(r.high), low: num(r.low), close: num(r.close),
-        volume: Number(r.totalTradedVolume || r.volume || 0),
-      }))
-      .filter(c => c.close > 0 && c.open > 0)
-      .sort((a, b) => a.time - b.time);
+    const rows = data.data.map(r => ({
+      date: r.date ?? r.CH_TIMESTAMP ?? r.TIMESTAMP,
+      open: r.open ?? r.CH_OPENING_PRICE, high: r.high ?? r.CH_TRADE_HIGH_PRICE,
+      low: r.low ?? r.CH_TRADE_LOW_PRICE, close: r.close ?? r.CH_CLOSING_PRICE,
+      volume: r.totalTradedVolume ?? r.volume ?? r.CH_TOT_TRADED_QTY,
+    }));
+    return normalizeCandles(rows, tf)?.slice(-limit) ?? null;
   } catch {
     return null;
   }
@@ -296,14 +275,7 @@ export async function fetchIndiaCandles(symbol, tf, limit = 300) {
   }
 
   // Path 1: NSE MCP candles
-  let candles = await fetchNseMcpCandles(sym, tf, limit);
-
-  // Path 2: NSE direct API (if MCP fails)
-  if (!candles) {
-    try {
-      candles = await fetchNseCandlesDirect(sym, tf, limit);
-    } catch { /* direct fallback failed — caller handles null */ }
-  }
+  const candles = await fetchNseMcpCandles(sym, tf, limit); // includes the daily fallback
 
   if (!candles || candles.length < 30) {
     _candleCache.set(cacheKey, { at: Date.now(), candles: null });

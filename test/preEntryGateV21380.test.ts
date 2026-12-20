@@ -268,7 +268,8 @@ function cleanBoard(over: any = {}) {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+      // Keep enough remaining R:R for the precision guard; this test isolates downstream gates.
+      plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
       // SL = 1% and ATR = 0.5% → 2× ATR stop, passes the entry-quality floor.
       context: { regime: 'TREND_UP', adx: 25, rsi: 62, dir: 1, atrPct: 0.5 },
       trigger: { rsi: 62, dir: 1, pullbackReclaim: true },
@@ -323,6 +324,15 @@ describe('v21.38.0 — auto tick enforcement + parity', () => {
     expect(out.skipped.join(' ')).toMatch(/entry quality consensus blocked \(\d+\/2\).*late chase/i);
     const st = mtfAutoStatus();
     expect(st.events.some((e: any) => e.kind === 'entry-quality-block')).toBe(true);
+  });
+
+  it('precision veto survives shadow mode for a 1:1 ticket chased by 0.30R', async () => {
+    __resetMtfAutoForTests({config: {enabled:true, executionMode:'paper', preEntryRecheck:'shadow', desks:{india:false,crypto:true}}});
+    const {paper,calls} = fakePaper();
+    const board = cleanBoard({plan:{entry:100,stopLoss:99,t1:101,t2:102}});
+    const out = await mtfAutoTick(tick(paper,board,{quotes:{BTC:{price:100.3}}}));
+    expect(out.skipped.join(' ')).toContain('Sniper late-entry');
+    expect(calls.opened).toHaveLength(0);
   });
 
   it('shadow records the would-block but still opens the paper trade', async () => {
