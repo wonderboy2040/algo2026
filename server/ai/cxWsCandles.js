@@ -162,7 +162,8 @@ export function overlayTickOnCandles(candles, tick, tf, counters = null) {
   const lastClose = Number(candles[candles.length - 1]?.close);
   if (!Number.isFinite(barTime) || !(lastClose > 0)) return candles;
   // pre-history print (tick older than the last bar's open slot)
-  if (atMs < barTime) {
+  // Never assign a current print to a missed historical interval.
+  if (atMs < barTime || atMs - barTime >= 2 * tfMs) {
     if (counters) counters.skippedStale++;
     return candles;
   }

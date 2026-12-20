@@ -1,7 +1,7 @@
 // ============================================================
 // server/ai/nseFnoEngine.js — v21.53 ANGEL ONE NSE F&O ENGINE
 // ------------------------------------------------------------
-// Dedicated Auto Live & Paper execution engine + 250ms tick-by-tick
+// Dedicated Auto Live & Paper execution engine + 100ms batched
 // SSE stream for NIFTY (Weekly Tue / NFO) & SENSEX (Weekly Thu / BFO).
 //
 // Execution Modes:
@@ -44,7 +44,7 @@ import {
 } from './angelOne.js';
 import { fetchNSEOptionChain, fetchBSEOptionChain, isNseOpen } from './data.js';
 import { getOptionsDesk, daysToExpiry } from './optionsDesk.js';
-import { buildNseFnoBoard, getCachedNseFnoBoard, computeOptionCostEstimate, NSE_FNO_INDICES } from './nseFnoBoard.js';
+import { liveIndexLabs, buildNseFnoBoard, getCachedNseFnoBoard, computeOptionCostEstimate, NSE_FNO_INDICES } from './nseFnoBoard.js';
 import * as paperMod from '../intraday/paperTrading.js';
 import { evaluatePreTp1NoLossTrail } from './preTp1Trail.js';
 import { evaluateAdverseProtectiveExit } from './tradeGuards.js';
@@ -303,6 +303,7 @@ async function _fetchOptionChainQuote(underlying, strike, optType, expiry) {
       ? await fetchBSEOptionChain('SENSEX', expOpt)
       : await fetchNSEOptionChain(underlying || 'NIFTY', expOpt);
     if (!raw?.ok || !Array.isArray(raw.rows)) return null;
+    if (expiry && raw.expiry && raw.expiry !== expiry) return null;
     const row = raw.rows.find(r => Math.round(Number(r.strike)) === Math.round(Number(strike)));
     if (!row) return null;
     const leg = optType === 'PE' ? row.PE : row.CE;
@@ -350,7 +351,7 @@ async function fetchLiveOptionContractQuote(underlying, strike, optType, expiry,
   const validateEntryTick = async (tick, label) => {
     if (!forEntry) return { ok: true, quality: 'UNFILTERED' };
     const exch = Number(tick?.exchangeTime) || 0;
-    const ageMs = exch > 0 ? Date.now() - exch : NaN;
+    let ageMs = exch > 0 ? Date.now() - exch : NaN;
     if (!Number.isFinite(ageMs) || ageMs > maxExchAgeMs || ageMs < -10_000) {
       return {
         ok: false,
@@ -360,6 +361,11 @@ async function fetchLiveOptionContractQuote(underlying, strike, optType, expiry,
       };
     }
     const cq = await getChainQuote();
+    // Chain validation can itself take longer than the exchange freshness window.
+    ageMs = Date.now() - exch;
+    if (ageMs > maxExchAgeMs || ageMs < -10_000) {
+      return { ok: false, reason: `stale ${label} tick after chain validation (${ageMs}ms)` };
+    }
     if (cq && cq.ltp > 0) {
       const divPct = (Math.abs(Number(tick.ltp) - cq.ltp) / cq.ltp) * 100;
       if (divPct > ENTRY_MAX_QUOTE_DIVERGENCE_PCT) {
@@ -2028,8 +2034,8 @@ export async function getNseFnoLiveTicksSnapshot(sinceSeq = -1) {
 }
 
 /**
- * 250ms tick-by-tick SSE handler (`/api/ai/nse-fno/stream`),
- * mirroring `market-lab-main`'s 4Hz Angel One real-time stream.
+ * 100ms batched SSE handler (`/api/ai/nse-fno/stream`),
+ * leading edge + latest quote per instrument, independent of candle ingestion.
  */
 export function nseFnoStreamHandler(req, res) {
   try {
@@ -2078,6 +2084,7 @@ export function nseFnoStreamHandler(req, res) {
     lastFlushAt = Date.now();
     writeEvent('tick', {
       ticks: batch,
+      labs: liveIndexLabs(batch),
       angel: angelPublicStatus(),
       asOf: lastFlushAt,
     });
@@ -2092,7 +2099,7 @@ export function nseFnoStreamHandler(req, res) {
       return;
     }
     if (!flushTimer) {
-      flushTimer = setTimeout(flushBatch, Math.max(10, 100 - elapsed));
+      flushTimer = setTimeout(flushBatch, Math.max(1, 100 - elapsed));
       if (typeof flushTimer.unref === 'function') flushTimer.unref();
     }
   });

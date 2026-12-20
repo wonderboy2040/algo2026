@@ -65,6 +65,7 @@ import {
   angelPublicStatus,
   ensureAngelWeeklyChainSubscribed,
   getAngelContractTick,
+  getAngelStitchedBars,
   refreshAngelOptionTicksIfIdle,
 } from '../server/ai/angelOne.js';
 import {
@@ -423,6 +424,8 @@ describe('Real-Time Angel One & CoinDCX WS Pipeline', () => {
   });
 
   it('nseFnoStreamHandler emits snapshot on connect and pushes leading live Angel WS tick within 100ms', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse('2026-06-15T10:01:12+05:30'));
     __setAngelForTests();
     const writes: string[] = [];
     const handlers: Record<string, Array<() => void>> = {};
@@ -449,7 +452,20 @@ describe('Real-Time Angel One & CoinDCX WS Pipeline', () => {
       });
       expect(writes.length).toBeGreaterThan(before);
       expect(writes.slice(before).some(w => w.includes('event: tick') && w.includes('24955.5'))).toBe(true);
+      const count = writes.length;
+      for (const ltp of [24960, 24951, 24958]) __injectAngelTickForTests({key:'NIFTY', ltp});
+      vi.advanceTimersByTime(99);
+      expect(writes.length).toBe(count);
+      vi.advanceTimersByTime(1);
+      expect(writes.length).toBe(count + 1);
+      expect(writes.at(-1)).toContain('24958');
+      for (const tf of [1,5,15]) {
+        expect(getAngelStitchedBars('NIFTY', tf).at(-1)).toMatchObject({
+          open:24955.5, high:24960, low:24951, close:24958,
+        });
+      }
     } finally {
+      vi.useRealTimers();
       (handlers.close || []).forEach(fn => fn());
     }
   });

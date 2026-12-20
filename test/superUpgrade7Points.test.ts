@@ -215,7 +215,7 @@ describe('7-Point Upgrade Verification Suite', () => {
     expect(st.spotTicks.SENSEX?.ltp).toBe(81210.25);
 
     const engSrc = fs.readFileSync(path.join(process.cwd(), 'server/ai/nseFnoEngine.js'), 'utf8');
-    expect(engSrc).toContain('}, 100);');
+    expect(engSrc).toContain('100 - elapsed');
     expect(engSrc).toContain('refreshAngelSpotTicksIfIdle');
   });
 

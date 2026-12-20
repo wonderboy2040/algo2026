@@ -385,6 +385,9 @@ describe('v21.23.5 wrappers — enable matrix + domain-matched ticks', () => {
       _setCxWsLiveFeedFallbackForTest(true);
       const now = Date.now();
       _setCxWsCandlesNowForTest(() => now);
+      // Match the REST window to this real-time fallback print.
+      const offset = now - lastBar(in_).time - 60_000;
+      for (const bar of in_) bar.time += offset;
       setTick('FUT_BTC', { price: 105, time: now }); // no exchangeTime → atMs = receivedAt
       const out = cxFutOverlayCandles('BTC', '15m', in_);
       expect(out).not.toBe(in_);

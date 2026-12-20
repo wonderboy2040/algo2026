@@ -16,6 +16,7 @@ import {
   efficiencyRatio,
   ema,
   macd,
+  momentumAgreement,
   rsi,
   supertrend,
   supertrendDirections,
@@ -556,13 +557,7 @@ export function computeCryptoTrendFollow({
   }
 
   if (rsiTrig != null || macdTrig != null) {
-    const rBull = rsiTrig != null && rsiTrig >= 53;
-    const rBear = rsiTrig != null && rsiTrig <= 47;
-    const mBull = macdTrig != null && macdTrig.hist > 0 && macdTrig.histSlope >= 0;
-    const mBear = macdTrig != null && macdTrig.hist < 0 && macdTrig.histSlope <= 0;
-    let state = 'NEUTRAL';
-    if ((rBull && (!macdTrig || macdTrig.hist >= 0)) || (mBull && (rsiTrig == null || rsiTrig >= 49))) state = 'BULL';
-    else if ((rBear && (!macdTrig || macdTrig.hist <= 0)) || (mBear && (rsiTrig == null || rsiTrig <= 51))) state = 'BEAR';
+    const state = momentumAgreement(rsiTrig, macdTrig, 53);
     pushCheck(
       'rsi_macd',
       'RSI & MACD Slope',
@@ -570,15 +565,15 @@ export function computeCryptoTrendFollow({
       state,
       `RSI ${r1(rsiTrig) ?? '—'} · H ${macdTrig ? rPx(macdTrig.hist) : '—'}`,
       10,
-      `RSI(14)=${r1(rsiTrig) ?? '—'}${rsiTrig > 76 ? ' (Overbought)' : rsiTrig < 24 ? ' (Oversold)' : ''} · MACD hist=${macdTrig ? rPx(macdTrig.hist) : '—'}`,
+      `RSI(14)=${r1(rsiTrig) ?? '—'}${rsiTrig > 76 ? ' (Overbought)' : rsiTrig != null && rsiTrig < 24 ? ' (Oversold)' : ''} · MACD hist=${macdTrig ? rPx(macdTrig.hist) : '—'}`,
     );
   }
 
   if (bbTrig || sqTrig) {
     let state = 'NEUTRAL';
     if (sqTrig?.squeezeFired && sqTrig.dir !== 0) state = sqTrig.dir > 0 ? 'BULL' : 'BEAR';
-    else if (bbTrig && bbTrig.percentB >= 0.70 && (!erTrig || erTrig >= 0.20)) state = 'BULL';
-    else if (bbTrig && bbTrig.percentB <= 0.30 && (!erTrig || erTrig >= 0.20)) state = 'BEAR';
+    else if (bbTrig && bbTrig.percentB >= 0.70 && (erTrig == null || erTrig >= 0.20)) state = 'BULL';
+    else if (bbTrig && bbTrig.percentB <= 0.30 && (erTrig == null || erTrig >= 0.20)) state = 'BEAR';
     const sqTag = sqTrig?.squeezeFired ? 'FIRED' : sqTrig?.squeezeOn ? 'SQUEEZE' : 'EXPAND';
     pushCheck(
       'squeeze_bb',

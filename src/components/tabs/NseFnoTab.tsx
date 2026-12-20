@@ -7,7 +7,7 @@
 //     5m & 15m, ADX/+DI/-DI, EMA 9/21/50 Ribbon, VWAP/TWAP,
 //     RSI & MACD Slope, ORB15, 5m/15m SMC BOS/CHoCH/Sweeps,
 //     25-Strategy Ensemble, Chain OI/PCR/GEX)
-//   • Live Angel One WebSocket 2.0 250ms Tick Stream
+//   • Live Angel One WebSocket 2.0 100ms Tick Stream
 //   • Strong Trade Board with multi-gate verification + 1-click
 //     Auto Live (Angel One NFO/BFO) and Paper Trades execution
 // ============================================================
@@ -655,7 +655,7 @@ export function NseFnoTab() {
     const newlyFired: NseFnoBoardCandidate[] = [];
     for (const c of trades) {
       const isStrongOrElite = Boolean(c.strongBoardQualified || c.tier === 'STRONG' || c.tier === 'ELITE');
-      if (!isStrongOrElite) continue;
+      if (!isStrongOrElite || c.spotInvalidated) continue;
       const key = `${c.symbol}|${c.expiry}|${c.strike}|${c.type}|${c.tier}`;
       activeKeys.add(key);
       if (!alertedStrongKeysRef.current.has(key)) {
@@ -674,81 +674,71 @@ export function NseFnoTab() {
   }, [board?.trades, soundEnabled]);
 
   // 100ms Ultra-Fast Real-Time Angel One SSE Stream (`/api/ai/nse-fno/stream`)
-  // Resilient reconnect backoff + 35s silence watchdog + visibility resume + 100ms batched flush
+  // Resilient reconnect backoff + 35s silence watchdog + visibility resume + immediate render of server batches
   useEffect(() => {
     let es: EventSource | null = null;
     let closed = false;
     let retryMs = 1_000;
     let lastEventAt = Date.now();
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
     let hideTimer: ReturnType<typeof setTimeout> | null = null;
-    let pendingTicks: Record<string, LiveTickEntry> = {};
-    let pendingAngel: AngelOneStatus | null = null;
-
-    let lastFlushAt = 0;
-    const flush = () => {
-      flushTimer = null;
-      lastFlushAt = Date.now();
+    let generation = 0;
+    type Frame = { labs?: Record<string, NseFnoIndexSummary['marketLab']>; ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus; seq?: number; asOf?: number };
+    // Server already coalesces for 100ms. Merge REST and SSE through the same
+    // ordered path, preserving the original age across clock skew/reconnects.
+    const queuePayload = (d: Frame, source: 'snapshot' | 'tick' | 'poll' | 'heartbeat') => {
       if (closed) return;
-      if (pendingAngel) {
-        setAngelStatus(pendingAngel);
-        pendingAngel = null;
+      const now = Date.now();
+      if (source !== 'poll') {
+        lastEventAt = now;
+        setSseConnected(true);
+        sseConnectedRef.current = true;
       }
-      const keys = Object.keys(pendingTicks);
-      if (keys.length === 0) return;
-      const batch = pendingTicks;
-      pendingTicks = {};
-      setLiveTicks(prev => {
-        const next = { ...prev };
-        for (const [k, v] of Object.entries(batch)) {
-          next[k] = v;
-          if (v.tradingSymbol) {
-            next[`OPT:${String(v.tradingSymbol).toUpperCase()}`] = v;
+      const labs = d.labs;
+      if (labs && Object.keys(labs).length) {
+        setBoard(prev => {
+          if (!prev || (d.asOf ?? 0) < prev.asOf) return prev;
+          const indices = { ...prev.indices };
+          for (const [sym, marketLab] of Object.entries(labs)) {
+            if (indices[sym]) indices[sym] = { ...indices[sym], marketLab };
           }
+          return { ...prev, indices };
+        });
+      }
+      const snapshot = source === 'snapshot';
+      if (snapshot) { generation++; lastSeqRef.current = -1; }
+      const seq = d.seq ?? d.angel?.seq ?? -1;
+      if (d.angel && seq >= lastSeqRef.current) setAngelStatus(d.angel);
+      if (source !== 'heartbeat') lastSeqRef.current = Math.max(lastSeqRef.current, seq);
+      const batch: [string, LiveTickEntry][] = [];
+      for (const [k, v] of Object.entries(d.ticks ?? {})) {
+        const age = Math.max(0, (d.asOf ?? now) - v.receivedAt);
+        if (!Number.isFinite(age) || age > 60_000 || !(v.ltp > 0)) continue;
+        const tick = { ...v, clientReceivedAt: now - age };
+        batch.push([k, tick]);
+        if (v.kind === 'OPTIDX' || k.startsWith('OPT:')) {
+          lastOptTickAtRef.current = Math.max(lastOptTickAtRef.current, now - age);
+          if (v.tradingSymbol) batch.push([`OPT:${v.tradingSymbol.toUpperCase()}`, tick]);
           if (v.underlying && v.expiry && v.strike && v.optType) {
-            next[`${String(v.underlying).toUpperCase()}|${v.expiry}|${Math.round(v.strike)}|${String(v.optType).toUpperCase()}`] = v;
+            batch.push([`${v.underlying.toUpperCase()}|${v.expiry}|${Math.round(v.strike)}|${v.optType.toUpperCase()}`, tick]);
           }
+        }
+      }
+      setLiveTicks(prev => {
+        const next: Record<string, LiveTickEntry> = snapshot ? {} : { ...prev };
+        if (source === 'heartbeat' || source === 'poll') {
+          for (const [key, v] of Object.entries(next)) {
+            if (now - (v.clientReceivedAt ?? v.receivedAt) > 60_000) delete next[key];
+          }
+        }
+        for (const [key, tick] of batch) {
+          const prior = next[key];
+          if (prior && (tick.receivedAt < prior.receivedAt ||
+            (tick.receivedAt === prior.receivedAt && (tick.seq ?? 0) <= (prior.seq ?? 0)))) continue;
+          next[key] = tick;
         }
         return next;
       });
-    };
-
-    const scheduleFlush = () => {
-      if (closed) return;
-      const elapsed = Date.now() - lastFlushAt;
-      if (flushTimer == null && elapsed >= 100) {
-        flush();
-        return;
-      }
-      if (flushTimer != null) return;
-      flushTimer = setTimeout(flush, Math.max(10, 100 - elapsed));
-    };
-
-    const queuePayload = (d: { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus; seq?: number }, immediate = false) => {
-      const nowClient = Date.now();
-      lastEventAt = nowClient;
-      setSseConnected(true);
-      sseConnectedRef.current = true;
-      if (d.angel) {
-        pendingAngel = d.angel;
-        if (typeof d.angel.seq === 'number') lastSeqRef.current = Math.max(lastSeqRef.current, d.angel.seq);
-      }
-      if (typeof d.seq === 'number') lastSeqRef.current = Math.max(lastSeqRef.current, d.seq);
-      if (d.ticks) {
-        for (const [k, v] of Object.entries(d.ticks)) {
-          pendingTicks[k] = { ...v, clientReceivedAt: nowClient };
-          if (v.kind === 'OPTIDX' || k.startsWith('OPT:')) {
-            lastOptTickAtRef.current = nowClient;
-          }
-        }
-      }
-      if (immediate) {
-        if (flushTimer != null) { clearTimeout(flushTimer); flushTimer = null; }
-        flush();
-      } else {
-        scheduleFlush();
-      }
     };
 
     const closeEs = () => {
@@ -800,19 +790,19 @@ export function NseFnoTab() {
         try {
           retryMs = 1_000;
           const d = JSON.parse(ev.data) as { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus; seq?: number };
-          queuePayload(d, true);
+          queuePayload(d, 'snapshot');
         } catch { /* ignore */ }
       });
       es.addEventListener('tick', (ev: MessageEvent) => {
         try {
           const d = JSON.parse(ev.data) as { ticks?: Record<string, AngelLiveTick>; angel?: AngelOneStatus; seq?: number };
-          queuePayload(d, false);
+          queuePayload(d, 'tick');
         } catch { /* ignore */ }
       });
       es.addEventListener('heartbeat', (ev: MessageEvent) => {
         try {
           const d = JSON.parse(ev.data) as { angel?: AngelOneStatus; seq?: number };
-          queuePayload(d, true);
+          queuePayload(d, 'heartbeat');
         } catch { /* ignore */ }
       });
     };
@@ -836,34 +826,13 @@ export function NseFnoTab() {
       const optQuietInSession = sessionOpenRef.current && (nowMs - lastOptTickAtRef.current > 3_500);
       if (sseConnectedRef.current && !optQuietInSession) return;
       fallbackBusy = true;
+      const pollGeneration = generation;
       try {
         const qs = lastSeqRef.current >= 0 ? `?sinceSeq=${lastSeqRef.current}` : '';
         const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/live-ticks${qs}`, { signal: AbortSignal.timeout(4000) });
         if (r.ok) {
           const d = await r.json() as { ok?: boolean; seq?: number; angel?: AngelOneStatus; ticks?: Record<string, AngelLiveTick> };
-          if (d?.ok) {
-            if (d.angel) setAngelStatus(d.angel);
-            if (typeof d.seq === 'number') lastSeqRef.current = Math.max(lastSeqRef.current, d.seq);
-            const entries = d.ticks ? Object.entries(d.ticks) : [];
-            if (entries.length > 0) {
-              const clientAt = Date.now();
-              setLiveTicks(prev => {
-                const next = { ...prev };
-                for (const [k, v] of entries) {
-                  const enriched: LiveTickEntry = { ...v, clientReceivedAt: clientAt };
-                  next[k] = enriched;
-                  if (v.tradingSymbol) next[`OPT:${String(v.tradingSymbol).toUpperCase()}`] = enriched;
-                  if (v.underlying && v.expiry && v.strike && v.optType) {
-                    next[`${String(v.underlying).toUpperCase()}|${v.expiry}|${Math.round(v.strike)}|${String(v.optType).toUpperCase()}`] = enriched;
-                  }
-                  if (v.kind === 'OPTIDX' || k.startsWith('OPT:')) {
-                    lastOptTickAtRef.current = clientAt;
-                  }
-                }
-                return next;
-              });
-            }
-          }
+          if (d?.ok && generation === pollGeneration) queuePayload(d, 'poll');
         }
       } catch { /* non-fatal */ } finally {
         fallbackBusy = false;
@@ -898,7 +867,6 @@ export function NseFnoTab() {
       clearInterval(watchdog);
       clearInterval(fallbackPoll);
       if (reconnectTimer != null) clearTimeout(reconnectTimer);
-      if (flushTimer != null) clearTimeout(flushTimer);
       if (hideTimer != null) clearTimeout(hideTimer);
       closeEs();
       setSseConnected(false);

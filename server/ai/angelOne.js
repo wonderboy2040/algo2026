@@ -4,7 +4,7 @@
 // Full Angel One integration modelled directly on
 // `market-lab-main/lab/angel.py` and extended with SmartAPI v1
 // NFO / BFO (NIFTY & SENSEX Weekly Options) + NSE Equity order
-// placement, fill verification, and live 250ms tick streaming:
+// placement, fill verification, and live tick streaming (100ms SSE batches):
 //   • Auth: API Key + Client Code + MPIN + TOTP (RFC 6238 SHA1)
 //   • Scrip Master: OpenAPIScripMaster.json (OPTIDX NFO/BFO + NSE EQ)
 //   • Stream: wss://smartapisocket.angelone.in/smart-stream (WS 2.0 binary)
@@ -1090,7 +1090,7 @@ function recordMinuteOhlc(symKey, ltp, tsSec, vol) {
 }
 
 export function ingestAngelParsedTick(parsed) {
-  if (!parsed || !(parsed.ltp > 0)) return false;
+  if (!parsed || !Number.isFinite(parsed.ltp) || !(parsed.ltp > 0)) return false;
   const tk = `${parsed.exchangeType}:${parsed.token}`;
   const meta = _tokenMeta.get(tk);
   const aliases = _tokenRegistry.get(tk);

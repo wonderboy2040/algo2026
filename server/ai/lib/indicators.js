@@ -82,12 +82,29 @@ export function macd(closes, fast = 12, slow = 26, signal = 9) {
   if (firstIdx < 0) return null;
   const tail = macdLine.slice(firstIdx).filter(v => v != null);
   if (tail.length < signal) return null;
-  const sig = ema(tail, signal);
+  // Compare each histogram to its own signal EMA, not today’s EMA twice.
+  const previousSignal = ema(tail.slice(0, -1), signal);
+  if (previousSignal == null) return null;
+  const sig = previousSignal + (tail.at(-1) - previousSignal) * 2 / (signal + 1);
   const m = tail[tail.length - 1];
   const prevM = tail[tail.length - 2] ?? m;
   const hist = m - sig;
-  const prevHist = prevM - sig;
+  const prevHist = prevM - previousSignal;
   return { macd: m, signal: sig, hist, histSlope: hist - prevHist };
+}
+
+// A fading histogram cannot confirm an RSI-only continuation. Keep
+// single-indicator warmup votes, but abstain on contradictory evidence.
+export function momentumAgreement(r, m, threshold = 54) {
+  if (r != null && (!Number.isFinite(r) || r < 0 || r > 100)) return 'NEUTRAL';
+  if (!m) {
+    if (r == null) return 'NEUTRAL';
+    return r >= threshold ? 'BULL' : r <= 100 - threshold ? 'BEAR' : 'NEUTRAL';
+  }
+  if (!Number.isFinite(m.hist) || !Number.isFinite(m.histSlope)) return 'NEUTRAL';
+  if (m.hist > 0 && m.histSlope >= 0 && (r == null || r >= 50)) return 'BULL';
+  if (m.hist < 0 && m.histSlope <= 0 && (r == null || r <= 50)) return 'BEAR';
+  return 'NEUTRAL';
 }
 
 // ---------------- ATR (Wilder) ----------------

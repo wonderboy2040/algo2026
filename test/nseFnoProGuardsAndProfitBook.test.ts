@@ -50,6 +50,13 @@ const mockAngelStatus = vi.fn();
 const mockAngelPositions = vi.fn();
 const _angelTicks = new Map<string, { ltp: number; receivedAt: number; exchangeTime?: number }>();
 
+// A simulated entry must not call the real exchange for divergence validation.
+vi.mock('../server/ai/data.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../server/ai/data.js')>(),
+  fetchNSEOptionChain: vi.fn(async () => ({ ok: true, expiry: '2026-12-17',
+    rows: [{strike: 24800, CE: {ltp:120}, PE: {ltp:115}}] })),
+}));
+
 vi.mock('../server/ai/angelOne.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../server/ai/angelOne.js')>();
   return {

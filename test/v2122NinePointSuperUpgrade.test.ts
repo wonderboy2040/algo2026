@@ -1082,7 +1082,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
     }
   }, 45_000);
 
-  it('14) MTF Dual Board LONG & SHORT Signal Accuracy — strict emaDir/ICT/SMC/FVG alignment, symmetric liveAlignedTrigger, and score cap <=74 when unverified', async () => {
+  it('14) MTF Dual Board LONG & SHORT Signal Accuracy — strict emaDir/ICT/SMC/FVG alignment, symmetric exhaustion veto, and score cap <=74 when unverified', async () => {
     const makeHealthyTrendCandles = (count = 220, startPrice = 100, stepPct = 0.0018, dir: 1 | -1 = 1, intervalMs = 300_000) => {
       const out = [];
       let px = startPrice;
@@ -1134,11 +1134,15 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
       candlesFor: async (_s: string, _m: string, tf: string) => (tf === '15m' ? bull15m : bull5m),
     });
     expect(longRow.side).toBe('LONG');
-    console.log('DBG14', { dv: longRow.directionVerified, pk: longRow.pakkaDirectionLabel, tf: longRow.triggerFired, ae: longRow.autoEligible, note: (longRow as any).directionNote, conf: (longRow as any).directionConflict, reason: (longRow as any).directionReason });
-    expect(longRow.directionVerified).toBe(true);
-    expect(longRow.pakkaDirectionLabel).toBe('PAKKA LONG');
-    expect(longRow.triggerFired).toBe(true);
-    expect(longRow.autoEligible).toBe(true);
+    // This fixture ends at the prior range extreme. Agreement is not an
+    // entry trigger when the action candle also signals reversal risk.
+    expect(longRow.trigger.reversalRisk).toBe(true);
+    expect(longRow.context.exhausted).toBe(true);
+    expect(longRow.directionVerified).toBe(false);
+    expect(longRow.pakkaDirectionLabel).toBe('WAIT-LONG');
+    expect(longRow.triggerFired).toBe(false);
+    expect(longRow.autoEligible).toBe(false);
+    expect(longRow.superScore).toBeLessThanOrEqual(74);
 
     const bear15m = makeHealthyTrendCandles(120, 150, 0.0018, -1, 900_000);
     const bear5m = makeHealthyTrendCandles(120, 135, 0.0014, -1, 300_000);
@@ -1150,10 +1154,13 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
       candlesFor: async (_s: string, _m: string, tf: string) => (tf === '15m' ? bear15m : bear5m),
     });
     expect(shortRow.side).toBe('SHORT');
-    expect(shortRow.directionVerified).toBe(true);
-    expect(shortRow.pakkaDirectionLabel).toBe('PAKKA SHORT');
-    expect(shortRow.triggerFired).toBe(true);
-    expect(shortRow.autoEligible).toBe(true);
+    expect(shortRow.trigger.reversalRisk).toBe(true);
+    expect(shortRow.context.exhausted).toBe(true);
+    expect(shortRow.directionVerified).toBe(false);
+    expect(shortRow.pakkaDirectionLabel).toBe('WAIT-SHORT');
+    expect(shortRow.triggerFired).toBe(false);
+    expect(shortRow.autoEligible).toBe(false);
+    expect(shortRow.superScore).toBeLessThanOrEqual(74);
   });
 
   it('15) Anti-Reversal & Pure 8 Institutional Indicators Upgrade: removes useless indicators, blocks counter-candle/climax entries, enforces >=1.15xATR stop floor, and guards live quote reversals in mtfAutoTick', async () => {

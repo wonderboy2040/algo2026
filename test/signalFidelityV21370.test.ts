@@ -391,9 +391,9 @@ describe('v21.37.0 — tick wiring (fidelity + churn)', () => {
     expect(out.skipped.join(' ')).toMatch(/entry quality consensus blocked.*CHOP regime/);
   });
 
-  it('v21.44.1 measure-first default shadow: a lone CHOP fidelity veto warns but does not block', async () => {
+  it('v21.44.1 measure-first explicit shadow: a lone CHOP fidelity veto warns but does not block', async () => {
     __resetMtfAutoForTests({
-      config: { enabled: true, executionMode: 'paper', desks: { india: false, crypto: true } },
+      config: { entryQualityConsensus: 'shadow', enabled: true, executionMode: 'paper', desks: { india: false, crypto: true } },
     });
     expect(loadMtfAutoConfig().entryQualityConsensus).toBe('shadow');
     const { paper, calls } = fakePaper();

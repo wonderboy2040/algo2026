@@ -37,6 +37,7 @@ import {
   emaSeries,
   fibonacciRetracement,
   macd,
+  momentumAgreement,
   rsi,
   stochastic,
   supertrend,
@@ -123,7 +124,7 @@ function resampleBars(bars, bucketMin = 15) {
  * Updates the active bar's close/high/low (or appends current live candle) with `liveSpot`
  * so SuperTrend / EMA / ORB15 react immediately even if Yahoo 5m bars lag by a few minutes.
  */
-function patchLiveSpotIntoBars(bars, liveSpot, tfMin = 5) {
+export function patchLiveSpotIntoBars(bars, liveSpot, tfMin = 5) {
   const arr = Array.isArray(bars)
     ? bars.filter(b => Number.isFinite(b?.close) && Number.isFinite(b?.open)).map(b => ({ ...b }))
     : [];
@@ -140,12 +141,12 @@ function patchLiveSpotIntoBars(bars, liveSpot, tfMin = 5) {
   const lastDay = istTimeParts(last.time).day;
   const nowParts = istTimeParts(Date.now());
   // Patch only when we're actively within today's live market day/session and reasonably close in time
-  if (lastDay === nowParts.day && nowParts.mins >= 9 * 60 + 15 && nowParts.mins <= 15 * 60 + 35) {
-    if (nowBucket <= last.time + stepMs) {
+  if (lastDay === nowParts.day && nowParts.mins >= 9 * 60 + 15 && nowParts.mins < 15 * 60 + 30) {
+    if (nowBucket === last.time) {
       last.close = sp;
       last.high = Math.max(last.high, sp);
       last.low = Math.min(last.low, sp);
-    } else if (nowBucket - last.time <= 6 * stepMs) {
+    } else if (nowBucket === last.time + stepMs) {
       arr.push({
         time: nowBucket,
         open: last.close,
@@ -446,13 +447,7 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
   }
 
   if (rsi5 != null || macd5 != null) {
-    const rBull = rsi5 != null && rsi5 >= 54;
-    const rBear = rsi5 != null && rsi5 <= 46;
-    const mBull = macd5 != null && macd5.hist > 0 && macd5.histSlope >= 0;
-    const mBear = macd5 != null && macd5.hist < 0 && macd5.histSlope <= 0;
-    let state = 'NEUTRAL';
-    if ((rBull && (!macd5 || macd5.hist >= 0)) || (mBull && (rsi5 == null || rsi5 >= 50))) state = 'BULL';
-    else if ((rBear && (!macd5 || macd5.hist <= 0)) || (mBear && (rsi5 == null || rsi5 <= 50))) state = 'BEAR';
+    const state = momentumAgreement(rsi5, macd5, 54);
     addCheck(
       'rsi_macd',
       'RSI & MACD Slope',
@@ -460,7 +455,7 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
       state,
       `RSI ${r1(rsi5) ?? '—'} · Hist ${macd5 ? r2(macd5.hist) : '—'}`,
       10,
-      `RSI(14)=${r1(rsi5) ?? '—'}${rsi5 > 76 ? ' (Overbought!)' : rsi5 < 24 ? ' (Oversold!)' : ''} · MACD hist=${macd5 ? r2(macd5.hist) : '—'}`,
+      `RSI(14)=${r1(rsi5) ?? '—'}${rsi5 > 76 ? ' (Overbought!)' : rsi5 != null && rsi5 < 24 ? ' (Oversold!)' : ''} · MACD hist=${macd5 ? r2(macd5.hist) : '—'}`,
     );
   }
 
@@ -1192,6 +1187,28 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   };
 }
 
+// Share tick-driven indicator work across SSE clients and cached board reads.
+// Only raw anchors are retained; every read includes ALL intervening WS highs/lows.
+const liveLabs = new Map();
+export function liveIndexLabs(ticks) {
+  const result = {};
+  for (const sym of NSE_FNO_INDICES) {
+    const tick = ticks?.[sym];
+    const ctx = liveLabs.get(sym);
+    if (!ctx || !tick || !(tick.ltp > 0) || Date.now() - ctx.at > 45_000 || Date.now() - tick.receivedAt > 5000) continue;
+    try {
+      if (ctx.seq !== tick.seq || !ctx.lab) {
+        const b5 = getAngelStitchedBars(sym, 5, ctx.base5);
+        const b15 = getAngelStitchedBars(sym, 15, ctx.base15);
+        ctx.lab = computeMarketLabIndex(sym, b5, b15, tick.ltp, ctx.desk);
+        ctx.seq = tick.seq;
+      }
+      if (ctx.lab.available) result[sym] = ctx.lab;
+    } catch { /* Indicator failures must never interrupt price delivery. */ }
+  }
+  return result;
+}
+
 export function applyLiveAngelOverlay(payload) {
   if (!payload || typeof payload !== 'object') return payload;
   const angelFeed = angelPublicStatus();
@@ -1204,6 +1221,7 @@ export function applyLiveAngelOverlay(payload) {
     if (t && t.ltp > 0) {
       nextIndices[sym] = {
         ...idx,
+        marketLab: liveIndexLabs({ [sym]: t })[sym] ?? idx.marketLab,
         spot: t.ltp,
         spotChangePct: t.change ?? idx.spotChangePct,
         spotSource: t.source || 'angel-ws',
@@ -1544,6 +1562,12 @@ export async function buildNseFnoBoard(deps, opts = {}) {
         };
       }
 
+      liveLabs.clear();
+      if (useAngel && sessionOpen) {
+        const at = Date.now();
+        liveLabs.set('NIFTY', { at, base5: n5, base15: n15, desk: deskMap.NIFTY });
+        liveLabs.set('SENSEX', { at, base5: s5, base15: s15, desk: deskMap.SENSEX });
+      }
       const payload = applyLiveAngelOverlay({
         ok: true,
         asOf: Date.now(),
@@ -1572,5 +1596,6 @@ export async function buildNseFnoBoard(deps, opts = {}) {
 }
 
 export function __clearNseFnoBoardCacheForTests() {
+  liveLabs.clear();
   _boardCache = { at: 0, promise: null, data: null };
 }
