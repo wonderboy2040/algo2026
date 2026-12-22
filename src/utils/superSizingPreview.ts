@@ -105,12 +105,14 @@ export function computeSuperSizingPreview(
   const isStrongTrend = regime.includes('STRONG TRENDING') || regime.includes('SQUEEZE') || tier === 'ELITE';
   const r1Default = volClass === 'EXTREME' ? 1.25 : isStrongTrend ? 1.50 : 1.35;
   const r2Default = volClass === 'EXTREME' ? 1.90 : isStrongTrend ? 2.55 : 2.15;
-  const rrT1 = entry > 0 && riskDist > 0 && t1 > 0
-    ? +Math.max(r1Default, Math.abs(t1 - entry) / riskDist).toFixed(2)
-    : r1Default;
-  const rrT2 = entry > 0 && riskDist > 0 && t2 > 0
-    ? +Math.max(r2Default, Math.abs(t2 - entry) / riskDist).toFixed(2)
-    : r2Default;
+  const sideStr = String(row.side || '').toUpperCase();
+  const isLong = sideStr === 'LONG' || (!sideStr && Number(row.dir) > 0);
+  const validT1 = t1 > 0 && (isLong ? t1 > entry : t1 < entry);
+  const validT2 = t2 > 0 && (isLong ? t2 > entry : t2 < entry);
+  const rawR1 = entry > 0 && riskDist > 0 && validT1 ? Math.abs(t1 - entry) / riskDist : 0;
+  const rawR2 = entry > 0 && riskDist > 0 && validT2 ? Math.abs(t2 - entry) / riskDist : 0;
+  const rrT1 = rawR1 > 0 ? +rawR1.toFixed(2) : r1Default;
+  const rrT2 = rawR2 > rrT1 ? +rawR2.toFixed(2) : +Math.max(rrT1 + 0.5, r2Default).toFixed(2);
 
   return {
     walletDeployPct,

@@ -180,6 +180,27 @@ function build5mSampleCandles({ bull = true } = {}) {
   return bars;
 }
 
+/**
+ * v21.54: the raw sample-candle market lab is deliberately stretched (RSI5m
+ * 97.3, VWAP +4.9 ATR) — it now models a CHASE setup that the extension
+ * penalty blocks. This helper keeps the same trend alignment but resets
+ * momentum to a fresh, non-extended entry (RSI 58, BB%B 0.66, VWAP 0.4 ATR).
+ */
+function buildFreshQualifyingMl() {
+  const base = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+  return {
+    ...base,
+    vwap: 24955,
+    spot: 24965,
+    indicators: {
+      ...(base.indicators || {}),
+      rsi5m: 58,
+      bollinger5m: { ...((base.indicators?.bollinger5m as Record<string, unknown>) || {}), percentB: 0.66 },
+      atr5m: 25,
+    },
+  };
+}
+
 const SAMPLE_LIVE_CARD = {
   kind: 'option-signal',
   name: 'Nifty50 15Dec 24800 CE',
@@ -202,6 +223,8 @@ const SAMPLE_LIVE_CARD = {
   perLotRisk: 1500,
   perLotReward: 2550,
   rr: 1.7,
+  // Synthesized board cards always carry POP; keep the fixture realistic.
+  pop: 62,
   aiScore: 84,
   tier: 'STRONG',
   strongSignal: true,
@@ -333,12 +356,30 @@ describe('v21.53 NSE F&O — Market-Lab SMC + Strong Trade Board scoring', () =>
   });
 
   it('scoreFnoBoardCandidate qualifies fresh aligned ELITE/STRONG while capping BS-model chains', () => {
-    const bullMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+    // v21.54 [EXTENSION-RISK PENALTY]: the raw sample-candle lab is stretched
+    // (RSI5m 97.3, BB%B 0.91, VWAP +4.9 ATR) → severe chase, cannot qualify.
+    const stretchedMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+    const stretched = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, stretchedMl, { sessionOpen: true, istMin: 615 });
+    expect(stretched.strongBoardQualified).toBe(false);
+    expect(stretched.extensionRisk.severe).toBe(true);
+    expect(stretched.gates.extensionOk).toBe(false);
+    expect(stretched.fusedScore).toBeLessThanOrEqual(79);
+
+    // Fresh (non-extended) aligned setup still qualifies ELITE/STRONG.
+    const bullMl = buildFreshQualifyingMl();
     const strong = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, bullMl, { sessionOpen: true, istMin: 615 });
+    expect(strong.extensionRisk.penalty).toBe(0);
     expect(strong.strongBoardQualified).toBe(true);
     expect(strong.tier).toBe('ELITE');
     expect(strong.fusedScore).toBeGreaterThanOrEqual(85);
     expect(strong.gates.chainFresh).toBe(true);
+
+    // v21.54 POP gate: low POP cannot qualify even with trend alignment.
+    const lowPop = scoreFnoBoardCandidate({ ...SAMPLE_LIVE_CARD, pop: 25 }, bullMl, { sessionOpen: true, istMin: 615 });
+    expect(lowPop.gates.popOk).toBe(false);
+    expect(lowPop.strongBoardQualified).toBe(false);
+    const highPop = scoreFnoBoardCandidate({ ...SAMPLE_LIVE_CARD, pop: 80 }, bullMl, { sessionOpen: true, istMin: 615 });
+    expect(highPop.fusedScore).toBeGreaterThan(scoreFnoBoardCandidate({ ...SAMPLE_LIVE_CARD, pop: 35 }, bullMl, { sessionOpen: true, istMin: 615 }).fusedScore);
 
     const capped = scoreFnoBoardCandidate(
       { ...SAMPLE_LIVE_CARD, liveChain: false, chainFresh: false, source: 'bs-model-sensex-always', scoreCap: 74 },
@@ -369,6 +410,9 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     vi.clearAllMocks();
     fs.mkdirSync(SCRATCH, { recursive: true });
     __resetNseFnoEngineForTests();
+    // v21.54: honour the new risk caps while allowing the ₹1,500 SL-risk fixture
+    // (per-trade ≤ 50% and combined ≤ 75% of dailyMaxLossINR).
+    updateNseFnoConfig({ dailyMaxLossINR: 20000 });
     __resetAngelForTests();
     _angelTicks.clear();
     __setAngelScripsForTests([
@@ -396,9 +440,8 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     mockAngelCancel.mockResolvedValue(true);
     mockAngelPositions.mockResolvedValue([]);
 
-    const bullMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
     _mockBoardTrades = [
-      scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, bullMl, { sessionOpen: true, istMin: 615 }),
+      scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, buildFreshQualifyingMl(), { sessionOpen: true, istMin: 615 }),
     ];
   });
 
@@ -514,8 +557,10 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     expect(res.mode).toBe('paper');
     expect(mockOpenPaper).toHaveBeenCalledTimes(1);
 
-    // Reset engine state; SL exit 40 min ago -> past 30m post-SL lockout -> allowed
+    // v21.54: reset engine state; SL exit 40m ago is past the 30m time lockout
+    // BUT still blocked until a FRESH setup reset appears for NIFTY|CE.
     __resetNseFnoEngineForTests();
+    updateNseFnoConfig({ dailyMaxLossINR: 20000 });
     mockOpenPaper.mockClear();
     toggleNseFnoAuto({ enabled: true, mode: 'paper' });
     mockPaperSummary.mockReturnValue({
@@ -524,8 +569,91 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     });
     res = await nseFnoAutoTick({});
     expect(res.ok).toBe(true);
+    expect(res.idle).toBe('no-qualified-setup');
+    expect(mockOpenPaper).not.toHaveBeenCalled();
+  });
+
+  it('v21.54 post-SL re-entry requires the stale setup to disappear (reset) before a fresh setup can trade', async () => {
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    const closedAt = Date.now() - 40 * 60_000;
+    mockPaperSummary.mockReturnValue({
+      open: [],
+      closedToday: [{
+        assetKind: 'OPTION', underlying: 'NIFTY', optType: 'CE',
+        source: 'nse-fno-auto-paper', closeReason: 'SL_HIT', closedAt,
+      }],
+    });
+    // Stale setup still on the board → blocked despite expired lockout.
+    let res = await nseFnoAutoTick({});
+    expect(res.idle).toBe('no-qualified-setup');
+    expect(mockOpenPaper).not.toHaveBeenCalled();
+
+    // Setup disappears once → reset observed and stamped.
+    const saved = _mockBoardTrades;
+    _mockBoardTrades = [];
+    res = await nseFnoAutoTick({});
+    expect(res.idle).toBe('no-qualified-setup');
+    const resetAt = Number(loadNseFnoState().setupResets?.['paper:NIFTY|CE']);
+    expect(resetAt).toBeGreaterThan(closedAt);
+
+    // Fresh setup appears after the reset → entry allowed again.
+    _mockBoardTrades = saved;
+    res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
     expect(res.mode).toBe('paper');
     expect(mockOpenPaper).toHaveBeenCalledTimes(1);
+  });
+
+  it('v21.54 paper mode enforces the daily loss cap (no new entries after −dailyMaxLossINR)', async () => {
+    updateNseFnoConfig({ dailyMaxLossINR: 1000 });
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    mockPaperSummary.mockReturnValue({
+      open: [],
+      closedToday: [{
+        assetKind: 'OPTION', underlying: 'NIFTY', optType: 'PE', source: 'nse-fno-auto-paper',
+        closeReason: 'FNO_GUARD', realizedPnl: -1300, netPnl: -1350, closedAt: Date.now() - 5 * 60_000,
+      }],
+    });
+    const res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(res.idle).toBe('daily-loss-cap');
+    expect(mockOpenPaper).not.toHaveBeenCalled();
+  });
+
+  it('v21.54 paper auto entry blocks when SL risk exceeds the per-trade cap (default ₹1,000 daily cap → ₹500/trade)', async () => {
+    __resetNseFnoEngineForTests();
+    updateNseFnoConfig({ dailyMaxLossINR: 1000 });
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    mockPaperSummary.mockReturnValue({ open: [], closedToday: [] });
+    // SAMPLE_LIVE_CARD SL risk = (112−92)×75 = ₹1,500 > ₹500 per-trade cap.
+    const res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(res.idle).toBe('no-qualified-setup');
+    expect(mockOpenPaper).not.toHaveBeenCalled();
+  });
+
+  it('v21.54 NIFTY open blocks a SENSEX auto entry (one correlated exposure bucket)', async () => {
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    const saved = _mockBoardTrades;
+    const sensexCard = {
+      ...SAMPLE_LIVE_CARD,
+      name: 'Sensex 81600 CE', symbol: 'SENSEX', type: 'CE', strike: 81600,
+      entry: 315, stopLoss: 290, target: 400, ltp: 315, perLotCost: 6300,
+      perLotRisk: 500, perLotReward: 1700, lotSize: 20,
+    };
+    _mockBoardTrades = [scoreFnoBoardCandidate(sensexCard, buildFreshQualifyingMl(), { sessionOpen: true, istMin: 615 })];
+    mockPaperSummary.mockReturnValue({
+      open: [{
+        id: 77, assetKind: 'OPTION', underlying: 'NIFTY', optType: 'CE', strike: 24800,
+        qty: 1, lotSize: 75, entry: 112, stopLoss: 92, source: 'nse-fno-auto-paper',
+      }],
+      closedToday: [],
+    });
+    const res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(res.idle).toBe('no-qualified-setup');
+    expect(mockOpenPaper).not.toHaveBeenCalled();
+    _mockBoardTrades = saved;
   });
 
   it('auto live mode places Angel One NFO entry + STOPLOSS_LIMIT and prevents duplicate SELL when SL fills', async () => {
@@ -712,7 +840,9 @@ describe('v21.54 NSE F&O — Real-Time Trend-Follow Engine & Signal Synthesis', 
         ok: true,
         source: 'angel-ws-chain',
         venue: 'NSE',
-        expiry: '2026-12-15',
+        // v21.54: use a non-expiry weekly contract — the new POP-weighted score
+        // deliberately cannot mark a near-zero-POP 0DTE lottery card ELITE.
+        expiry: '2026-12-22',
         lotSize: 75,
         spot: 24965,
         rows: [
@@ -724,14 +854,17 @@ describe('v21.54 NSE F&O — Real-Time Trend-Follow Engine & Signal Synthesis', 
 
       // Inject live Angel WS ticks on NIFTY CE contracts
       const now = Date.now();
-      _angelTicks.set('NIFTY|2026-12-15|24900|CE', { ltp: 161.2, receivedAt: now, tradingSymbol: 'NIFTY15DEC2624900CE', token: '51101' } as any);
-      _angelTicks.set('NIFTY|2026-12-15|24950|CE', { ltp: 121.5, receivedAt: now, tradingSymbol: 'NIFTY15DEC2624950CE', token: '51102' } as any);
-      _angelTicks.set('NIFTY|2026-12-15|25000|CE', { ltp: 86.0, receivedAt: now, tradingSymbol: 'NIFTY15DEC2625000CE', token: '51103' } as any);
+      _angelTicks.set('NIFTY|2026-12-22|24900|CE', { ltp: 161.2, receivedAt: now, tradingSymbol: 'NIFTY22DEC2624900CE', token: '51101' } as any);
+      _angelTicks.set('NIFTY|2026-12-22|24950|CE', { ltp: 121.5, receivedAt: now, tradingSymbol: 'NIFTY22DEC2624950CE', token: '51102' } as any);
+      _angelTicks.set('NIFTY|2026-12-22|25000|CE', { ltp: 86.0, receivedAt: now, tradingSymbol: 'NIFTY22DEC2625000CE', token: '51103' } as any);
 
       const cards = synthesizeTrendOptionCards('NIFTY', modelDesk, bullMl, 24965);
       expect(cards.length).toBe(3);
       expect(cards.every(c => c.liveChain === true && c.chainFresh === true && c.tickSource === 'angel-ws')).toBe(true);
-      const scored = cards.map(c => scoreFnoBoardCandidate(c, bullMl, { sessionOpen: true, istMin: 615 }));
+      const freshMl = buildFreshQualifyingMl();
+      const scored = cards.map(c => scoreFnoBoardCandidate(c, freshMl, { sessionOpen: true, istMin: 615 }));
+      // v21.54: the raw stretched lab would be extension-blocked; on a fresh
+      // non-extended lab the unlocked live-chain cards qualify STRONG/ELITE.
       expect(scored.some(s => s.strongBoardQualified === true && (s.tier === 'STRONG' || s.tier === 'ELITE'))).toBe(true);
 
       // Sideways chop with allowNeutralWatch returns Watch cards (never blank) while keeping strongBoardQualified false

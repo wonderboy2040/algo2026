@@ -911,7 +911,10 @@ export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = n
 
     const rrScore = rr != null ? Math.max(0, Math.min(1, rr / 2.2)) * 100 : 0;
     const deltaFit = g.delta != null ? Math.max(0, 100 - (Math.abs(Math.abs(g.delta) - 0.5) / 0.5) * 100) : 50;
-    const rawScore = 0.42 * confScore + 0.18 * (pop ?? 45) + 0.20 * rrScore + 0.20 * deltaFit + (confluence.score || 0);
+    // v21.54 [POP WEIGHT UP]: trend-confluence confidence was dominating the
+    // model score (0.42) while POP-at-expiry carried only 0.18 — cheap OTM
+    // lottery tickets could still print ELITE. POP now carries 0.26.
+    const rawScore = 0.34 * confScore + 0.26 * (pop ?? 45) + 0.20 * rrScore + 0.20 * deltaFit + (confluence.score || 0);
     const aiScore = Math.max(30, Math.min(scoreCap, Math.round(rawScore)));
     const tier = dir === 0
       ? (aiScore >= 65 ? 'ACTION' : 'WATCH')
@@ -1034,6 +1037,67 @@ export function computeOptionCostEstimate({ venue = 'NSE', entry = 100, target =
 }
 
 /**
+ * v21.54 [EXTENSION-RISK PENALTY]:
+ * Trend-confluence scores were rewarding entries AFTER the move had already
+ * stretched (RSI 17–30 + BB%B ≤ 0.2 + EXTREME_DISCOUNT on PE, mirrored on CE).
+ * Those are chase entries: a small mean-reversion bounce hits the premium SL.
+ * This pure helper measures how extended price is IN THE TRADE'S DIRECTION:
+ *   • RSI5m beyond 68 (CE) / below 32 (PE), max 6 pts at 82/18
+ *   • BB%B beyond 0.80 (CE) / below 0.20 (PE), max 6 pts at 1.0/0.0
+ *   • Spot distance from VWAP beyond 1 ATR, max 5 pts at 3 ATR
+ * Total capped at 15 pts. ≥ 9 pts = severe chase (strong-board gate blocks it).
+ */
+export function computeFnoExtensionRisk(marketLab, sideSign = 1) {
+  const ind = marketLab?.indicators || {};
+  const rsi = Number(ind.rsi5m);
+  const bbB = Number(ind.bollinger5m?.percentB);
+  const spot = Number(marketLab?.spot);
+  const vwap = Number(marketLab?.vwap);
+  const atr = Number(ind.atr5m);
+  const dir = sideSign === -1 ? -1 : 1;
+  let penalty = 0;
+  const parts = [];
+  let rsiPenalty = 0;
+  let bbPenalty = 0;
+  let vwapPenalty = 0;
+  if (Number.isFinite(rsi)) {
+    const ext = dir === 1 ? (rsi - 68) / 14 : (32 - rsi) / 14;
+    if (ext > 0) {
+      rsiPenalty = Math.min(6, ext * 6);
+      penalty += rsiPenalty;
+      parts.push(`RSI5m ${r2(rsi)} ${dir === 1 ? 'overbought' : 'oversold'} −${rsiPenalty.toFixed(1)}`);
+    }
+  }
+  if (Number.isFinite(bbB)) {
+    const ext = dir === 1 ? (bbB - 0.80) / 0.20 : (0.20 - bbB) / 0.20;
+    if (ext > 0) {
+      bbPenalty = Math.min(6, ext * 6);
+      penalty += bbPenalty;
+      parts.push(`BB%B ${r2(bbB)} stretched −${bbPenalty.toFixed(1)}`);
+    }
+  }
+  let vwapDistAtr = null;
+  if (spot > 0 && vwap > 0 && atr > 0) {
+    vwapDistAtr = dir === 1 ? (spot - vwap) / atr : (vwap - spot) / atr;
+    const ext = (vwapDistAtr - 1.0) / 2.0;
+    if (ext > 0) {
+      vwapPenalty = Math.min(5, ext * 5);
+      penalty += vwapPenalty;
+      parts.push(`VWAP dist ${vwapDistAtr.toFixed(2)} ATR −${vwapPenalty.toFixed(1)}`);
+    }
+  }
+  const capped = Math.round(Math.min(15, penalty) * 10) / 10;
+  return {
+    penalty: capped,
+    severe: capped >= 9,
+    parts,
+    rsi5m: Number.isFinite(rsi) ? rsi : null,
+    percentB: Number.isFinite(bbB) ? bbB : null,
+    vwapDistAtr: vwapDistAtr != null ? +vwapDistAtr.toFixed(2) : null,
+  };
+}
+
+/**
  * Scores an option candidate against Real-Time Dual Trend Follow + 25-Strategy Ensemble
  * + SMC/ORB + Chain OI Confluence + AI Confirm + CostR reality.
  */
@@ -1082,7 +1146,9 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
       const fk = marketLab?.luxQuant?.fakeout || ls?.fakeout;
       if (ch?.available) {
         if (mlAligned && (ch.r2Trend ?? 0) >= 0.40 && !ch.isStretched) d += 2;
-        if (ch.isStretched && !ch.squeezeFired && ((sideSign === 1 && (ch.zScore ?? 0) >= 1.9) || (sideSign === -1 && (ch.zScore ?? 0) <= -1.9))) {
+        // v21.54: never skip stretch risk just because a squeeze fired — that
+        // exemption is what let 09:33/10:05 late chase entries score ELITE.
+        if (ch.isStretched && ((sideSign === 1 && (ch.zScore ?? 0) >= 1.9) || (sideSign === -1 && (ch.zScore ?? 0) <= -1.9))) {
           d -= 4;
         }
       }
@@ -1090,8 +1156,8 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
         const z = String(ls.dealingRange?.zone || '');
         if (sideSign === 1 && (z === 'DISCOUNT_OTE' || z === 'EXTREME_DISCOUNT') && (mlAligned || st5Dir === 1)) d += 2;
         else if (sideSign === -1 && (z === 'PREMIUM_OTE' || z === 'EXTREME_PREMIUM') && (mlAligned || st5Dir === -1)) d += 2;
-        else if (sideSign === 1 && z === 'EXTREME_PREMIUM' && !ch?.squeezeFired) d -= 3;
-        else if (sideSign === -1 && z === 'EXTREME_DISCOUNT' && !ch?.squeezeFired) d -= 3;
+        else if (sideSign === 1 && z === 'EXTREME_PREMIUM') d -= 3;
+        else if (sideSign === -1 && z === 'EXTREME_DISCOUNT') d -= 3;
       }
       if (sess?.available) {
         if (sideSign === 1 && sess.ibState === 'IB_BULL_EXPANSION') d += 1;
@@ -1105,7 +1171,13 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     }
     return d;
   })();
-  const mlDelta = mlDeltaBase;
+  const extension = computeFnoExtensionRisk(marketLab, sideSign);
+  // v21.54 [POP WEIGHT]: POP now also tilts the board rank directly (±6 pts
+  // around neutral 45). Synthesized aiScore already carries 26% POP weight;
+  // this keeps externally confirmed cards honest too. Missing POP = neutral.
+  const popVal = Number(card?.pop);
+  const popDelta = Number.isFinite(popVal) ? Math.max(-6, Math.min(6, (popVal - 45) * 0.15)) : 0;
+  const mlDelta = mlDeltaBase + popDelta - extension.penalty;
 
   let fusedScore = Math.max(10, Math.min(98, Math.round(baseScore + mlDelta)));
   if (!card?.liveChain || !card?.chainFresh) {
@@ -1114,11 +1186,16 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   }
   if (!cost.costOk) fusedScore = Math.min(fusedScore, 76);
   if (tf?.isChop) fusedScore = Math.min(fusedScore, 74);
+  // Severe extension cannot be ELITE/STRONG: cap below the 80 threshold.
+  if (extension.severe) fusedScore = Math.min(fusedScore, 79);
 
   let tier = 'WATCH';
   if (fusedScore >= 85 && card?.liveChain && card?.chainFresh) tier = 'ELITE';
   else if (fusedScore >= 80 && card?.liveChain && card?.chainFresh) tier = 'STRONG';
   else if (fusedScore >= 65) tier = 'ACTION';
+
+  const popNum = Number(card?.pop);
+  const popOk = Number.isFinite(popNum) ? popNum >= 40 : true;
 
   const gates = {
     chainFresh: !!(card?.liveChain && card?.chainFresh),
@@ -1131,6 +1208,8 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     aiConfirmOk: !card?.aiConflict,
     costOk: cost.costOk,
     rrOk: (Number(card?.rr) || 0) >= 1.25,
+    extensionOk: !extension.severe,
+    popOk,
     entryWindowOpen,
   };
 
@@ -1146,7 +1225,9 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     gates.chainFlowOk &&
     gates.aiConfirmOk &&
     gates.costOk &&
-    gates.rrOk
+    gates.rrOk &&
+    gates.extensionOk &&
+    gates.popOk
   );
 
   const marketLabReasons = [];
@@ -1160,6 +1241,9 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     marketLabReasons.push(`Lux Trap: ${marketLab.luxQuant.fakeout.kind}`);
   } else if (marketLab?.luxQuant?.session?.ibState && marketLab.luxQuant.session.ibState !== 'FORMING') {
     marketLabReasons.push(`IB60: ${marketLab.luxQuant.session.ibState}`);
+  }
+  if (extension.penalty > 0) {
+    marketLabReasons.push(`Extension risk −${extension.penalty}pts: ${extension.parts.join(', ')}`);
   }
   marketLabReasons.push(`Est cost ₹${cost.estCostPerLotINR}/lot (${cost.costR}R)`);
 
@@ -1183,6 +1267,10 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     marketLabReasons,
     costEstimate: cost,
     gates,
+    extensionRisk: extension,
+    popGate: { value: Number.isFinite(popNum) ? popNum : null, min: 40, ok: popOk },
+    scoreMeaning: 'trend-confluence setup rank (not a calibrated win probability)',
+    tierLabel: tier === 'ELITE' ? 'ELITE SETUP' : tier === 'STRONG' ? 'STRONG SETUP' : tier,
     liveEligibleNow: strongBoardQualified && entryWindowOpen,
     paperEligibleNow: !!(card?.tradeable && !card?.aiConflict && gates.costOk && entryWindowOpen),
   };

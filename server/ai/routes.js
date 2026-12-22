@@ -39,7 +39,7 @@ import { getSignals, getDeepSignal, getFreshSignalForExec, getFreshFuturesSignal
 // only ever called by /api/intraday-scanner, which no frontend polls).
 import { setScanSymbols as intradaySetScanSymbols, getLatestQuotes } from '../intraday/stream.js';
 import { getDirectionReport } from '../intraday/trackRecord.js';
-import { openPaperTrade as openPaperTradeExec, closePaperTrade as closePaperTradeExec, voidPaperTrade as voidPaperTradeExec, getPaperSummary as getPaperSummaryExec, updatePaperTradeStopLoss, updatePaperTradeT1ClosePct, updatePaperTradeTarget2, bookPaperT1Partial as bookPaperT1PartialExec, evaluatePaper } from '../intraday/paperTrading.js';
+import { openPaperTrade as openPaperTradeExec, closePaperTrade as closePaperTradeExec, voidPaperTrade as voidPaperTradeExec, getPaperSummary as getPaperSummaryExec, getPaperTradeById as getPaperTradeByIdExec, updatePaperTradeStopLoss, updatePaperTradeT1ClosePct, updatePaperTradeTarget2, bookPaperT1Partial as bookPaperT1PartialExec, evaluatePaper } from '../intraday/paperTrading.js';
 // v20.2 ACCOUNTABILITY: the board's ACTIONABLE signals (STRONG + ACTION
 // with a plan) feed the signal Track Record — the panel's "har published
 // signal track hota hai" promise is finally true for the board the user
@@ -260,7 +260,7 @@ import { buildAccuracyDashboard } from './accuracyDashboard.js';
 import { flagMatrixSnapshot, applyFlagChange } from './championChallenger.js';
 // v21.32.0 [PHASE B3]: latency P50/P95 lanes (honest upstream-feed measurement).
 import { latencyRecorder } from './lib/latencyStats.js';
-import { mtfAutoTick, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, resetMtfAutoQuota, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, symbolLeverageFor, computeWallet95Deployment, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
+import { mtfAutoTick, mtfAutoTimeStopSweep, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, resetMtfAutoQuota, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, symbolLeverageFor, computeWallet95Deployment, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
 import { evaluateFastExitTripwire, evaluateAdverseProtectiveExit } from './tradeGuards.js';
 import { startSniper, stopSniper, sniperStatus, setSniperTriggerHandler } from './sniperEntryEngine.js';
 import {
@@ -2708,7 +2708,7 @@ export function registerAITradingRoutes(app, deps) {
       const out = await mtfAutoTick({
         boards,
         buildDualRow,
-        paper: { openPaperTrade: openPaperTradeExec, closePaperTrade: closePaperTradeExec, voidPaperTrade: voidPaperTradeExec, getPaperSummary: getPaperSummaryExec, updatePaperTradeT1ClosePct, updatePaperTradeTarget2, bookPaperT1Partial: bookPaperT1PartialExec },
+        paper: { openPaperTrade: openPaperTradeExec, closePaperTrade: closePaperTradeExec, voidPaperTrade: voidPaperTradeExec, getPaperSummary: getPaperSummaryExec, getPaperTradeById: getPaperTradeByIdExec, updatePaperTradeT1ClosePct, updatePaperTradeTarget2, bookPaperT1Partial: bookPaperT1PartialExec },
         quotes: { ...getLatestQuotes().data, ...(await mtfGlobalQuoteOverlay()) },
         killSwitch,
         fx: fxLive,
@@ -4723,7 +4723,7 @@ export function registerAITradingRoutes(app, deps) {
       await mtfAutoTick({
         boards,
         buildDualRow,
-        paper: { openPaperTrade: openPaperTradeExec, closePaperTrade: closePaperTradeExec, voidPaperTrade: voidPaperTradeExec, getPaperSummary: getPaperSummaryExec, updatePaperTradeT1ClosePct, updatePaperTradeTarget2, bookPaperT1Partial: bookPaperT1PartialExec },
+        paper: { openPaperTrade: openPaperTradeExec, closePaperTrade: closePaperTradeExec, voidPaperTrade: voidPaperTradeExec, getPaperSummary: getPaperSummaryExec, getPaperTradeById: getPaperTradeByIdExec, updatePaperTradeT1ClosePct, updatePaperTradeTarget2, bookPaperT1Partial: bookPaperT1PartialExec },
         quotes: { ...getLatestQuotes().data, ...(await mtfGlobalQuoteOverlay()) },
         killSwitch: (() => { try { return !!loadConfig()?.killSwitch; } catch { return false; } })(),
         fx: fxLive,
@@ -4762,6 +4762,29 @@ export function registerAITradingRoutes(app, deps) {
   // close decision itself — that still runs through the tested close path.
   let _fastExitLastTrip = 0;
   const FAST_EXIT_TRIP_COOLDOWN_MS = 8_000;
+  // v21.54.2 [LOCAL TIME-STOP WATCHDOG]: dedicated 3s loop so a due
+  // TIME_STOP is evaluated locally without any network/quote await —
+  // previously it rode the 60s tick (and shared the 3s loop's in-flight
+  // guard), so DNS/Telegram stalls postponed closes by 9–38m. Falls back to
+  // the paper trade's lastPrice; fully synchronous + non-reentrant.
+  const mtfTimeStopWatchdog = setInterval(() => {
+    try {
+      if (mtfAutoOpenCount() <= 0) return;
+      const tsCfg = loadMtfAutoConfig();
+      if (!tsCfg?.timeStopEnabled) return;
+      const tsKill = (() => { try { return !!loadConfig()?.killSwitch; } catch { return false; } })();
+      if (tsKill) return;
+      mtfAutoTimeStopSweep({
+        paper: { closePaperTrade: closePaperTradeExec, getPaperSummary: getPaperSummaryExec },
+        quotes: null,
+        now: Date.now(),
+        cfg: tsCfg,
+        notify: sendTelegram,
+      });
+    } catch { /* non-fatal — regular tick sweep still runs */ }
+  }, 3 * 1000);
+  if (mtfTimeStopWatchdog.unref) mtfTimeStopWatchdog.unref();
+
   const fastSlTrailLoop = setInterval(async () => {
     if (_fastSlTrailBusy) return;
     _fastSlTrailBusy = true;
@@ -5042,7 +5065,7 @@ export function registerAITradingRoutes(app, deps) {
           buildDualRow,
           // v21.23.7: updatePaperTradeT1ClosePct — deep monitor LIVE vol-class
           // shift pe paper trade ka TP1 partial % refresh karta hai (volTrail).
-          paper: { openPaperTrade: openPaperTradeExec, closePaperTrade: closePaperTradeExec, voidPaperTrade: voidPaperTradeExec, getPaperSummary: getPaperSummaryExec, updatePaperTradeT1ClosePct, updatePaperTradeTarget2, bookPaperT1Partial: bookPaperT1PartialExec },
+          paper: { openPaperTrade: openPaperTradeExec, closePaperTrade: closePaperTradeExec, voidPaperTrade: voidPaperTradeExec, getPaperSummary: getPaperSummaryExec, getPaperTradeById: getPaperTradeByIdExec, updatePaperTradeT1ClosePct, updatePaperTradeTarget2, bookPaperT1Partial: bookPaperT1PartialExec },
           quotes: { ...getLatestQuotes().data, ...(await mtfGlobalQuoteOverlay()) },
           killSwitch: (() => { try { return !!loadConfig()?.killSwitch; } catch { return false; } })(),
           fx: fxLive,
@@ -5229,7 +5252,7 @@ export function registerAITradingRoutes(app, deps) {
       openPaperTrade: openPaperTradeExec,
       closePaperTrade: closePaperTradeExec,
       voidPaperTrade: voidPaperTradeExec,
-      getPaperSummary: getPaperSummaryExec,
+      getPaperSummary: getPaperSummaryExec, getPaperTradeById: getPaperTradeByIdExec,
       bookPaperT1Partial: bookPaperT1PartialExec,
       updatePaperTradeStopLoss,
       updatePaperTradeT1ClosePct,

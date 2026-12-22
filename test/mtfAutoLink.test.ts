@@ -27,8 +27,11 @@ import {
   isLiveSessionEntry, __resetMtfAutoForTests, __reloadMtfAutoForBoot, MTF_AUTO_DEFAULTS,
   metalsSymbolOf, metalsLeverageFor, symbolLeverageFor, metalsEntryGate, metalsAutoCandidates,
   syncCoinDcxActivePositionsToDeepMonitor,
+  mtfAutoGuardTelemetry, mtfAutoTimeStopSweep, mtfAutoSuperAgentManage,
 } from '../server/ai/mtfAutoLink.js';
 import { dayKeyFor } from '../server/intraday/time.js';
+import { hydrateMtfLedger, __resetMtfLedgerForTests } from '../server/ai/signalLedger.js';
+import { ensureMtfLedgerHydrated } from '../server/ai/mtfDualBoard.js';
 
 // Phase-3 persistence is asserted without any GitHub/network calls.
 vi.mock('../server/mcp/durable.js', () => ({ durablePut: vi.fn() }));
@@ -863,6 +866,67 @@ describe('mtfAutoLink — time-stop', () => {
     expect(calls.closed).toEqual([]);
   });
 
+  it('v21.54.2 local sweep closes due trades directly (no tick/network) and skips LIVE/young/t1Hit', () => {
+    const now = Date.now();
+    const mk = (paperId, symbol, over = {}) => ({
+      paperId, symbol, market: 'CRYPTO', side: 'LONG', score: 80, tier: 'STRONG', mode: 'INTRADAY',
+      holdMin: 45, entry: 100, stopLoss: 99, t1: 101, t2: 102, qty: 1, riskINR: 1, notional: 100,
+      openedAt: now - 50 * 60_000, dayKey: 'x', status: 'OPEN', closeReason: null, closedAt: null, pnl: null,
+      ...over,
+    });
+    __resetMtfAutoForTests({
+      config: {
+        enabled: true, timeStopEnabled: true, timeStopSkipAfterT1: true,
+        desks: { india: false, crypto: true },
+      },
+      state: {
+        dayCount: 1,
+        book: [
+          mk(71, 'BTC'),
+          mk(72, 'ETH', { openedAt: now - 48 * 60_000 }), // inside 45m + 4m grace
+          mk(73, 'SOL', { executionMode: 'LIVE', liveOrderId: 'ord-1' }),
+          mk(74, 'XRP', { t1Hit: true }),
+        ],
+      },
+    });
+    const { paper, calls } = fakePaper();
+    const notify = vi.fn();
+    const out = mtfAutoTimeStopSweep({ paper, quotes: null, now, cfg: loadMtfAutoConfig(), notify });
+    expect(calls.closed).toEqual([71]);
+    expect(out.closed.map(c => c.symbol)).toEqual(['BTC']);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toMatch(/time-stop: BTC/);
+    const book = mtfAutoStatus().book;
+    expect(book.find(b => b.paperId === 71)).toMatchObject({
+      status: 'CLOSED', closeReason: 'TIME_STOP 45m', pnl: 123.45,
+    });
+    expect(book.find(b => b.paperId === 72).status).toBe('OPEN');
+    expect(book.find(b => b.paperId === 73).status).toBe('OPEN');
+    expect(book.find(b => b.paperId === 74).status).toBe('OPEN');
+    // repeat sweep is idempotent — closed row is never closed twice
+    const out2 = mtfAutoTimeStopSweep({ paper, quotes: null, now, cfg: loadMtfAutoConfig() });
+    expect(out2.closed).toEqual([]);
+    expect(calls.closed).toEqual([71]);
+  });
+
+  it('disabled timeStopEnabled sweeps nothing', () => {
+    const now = Date.now();
+    __resetMtfAutoForTests({
+      config: { enabled: true, timeStopEnabled: false },
+      state: {
+        book: [{
+          paperId: 75, symbol: 'BTC', market: 'CRYPTO', side: 'LONG', score: 80, tier: 'STRONG',
+          mode: 'INTRADAY', holdMin: 45, entry: 100, stopLoss: 99, t1: 101, t2: 102, qty: 1,
+          openedAt: now - 50 * 60_000, status: 'OPEN',
+        }],
+      },
+    });
+    const { paper, calls } = fakePaper();
+    const out = mtfAutoTimeStopSweep({ paper, quotes: null, now, cfg: loadMtfAutoConfig() });
+    expect(out.closed).toEqual([]);
+    expect(calls.closed).toEqual([]);
+  });
+
   it('setMtfAutoEnabled toggles persisted state', () => {
     expect(setMtfAutoEnabled(true).enabled).toBe(true);
     expect(mtfAutoStatus().enabled).toBe(true);
@@ -1230,5 +1294,150 @@ describe('mtfAutoLink — v21.36.10 exchange reconciliation false-close firewall
     expect(rows[0].symbol).toBe('XAG');
     expect(rows[0].livePositionId).toBe('pos-xag-live');
     expect(rows[0].status).toBe('OPEN');
+  });
+});
+
+describe('mtfAutoLink — closed-by-id reconcile (previous-day trades)', () => {
+  it('mtfAutoTick reconcile recovers real closeReason/pnl via getPaperTradeById when closedToday misses it', async () => {
+    const now = Date.now();
+    __resetMtfAutoForTests({
+      config: { enabled: true, desks: { india: false, crypto: true } },
+      state: {
+        dayCount: 1,
+        book: [{
+          paperId: 11, symbol: 'BTC', market: 'CRYPTO', side: 'LONG', score: 80, tier: 'STRONG',
+          mode: 'INTRADAY', holdMin: 90, entry: 100, stopLoss: 99, t1: 101, t2: 102,
+          qty: 1, riskINR: 1, notional: 100, openedAt: now - 120 * 60_000, dayKey: 'old',
+          status: 'OPEN', closeReason: null, closedAt: null, pnl: null,
+        }],
+      },
+    });
+    const { paper } = fakePaper();
+    paper.getPaperSummary = vi.fn(() => ({ open: [], closedToday: [] }));
+    paper.getPaperTradeById = vi.fn((id) => (Number(id) === 11
+      ? { id: 11, status: 'CLOSED', closeReason: 'STALE_SQOFF', realizedPnl: 0.0312, closedAt: now - 5000 }
+      : null));
+    const out = await mtfAutoTick({ boards: {}, paper, now });
+    expect(out.closed).toEqual([]); // book reconcile only — no new close/notify
+    expect(paper.getPaperTradeById).toHaveBeenCalledWith(11);
+    const rec = (mtfAutoStatus().book || []).find(b => b.paperId === 11);
+    expect(rec).toMatchObject({ status: 'CLOSED', closeReason: 'STALE_SQOFF', closedAt: now - 5000 });
+    expect(rec.pnl).toBeCloseTo(0.0312, 6);
+  });
+
+  it('backfills legacy PAPER_ENGINE_CLOSED rows with real closeReason/pnl from full-history lookup', async () => {
+    const now = Date.now();
+    __resetMtfAutoForTests({
+      config: { enabled: true, desks: { india: false, crypto: true } },
+      state: {
+        dayCount: 1,
+        book: [{
+          paperId: 11, symbol: 'BTC', market: 'CRYPTO', side: 'LONG', score: 80, tier: 'STRONG',
+          mode: 'INTRADAY', holdMin: 90, entry: 100, stopLoss: 99, t1: 101, t2: 102,
+          qty: 1, riskINR: 1, notional: 100, openedAt: now - 600 * 60_000, dayKey: 'old',
+          status: 'CLOSED', closeReason: 'PAPER_ENGINE_CLOSED', closedAt: now - 5000, pnl: null,
+          executionMode: 'PAPER',
+        }],
+      },
+    });
+    const { paper } = fakePaper();
+    paper.getPaperSummary = vi.fn(() => ({ open: [], closedToday: [] }));
+    paper.getPaperTradeById = vi.fn((id) => (Number(id) === 11
+      ? { id: 11, status: 'CLOSED', closeReason: 'STALE_SQOFF', realizedPnl: 0.0312, closedAt: now - 4000 }
+      : null));
+    await mtfAutoTick({ boards: {}, paper, now });
+    expect(paper.getPaperTradeById).toHaveBeenCalledWith(11);
+    const rec = (mtfAutoStatus().book || []).find(b => b.paperId === 11);
+    expect(rec).toMatchObject({
+      status: 'CLOSED', closeReason: 'STALE_SQOFF', closedAt: now - 4000, pnl: 0.0312,
+    });
+  });
+
+  it('mtfAutoSuperAgentManage reconcile uses getPaperTradeById instead of PAPER_ENGINE_CLOSED/null', async () => {
+    const now = Date.now();
+    __resetMtfAutoForTests({
+      config: { enabled: true, desks: { india: false, crypto: true } },
+      state: {
+        dayCount: 1,
+        book: [{
+          paperId: 12, symbol: 'ETH', market: 'CRYPTO', side: 'LONG', score: 80, tier: 'STRONG',
+          mode: 'INTRADAY', holdMin: 90, entry: 100, stopLoss: 99, t1: 101, t2: 102,
+          qty: 1, riskINR: 1, notional: 100, openedAt: now - 120 * 60_000, dayKey: 'old',
+          status: 'OPEN', closeReason: null, closedAt: null, pnl: null,
+          autoTrade: true, openedBy: 'AUTO', executionMode: 'PAPER', superAgentState: 'ARMED',
+        }],
+      },
+    });
+    const { paper } = fakePaper();
+    paper.getPaperSummary = vi.fn(() => ({ open: [], closedToday: [] }));
+    paper.getPaperTradeById = vi.fn((id) => (Number(id) === 12
+      ? { id: 12, status: 'CLOSED', closeReason: 'TIME_STOP 90m', realizedPnl: -12.5, closedAt: now - 1000 }
+      : null));
+    const out = await mtfAutoSuperAgentManage({
+      symbol: 'ETH', market: 'CRYPTO', ltp: 100, now, p: { paper },
+    });
+    expect(out).toMatchObject({
+      ok: true, closed: true, skipped: 'paper engine already closed',
+      action: 'TIME_STOP 90m', state: 'IDLE', idleReason: 'TIME_STOP 90m',
+    });
+    const rec = (mtfAutoStatus().book || []).find(b => b.paperId === 12);
+    expect(rec).toMatchObject({
+      status: 'CLOSED', closeReason: 'TIME_STOP 90m', pnl: -12.5,
+      pnlSource: 'PAPER', superAgentState: 'IDLE',
+    });
+  });
+});
+
+describe('mtfAutoLink — guard telemetry ledger calibration', () => {
+  it('includes resolved MTF ledger rows and exposes monotonic validation metadata', () => {
+    // Resolve hydration against the hermetic temp data dir once, then seed rows.
+    ensureMtfLedgerHydrated();
+    __resetMtfLedgerForTests();
+    hydrateMtfLedger([
+      { id: 'mtf-BTC-INTRADAY-1', symbol: 'BTC', market: 'CRYPTO', mode: 'INTRADAY', side: 'LONG', entry: 100, stopLoss: 99, t1: 101, t2: 102, ts: 1000, superScore: 82, resolved: true, outcome: 'T1_HIT', outcomeR: 1.5, resolvedAt: 2000 },
+      { id: 'mtf-ETH-INTRADAY-2', symbol: 'ETH', market: 'CRYPTO', mode: 'INTRADAY', side: 'LONG', entry: 100, stopLoss: 99, t1: 101, t2: 102, ts: 3000, superScore: 83, resolved: true, outcome: 'SL_HIT', outcomeR: -1, resolvedAt: 4000 },
+      { id: 'mtf-SOL-INTRADAY-3', symbol: 'SOL', market: 'CRYPTO', mode: 'INTRADAY', side: 'LONG', entry: 100, stopLoss: 99, t1: 101, t2: 102, ts: 5000, superScore: 92, resolved: true, outcome: 'T1_HIT', outcomeR: 0.8, resolvedAt: 6000 },
+      { id: 'mtf-XRP-INTRADAY-4', symbol: 'XRP', market: 'CRYPTO', mode: 'INTRADAY', side: 'LONG', entry: 100, stopLoss: 99, t1: 101, t2: 102, ts: 7000, superScore: 93, resolved: false },
+    ]);
+    try {
+      __resetMtfAutoForTests({
+        config: { enabled: true, scoreCalibration: 'off', desks: { india: false, crypto: true } },
+        state: { book: [] },
+      });
+      const cfg = { ...loadMtfAutoConfig(), calibrationMinN: 2 };
+      const tel = mtfAutoGuardTelemetry(cfg);
+      expect(tel.calibration.settled).toBe(3);
+      expect(tel.calibration.overall).toMatchObject({ n: 3, wins: 2, winRate: 66.7 });
+      expect(tel.calibration.buckets.find(b => b.label === '80–84')).toMatchObject({
+        n: 2, wins: 1, winRate: 50, expectancyR: 0.25, avgPnl: null, sufficient: true,
+      });
+      expect(tel.calibration.buckets.find(b => b.label === '90–94')).toMatchObject({
+        n: 1, wins: 1, winRate: 100, expectancyR: 0.8, sufficient: false,
+      });
+      expect(tel.calibration.validation).toMatchObject({
+        source: 'book+resolved-mtf-ledger', evaluatedBuckets: 2, sufficientBuckets: 1,
+        monotonic: true, ready: true, violations: [],
+      });
+      expect(tel.calibration.validation.sources).toEqual({ book: 0, ledger: 3 });
+      expect(tel.calibrationCoverage).toMatchObject({
+        bookRows: 0, ledgerRows: 4, ledgerResolved: 3,
+      });
+      expect(tel.calibrationCoverage.validation).toEqual(tel.calibration.validation);
+    } finally {
+      __resetMtfLedgerForTests();
+    }
+  });
+
+  it('routes wires the full-history paper lookup and a dedicated synchronous local time-stop watchdog', () => {
+    const routes = fs.readFileSync(path.join(process.cwd(), 'server/ai/routes.js'), 'utf8');
+    expect(routes).toContain('getPaperTradeById: getPaperTradeByIdExec');
+    const wd = routes.indexOf('const mtfTimeStopWatchdog = setInterval');
+    expect(wd).toBeGreaterThan(0);
+    const fast = routes.indexOf('const fastSlTrailLoop = setInterval', wd);
+    expect(fast).toBeGreaterThan(wd);
+    const block = routes.slice(wd, fast);
+    expect(block).toContain('mtfAutoTimeStopSweep({');
+    expect(block).toContain('quotes: null');
+    expect(block).not.toMatch(/setInterval\(async/);
   });
 });

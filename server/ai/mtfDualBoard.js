@@ -98,7 +98,7 @@ let _lastForcedLedgerSaveAt = 0;
 // tha — server restart par 30d calibration zero ho jati thi aur phase0 audit
 // ka `mtf-row-ledger.json` permanently stale rehta tha.
 let _mtfLedgerHydrated = false;
-function ensureMtfLedgerHydrated() {
+export function ensureMtfLedgerHydrated() {
   if (_mtfLedgerHydrated) return;
   _mtfLedgerHydrated = true;
   try {

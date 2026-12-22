@@ -56,6 +56,23 @@ export function recordTradeClose(trade) {
   const holdMin = trade.openedAt && trade.closedAt
     ? Math.max(0, Math.round((trade.closedAt - trade.openedAt) / 60000)) : null;
 
+  // v21.54 [R-MULTIPLE HONESTY]:
+  //   • Options quote qty in LOTS while realizedPnl is in INR — qty must be
+  //     multiplied by lotSize to get the real risk denominator.
+  //   • R is anchored to the INITIAL protective stop, not a trailed/locked SL
+  //     (a trail at +0.3R must never turn a +0.2R win into a 19R number).
+  const lotMultRaw = Number(trade.lotSize);
+  const lotMult = Number.isFinite(lotMultRaw) && lotMultRaw > 0 ? lotMultRaw : 1;
+  const initSlRaw = Number(trade.initialStopLoss);
+  const slAnchor = Number.isFinite(initSlRaw) && initSlRaw > 0 ? initSlRaw : Number(trade.stopLoss);
+  const qtyNum = Number(trade.qty);
+  const riskPerUnit = Number.isFinite(slAnchor) && Number.isFinite(qtyNum) && qtyNum > 0
+    ? Math.abs(Number(trade.entry) - slAnchor) : 0;
+  const riskINR = riskPerUnit > 0 ? qtyNum * lotMult * riskPerUnit : 0;
+  const rMultiple = riskINR > 0
+    ? +((Number(trade.realizedPnl) || 0) / riskINR).toFixed(2)
+    : null;
+
   _state.entries.push({
     tradeId: trade.id,
     dayKey: trade.dayKey || istDayKey(),
@@ -71,7 +88,9 @@ export function recordTradeClose(trade) {
     direction: trade.direction,
     entry: trade.entry,
     qty: trade.qty,
+    ...(Number.isFinite(Number(trade.lotSize)) && Number(trade.lotSize) > 0 ? { lotSize: Number(trade.lotSize) } : {}),
     stopLoss: trade.stopLoss,
+    ...(Number.isFinite(initSlRaw) && initSlRaw > 0 ? { initialStopLoss: initSlRaw } : {}),
     target1: trade.target1,
     target2: trade.target2,
     closeReason: trade.closeReason || 'UNKNOWN',
@@ -81,9 +100,7 @@ export function recordTradeClose(trade) {
     ...(Number.isFinite(Number(trade.costs)) ? { costs: +(Number(trade.costs)).toFixed(2) } : {}),
     ...(Number.isFinite(Number(trade.netPnl)) ? { netPnl: +(Number(trade.netPnl)).toFixed(2) } : {}),
     ...(trade.costsBreakdown?.instrumentType ? { costInstrument: trade.costsBreakdown.instrumentType } : {}),
-    rMultiple: trade.stopLoss != null && Math.abs(trade.entry - trade.stopLoss) > 0
-      ? +((trade.realizedPnl || 0) / (trade.qty * Math.abs(trade.entry - trade.stopLoss))).toFixed(2)
-      : null,
+    rMultiple,
     holdMinutes: holdMin,
     t1Hit: !!trade.t1Hit,
     parts: (trade.parts || []).length,

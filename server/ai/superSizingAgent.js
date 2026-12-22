@@ -207,7 +207,13 @@ export function computeSuperSizingPlan({
     : 0;
   const actualRiskAtSlINR = +(targetNotionalINR * (slDistPct / 100)).toFixed(2);
 
-  // 5. Regime-adaptive Reward Targets (T1 / T2) keeping strict polarity
+  // 5. Reward Targets (T1 / T2) — planner owns price geometry.
+  // Root-cause fix (CoinDCX/MTF audit): sizing must NOT overwrite a valid
+  // planner T1/T2 with a wider house multiple. Planner PRIMARY_5M targets
+  // ~1.05R; forcing 1.50R here suppressed TP1 hits even when the setup
+  // delivered its full planned move. Only fill/fallback when missing or
+  // on the wrong side of entry. The LuxAlgo magnet may still pull T1
+  // closer (never wider) when a valid opposing level sits >=1.15R.
   const dp = decimalsFor(entry, entry);
   const regime = String(signal?.trendFollow?.regimeLabel || '').toUpperCase();
   const isStrongTrend = regime.includes('STRONG TRENDING') || regime.includes('SQUEEZE') || String(signal?.tier || '').toUpperCase() === 'ELITE';
@@ -221,9 +227,11 @@ export function computeSuperSizingPlan({
   let target1 = rawT1;
   let target2 = rawT2;
   if (entry > 0 && riskDist > 0) {
-    const rawR1 = rawT1 > 0 ? Math.abs(rawT1 - entry) / riskDist : 0;
-    const rawR2 = rawT2 > 0 ? Math.abs(rawT2 - entry) / riskDist : 0;
-    let finalR1 = rawR1 >= 1.15 ? rawR1 : r1Mult;
+    const validT1 = rawT1 > 0 && (isLong ? rawT1 > entry : rawT1 < entry);
+    const validT2 = rawT2 > 0 && (isLong ? rawT2 > entry : rawT2 < entry);
+    const rawR1 = validT1 ? Math.abs(rawT1 - entry) / riskDist : 0;
+    const rawR2 = validT2 ? Math.abs(rawT2 - entry) / riskDist : 0;
+    let finalR1 = rawR1 > 0 ? rawR1 : r1Mult;
     // LuxAlgo Opposing Order Block / Dealing-Range Liquidity Magnet: pull T1 slightly inside OB supply/demand ceiling if >= 1.15R
     const luxLs = signal?.luxQuant?.levelsSummary || signal?.luxQuant?.structure?.levelsSummary || signal?.luxSummary?.levelsSummary || null;
     const obMagnet = isLong ? Number(luxLs?.tp1MagnetBull) : Number(luxLs?.tp1MagnetBear);
@@ -233,7 +241,7 @@ export function computeSuperSizingPlan({
         finalR1 = magR;
       }
     }
-    const finalR2 = Math.max(finalR1 + 0.5, rawR2 >= r2Mult ? rawR2 : r2Mult);
+    const finalR2 = rawR2 > finalR1 ? rawR2 : Math.max(finalR1 + 0.5, r2Mult);
     target1 = +(isLong ? entry + riskDist * finalR1 : entry - riskDist * finalR1).toFixed(dp);
     target2 = +(isLong ? entry + riskDist * finalR2 : entry - riskDist * finalR2).toFixed(dp);
   }

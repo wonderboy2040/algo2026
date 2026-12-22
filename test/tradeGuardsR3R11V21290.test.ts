@@ -369,6 +369,60 @@ describe('v21.29.0 R3-R9 — pure guard helpers', () => {
     expect(off.active).toBe(false);
     expect(off.blocked).toBe(false);
   });
+
+  it('R7 calibration accepts resolved MTF ledger rows and refuses to enforce a non-monotonic curve', () => {
+    const ledger = [
+      { resolved: true, superScore: 77, outcome: 'T1_HIT', outcomeR: 0.5 },
+      { resolved: true, superScore: 78, outcome: 'SL_HIT', outcomeR: -1 },
+      { resolved: true, superScore: 82, outcome: 'T1_HIT', outcomeR: 1.2 },
+      { resolved: true, superScore: 83, outcome: 'T1_HIT', outcomeR: 0.4 },
+      { resolved: true, superScore: 92, outcome: 'SL_HIT', outcomeR: -1 },
+      { resolved: true, superScore: 93, outcome: 'T1_HIT', outcomeR: 0.8 },
+      { resolved: false, superScore: 82, outcomeR: 5 },  // unresolved ignored
+      { status: 'OPEN', superScore: 82, pnl: 99 },      // open ignored
+      { resolved: true, superScore: 82 },               // settled but no outcome ignored
+      { resolved: true, superScore: 40, outcomeR: 5 },  // sub-floor scan row outside buckets
+    ];
+    const cal = buildScoreCalibration(ledger, { minN: 2, source: 'test-ledger' });
+    expect(cal.settled).toBe(6);
+    expect(cal.overall).toMatchObject({ n: 6, wins: 4, winRate: 66.7 });
+    expect(cal.buckets.find(b => b.label === '75–79'))
+      .toMatchObject({ n: 2, wins: 1, winRate: 50, expectancyR: -0.25, avgPnl: null, sufficient: true });
+    expect(cal.buckets.find(b => b.label === '80–84'))
+      .toMatchObject({ n: 2, wins: 2, winRate: 100, expectancyR: 0.8, sufficient: true });
+    expect(cal.buckets.find(b => b.label === '90–94'))
+      .toMatchObject({ n: 2, wins: 1, winRate: 50, expectancyR: -0.1, sufficient: true });
+    expect(cal.validation).toMatchObject({
+      source: 'test-ledger', evaluatedBuckets: 3, sufficientBuckets: 3,
+      monotonic: false, ready: false,
+    });
+    expect(cal.validation.sources).toEqual({ book: 0, ledger: 6 });
+    expect(cal.validation.violations.length).toBeGreaterThan(0);
+
+    // Non-monotonic raw data must stay informational even if mode says enforce.
+    const blocked = evaluateScoreCalibrationGate({
+      row: { superScore: 82 }, calibration: cal, mode: 'enforce', minN: 2, minWinRate: 55,
+    });
+    expect(blocked.blocked).toBe(false);
+    expect(blocked.wouldBlock).toBe(false);
+    expect(blocked.note).toMatch(/NOT VALIDATED/);
+  });
+
+  it('R7 calibration validation marks a monotonic, sufficiently sampled curve ready', () => {
+    const rows = [
+      { resolved: true, superScore: 76, outcomeR: 1 },
+      { resolved: true, superScore: 77, outcomeR: -1 },
+      { resolved: true, superScore: 82, outcomeR: 1 },
+      { resolved: true, superScore: 83, outcomeR: 1 },
+      { resolved: true, superScore: 92, outcomeR: 1 },
+      { resolved: true, superScore: 93, outcomeR: 1 },
+    ];
+    const cal = buildScoreCalibration(rows, { minN: 2 });
+    expect(cal.validation).toMatchObject({
+      evaluatedBuckets: 3, sufficientBuckets: 3, monotonic: true, ready: true, violations: [],
+    });
+    expect(cal.validation.reasons).toEqual([]);
+  });
 });
 
 // ============================================================

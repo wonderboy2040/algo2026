@@ -60,22 +60,41 @@ function dmTrade(over: Record<string, any> = {}) {
 }
 
 describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
-  it('T1 LONG arms at +0.38R and locks fee-breakeven + 0.10R buffer (v21.46.x widened floor at 0.6R peak = 0.22R)', () => {
+  it('T1 LONG arms at +0.38R and locks real profit above fee-breakeven (v21.54: 0.6R peak → 0.33R floor)', () => {
     const out = evaluatePreTp1NoLossTrail({ ...base, peakPrice: 100.6, ltp: 100.6 });
     expect(out.mode).toBe('enforce');
     expect(out.armed).toBe(true);
     expect(out.applied).toBe(true);
     expect(out.armR).toBe(0.38);
     expect(out.noLossSl).toBeCloseTo(100.22, 6);
-    // v21.46.x: the widened trail (giveback 0.55R) + softened 0.30-step lock
-    // (0.30 × 0.6R = 0.18R) sit BELOW the fee-floor+buffer, so the no-loss
-    // floor is the binding candidate — the runner keeps ~0.18R more room
-    // through normal dips.
-    expect(out.proposedSl).toBeCloseTo(100.22, 6);
-    expect(out.lockedProfitR).toBe(0.22);
+    // v21.54 [PROFIT-PROTECTION TRAIL]: at +0.6R peak the progressive lock
+    // (0.55 × 0.6 = 0.33R) is the binding floor → proposed SL 100.33, i.e. it
+    // books +0.33R instead of the old fee-floor+buffer 100.22 (+0.22R).
+    expect(out.progressiveLockR).toBeCloseTo(0.33, 2);
+    expect(out.proposedSl).toBeCloseTo(100.33, 6);
+    expect(out.lockedProfitR).toBe(0.33);
+    expect(out.proposedSl).toBeGreaterThan(out.noLossSl);
     expect(out.ratchetOnly).toBe(true);
     // Never a raw break-even: the buffer is strictly above fee floor.
     expect(out.proposedSl).toBeGreaterThan(100.12);
+  });
+
+  it('T1b v21.54 profit-protection trail locks ≥0.50R from a 0.85R peak and never gives back more than the peak', () => {
+    const halfR = evaluatePreTp1NoLossTrail({ ...base, peakPrice: 100.53, ltp: 100.53 });
+    expect(halfR.lockedProfitR).toBeGreaterThanOrEqual(0.27);
+    expect(halfR.lockedProfitR).toBeLessThanOrEqual(0.30);
+    expect(halfR.proposedSl).toBeGreaterThan(100.27);
+    expect(halfR.proposedSl).toBeLessThan(100.30);
+
+    const nearOneR = evaluatePreTp1NoLossTrail({ ...base, peakPrice: 100.85, ltp: 100.85 });
+    expect(nearOneR.peakR).toBeCloseTo(0.85, 2);
+    expect(nearOneR.lockedProfitR).toBeGreaterThanOrEqual(0.50);
+    expect(nearOneR.proposedSl).toBeGreaterThan(100.5);
+
+    // Giveback trail can never sit behind entry when the peak is small.
+    const tiny = evaluatePreTp1NoLossTrail({ ...base, peakPrice: 100.4, ltp: 100.4 });
+    expect(tiny.peakR).toBeCloseTo(0.4, 2);
+    expect(tiny.givebackR).toBeLessThanOrEqual(tiny.peakR);
   });
 
   it('T2 a +0.22R pop is below the arm threshold — initial SL untouched', () => {
@@ -136,22 +155,23 @@ describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
     expect(out.side).toBe('SHORT');
     expect(out.armed).toBe(true);
     expect(out.noLossSl).toBeCloseTo(99.78, 6);
-    // v21.46.x [WIDER PRE-TP1 TRAIL]: at +0.8R the softened 0.45-step lock
-    // (0.45 × 0.8 = 0.36R) is the tightest SHORT floor: 100 − 0.36 = 99.64
-    // (lower = more profit locked). Giveback trail (99.75) and fee floor
-    // (99.78) sit above it.
-    expect(out.progressiveLockR).toBeCloseTo(0.36, 2);
-    expect(out.proposedSl).toBeCloseTo(99.64, 6);
+    // v21.54 [PROFIT-PROTECTION TRAIL]: at +0.8R the 0.70-step lock
+    // (0.67 × 0.8 = 0.536R) is the tightest SHORT floor: 100 − 0.536 = 99.464
+    // (lower = more profit locked) — the trade books ~0.54R instead of 0.36R.
+    expect(out.progressiveLockR).toBeCloseTo(0.536, 2);
+    expect(out.proposedSl).toBeCloseTo(99.464, 6);
     expect(out.proposedSl).toBeLessThanOrEqual(out.noLossSl);
     expect(out.proposedSl).toBeLessThan(99.88);
 
     const adverse = evaluatePreTp1NoLossTrail({
       ...shortBase, peakPrice: 99.2, ltp: 99.2, tickTrendAdverse: true,
     });
-    expect(adverse.proposedSl).toBeLessThan(out.proposedSl); // SHORT tightens downward
+    // v21.54: the 67% profit-lock floor (99.464) already binds tighter than
+    // the adverse trail, so an adverse tick can only hold or tighten it.
+    expect(adverse.proposedSl).toBeLessThanOrEqual(out.proposedSl); // SHORT never loosens
 
     const alreadyTighter = evaluatePreTp1NoLossTrail({
-      ...shortBase, currentStopLoss: 99.5, peakPrice: 99.2, ltp: 99.2,
+      ...shortBase, currentStopLoss: 99.4, peakPrice: 99.2, ltp: 99.2,
     });
     expect(alreadyTighter.applied).toBe(false);
     expect(alreadyTighter.reason).toBe('no_improvement');
@@ -164,7 +184,7 @@ describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
     expect(shadow.armed).toBe(true);
     expect(shadow.applied).toBe(false);
     expect(shadow.proposedSl).toBeNull();
-    expect(shadow.wouldApplySl).toBeCloseTo(100.22, 6); // v21.46.x widened no-loss floor
+    expect(shadow.wouldApplySl).toBeCloseTo(100.33, 6); // v21.54 profit-protection lock
 
     const off = evaluatePreTp1NoLossTrail({
       ...base, mode: 'off', peakPrice: 100.6, ltp: 100.6,
@@ -198,7 +218,7 @@ describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
     expect(stale.armed).toBe(true);
     expect(stale.applied).toBe(false);
     expect(stale.reason).toBe('move_not_allowed');
-    expect(stale.wouldApplySl).toBeCloseTo(100.22, 6); // v21.46.x widened no-loss floor
+    expect(stale.wouldApplySl).toBeCloseTo(100.33, 6); // v21.54 profit-protection lock
   });
 
   it('invalid side / missing fee floor fail closed', () => {
@@ -233,7 +253,7 @@ describe('v21.31.0 pre-TP1 no-loss trail — deep-monitor integration', () => {
     );
     expect(ev.stageCode).toBe('STAGE_0B_PRE_TP1_TRAIL');
     expect(ev.slTrailed).toBe(true);
-    expect(ev.trailedStopLoss).toBeCloseTo(100.22, 6); // v21.46.x widened no-loss floor
+    expect(ev.trailedStopLoss).toBeCloseTo(100.33, 6); // v21.54 profit-protection lock
     expect(ev.preTp1Trail).toMatchObject({
       mode: 'enforce', armed: true, applied: true, volClass: 'NORMAL',
     });
@@ -259,7 +279,7 @@ describe('v21.31.0 pre-TP1 no-loss trail — deep-monitor integration', () => {
     expect(shadow.stageCode).toBe('STAGE_0_INITIAL_GUARD');
     expect(shadow.trailedStopLoss).toBe(99);
     expect(shadow.slTrailed).toBe(false);
-    expect(shadow.preTp1Trail?.wouldApplySl).toBeCloseTo(100.22, 6); // v21.46.x widened no-loss floor
+    expect(shadow.preTp1Trail?.wouldApplySl).toBeCloseTo(100.33, 6); // v21.54 profit-protection lock
 
     const off = evaluateActiveTradeDeepMonitor(
       dmTrade({ peakPrice: 100.6 }),
@@ -313,10 +333,10 @@ describe('v21.31.0 pre-TP1 no-loss trail — deep-monitor integration', () => {
       { ltp: 99.2, preTp1Trail: 'enforce' },
     );
     expect(ev.stageCode).toBe('STAGE_0B_PRE_TP1_TRAIL');
-    // v21.46.x: SHORT mirror — at 0.8R peak the softened 0.45-step progressive
-    // lock (0.45 × 0.8 = 0.36R) is the binding floor: 100 − 0.36 = 99.64
-    // (the wider trail keeps more room through a normal dip).
-    expect(ev.trailedStopLoss).toBeCloseTo(99.64, 6);
+    // v21.54 [PROFIT-PROTECTION TRAIL]: SHORT mirror — at 0.8R peak the
+    // 0.70-step progressive lock (0.67 × 0.8 = 0.536R) binds: 100 − 0.536 = 99.464
+    // (books ~0.54R instead of the old softened 0.36R).
+    expect(ev.trailedStopLoss).toBeCloseTo(99.464, 6);
     expect(ev.trailedStopLoss).toBeLessThan(99.88); // below fee-breakeven for SHORT
     expect(ev.trailedStopLoss).toBeGreaterThan(99.2); // above LTP (SHORT stop is above price)
     expect(ev.preTp1Trail?.applied).toBe(true);
@@ -360,17 +380,17 @@ describe('v21.35.5 SUPER TRAIL — progressive profit-lock + ultra-fast adverse 
   const b = { ...base };
 
   it('progressive lock: LOW/NORMAL book early, HIGH/EXTREME ride longer but still book', () => {
-    // Below the first shifted threshold → nothing locked yet (v21.46.x softened
-    // 0.30-step starts at 0.45R NORMAL / 0.55R HIGH / 0.75R EXTREME).
+    // Below the first shifted threshold → nothing locked yet (v21.54 softened
+    // 0.55-step starts at 0.45R NORMAL / 0.50R HIGH / 0.57R EXTREME).
     expect(progressiveProfitLockR(0.4, 'NORMAL', 'STEADY')).toBe(0);
-    // v21.46.x softened early steps (NORMAL): 0.45R → 30% of peak, 0.70R → 45%,
-    // 1.00R → 60% (the runner keeps more room through normal dips).
-    expect(progressiveProfitLockR(0.6, 'NORMAL', 'STEADY')).toBeCloseTo(0.18, 2);
-    expect(progressiveProfitLockR(0.8, 'NORMAL', 'STEADY')).toBeCloseTo(0.36, 2);
-    expect(progressiveProfitLockR(1.2, 'NORMAL', 'STEADY')).toBeCloseTo(0.72, 2);
-    // HIGH: threshold +0.15, scale 0.75 — 0.8R peak at the shifted
-    // 0.45-step kick-in (0.60R): 0.30×0.75×0.8 = 0.18R.
-    expect(progressiveProfitLockR(0.8, 'HIGH', 'STEADY')).toBeCloseTo(0.18, 2);
+    // v21.54 NORMAL: 0.45R → 55% of peak, 0.70R → 67%, 1.00R → 72% (locks
+    // REAL profit early instead of the old 30/45/60%).
+    expect(progressiveProfitLockR(0.6, 'NORMAL', 'STEADY')).toBeCloseTo(0.33, 2);
+    expect(progressiveProfitLockR(0.8, 'NORMAL', 'STEADY')).toBeCloseTo(0.536, 2);
+    expect(progressiveProfitLockR(1.2, 'NORMAL', 'STEADY')).toBeCloseTo(0.864, 2);
+    // HIGH: threshold +0.05, scale 0.90 — 0.8R peak trips BOTH 0.45-step
+    // (kick-in 0.50R) and 0.70-step (kick-in 0.75R): 0.67×0.90×0.8 = 0.4824R.
+    expect(progressiveProfitLockR(0.8, 'HIGH', 'STEADY')).toBeCloseTo(0.4824, 3);
     // Same 0.8R peak: HIGH locks strictly less than NORMAL (smooth wide trail
     // still dominant in high vol; floor compounds but doesn't kill the runner).
     expect(progressiveProfitLockR(0.8, 'HIGH', 'STEADY'))
@@ -387,25 +407,24 @@ describe('v21.35.5 SUPER TRAIL — progressive profit-lock + ultra-fast adverse 
   it('progressive lock: SURGING gives runner space (later), FADING books early', () => {
     expect(progressiveProfitLockR(0.55, 'NORMAL', 'SURGING')).toBe(0); // 0.45+0.15=0.60 kick-in not tripped at 0.55
     // FADING shifts thresholds EARLY: at 0.6R the 0.70-step (kick-in 0.70−0.15=0.55)
-    // has already tripped → v21.46.x softened 0.45×0.6 = 0.27R locked.
-    expect(progressiveProfitLockR(0.6, 'NORMAL', 'FADING')).toBeCloseTo(0.27, 2);
-    // Same 0.95R peak: FADING books more than STEADY (early-step already
-    // tripped the 0.70-step at 0.85R vs STEADY's 1.00R kick-in).
-    expect(progressiveProfitLockR(0.95, 'NORMAL', 'FADING'))
-      .toBeGreaterThan(progressiveProfitLockR(0.95, 'NORMAL', 'STEADY'));
+    // has already tripped → v21.54 0.67×0.6 = 0.402R locked vs STEADY's 0.33R.
+    expect(progressiveProfitLockR(0.6, 'NORMAL', 'FADING')).toBeCloseTo(0.402, 2);
+    // Same 0.6R peak: FADING books more than STEADY (0.70-step already tripped
+    // at 0.55R vs STEADY's 0.70R kick-in).
+    expect(progressiveProfitLockR(0.6, 'NORMAL', 'FADING'))
+      .toBeGreaterThan(progressiveProfitLockR(0.6, 'NORMAL', 'STEADY'));
   });
 
-  it('T12 progressive floor lifts the trail: HIGH-vol 0.9R peak books +0.30R (v21.46.x softened lock, was +0.37R)', () => {
+  it('T12 progressive floor lifts the trail: HIGH-vol 0.9R peak books +0.54R (v21.54 profit-protection lock)', () => {
     const out = evaluatePreTp1NoLossTrail({ ...b, volClass: 'HIGH', peakPrice: 100.9, ltp: 100.9 });
     expect(out.armed).toBe(true);
     expect(out.applied).toBe(true);
-    // v21.46.x [WIDER PRE-TP1 TRAIL]: at 0.9R HIGH the softened 0.45-step
-    // (kick-in 0.70+0.15=0.85R) locks 0.45×0.75×0.9 = 0.30R — the profit-lock
-    // floor is still the binding candidate, but it rises slower so the runner
-    // keeps more room through a normal dip.
-    expect(out.progressiveLockR).toBeCloseTo(0.30, 2);
-    expect(out.proposedSl).toBeCloseTo(100.30375, 6);
-    expect(out.lockedProfitR).toBe(0.30);
+    // v21.54 [PROFIT-PROTECTION TRAIL]: at 0.9R HIGH both the 0.45-step
+    // (kick-in 0.50R) and 0.70-step (kick-in 0.75R) have tripped →
+    // 0.67×0.90×0.9 = 0.5427R — the profit-lock floor binds and books real profit.
+    expect(out.progressiveLockR).toBeCloseTo(0.54, 2);
+    expect(out.proposedSl).toBeCloseTo(100.5427, 6);
+    expect(out.lockedProfitR).toBe(0.54);
     expect(out.proposedSl).toBeGreaterThan(out.trailSl); // lock floor is binding
     expect(out.proposedSl).toBeGreaterThan(out.noLossSl);
   });
@@ -453,8 +472,8 @@ describe('v21.35.5 SUPER TRAIL — progressive profit-lock + ultra-fast adverse 
     expect(highSteady.givebackR).toBe(0.75);
     expect(highG2.adverseGear).toBe(2);
     expect(highG2.givebackR).toBe(0.30); // 0.75×0.40 — base stays above the 0.10 floor
-    expect(highG2.progressiveLockR).toBeCloseTo(0.34, 2); // 0.45×0.75×1.0 (0.45-step)
-    expect(highSteady.proposedSl).toBeCloseTo(100.3375, 6); // lock floor binds in steady
+    expect(highG2.progressiveLockR).toBeCloseTo(0.603, 2); // 0.67×0.90×1.0 (0.70-step kicks at 0.75R)
+    expect(highSteady.proposedSl).toBeCloseTo(100.603, 6); // lock floor binds in steady
     expect(highG2.proposedSl).toBeGreaterThanOrEqual(highSteady.proposedSl); // gear tightens
     expect(highG2.proposedSl).toBeLessThan(100.95);
   });
@@ -462,11 +481,11 @@ describe('v21.35.5 SUPER TRAIL — progressive profit-lock + ultra-fast adverse 
   it('T14 SHORT mirror: progressive lock + gear-2 tighten downward, never above LTP', () => {
     const shortBase = { ...b, side: 'SHORT', initialStopLoss: 101, currentStopLoss: 101, feeFloor: 99.88 };
     const out = evaluatePreTp1NoLossTrail({ ...shortBase, volClass: 'HIGH', peakPrice: 99.1, ltp: 99.1 });
-    // v21.46.x: 0.9R SHORT peak at HIGH — the softened 0.45-step (kick-in
-    // 0.85R) locks 0.45×0.75×0.9 = 0.30R → floor 100 − 0.30375 = 99.69625,
+    // v21.54 [PROFIT-PROTECTION TRAIL]: 0.9R SHORT peak at HIGH — the 0.70-step
+    // (kick-in 0.75R) locks 0.67×0.90×0.9 = 0.5427R → floor 100 − 0.5427 = 99.4573,
     // tighter than the widened trail (99.85) and fee floor (99.72).
-    expect(out.progressiveLockR).toBeCloseTo(0.30, 2);
-    expect(out.proposedSl).toBeCloseTo(99.69625, 6);
+    expect(out.progressiveLockR).toBeCloseTo(0.54, 2);
+    expect(out.proposedSl).toBeCloseTo(99.4573, 6);
     expect(out.proposedSl).toBeLessThan(out.trailSl); // floor is the tightest SHORT bound
     expect(out.proposedSl).toBeGreaterThan(99.1);      // never at/through LTP
 
@@ -495,21 +514,20 @@ describe('v21.35.5 SUPER TRAIL — progressive profit-lock + ultra-fast adverse 
   });
 
   it('T16 RUNNER-LOCK: 1.5R/2.0R/3.0R peaks book 80/85/90% of the move (into TP1/TP2)', () => {
-    // NORMAL/STEADY — full-scale runner lock:
-    // v21.46.x softened the 1.0R-step to 0.60% → 1.4R locks 0.60×1.4 = 0.84R
-    // (the early band is looser; the 1.5R+ runner-lock below is unchanged).
-    expect(progressiveProfitLockR(1.4, 'NORMAL', 'STEADY')).toBeCloseTo(0.84, 2);
+    // NORMAL/STEADY — v21.54: at 1.4R the 1.00-step (72%) is the highest tripped
+    // step → 0.72×1.4 = 1.008R (locks real profit earlier; 1.5R+ runner-lock
+    // steps 80/85/90% are unchanged).
+    expect(progressiveProfitLockR(1.4, 'NORMAL', 'STEADY')).toBeCloseTo(1.008, 2);
     expect(progressiveProfitLockR(1.5, 'NORMAL', 'STEADY')).toBeCloseTo(1.2, 2); // 1.5R-step kicks: 0.80×1.5
     expect(progressiveProfitLockR(2.0, 'NORMAL', 'STEADY')).toBeCloseTo(1.7, 2); // 2.0R-step: 0.85×2.0
     expect(progressiveProfitLockR(3.0, 'NORMAL', 'STEADY')).toBeCloseTo(2.7, 2); // 3.0R-step: 0.90×3.0
-    // HIGH keeps the lock smooth (×0.75 scale, +0.15R threshold shift):
-    // at 3.0R the 2.0R-step (kick-in 2.15R) binds → 0.85×0.75×3 = 1.9125R.
-    // The 3.0R-step (kick-in 3.15R) has NOT tripped yet — runner still has
-    // room, but the floor compounds instead of stalling.
-    expect(progressiveProfitLockR(3.0, 'HIGH', 'STEADY')).toBeCloseTo(1.9125, 3);
-    // EXTREME: ×0.50 scale, +0.30R shift → 2.0R-step kick-in 2.30R tripped,
-    // 3.0R-step kick-in 3.30R not: 0.85×0.50×3 = 1.275R.
-    expect(progressiveProfitLockR(3.0, 'EXTREME', 'STEADY')).toBeCloseTo(1.275, 3);
+    // HIGH keeps the lock smooth (×0.90 scale, +0.05R threshold shift):
+    // at 3.0R the 2.00-step (kick-in 2.05R) binds → 0.85×0.90×3 = 2.295R.
+    // The 3.0R-step (kick-in 3.05R) has NOT tripped yet — runner still has room.
+    expect(progressiveProfitLockR(3.0, 'HIGH', 'STEADY')).toBeCloseTo(2.295, 3);
+    // EXTREME: ×0.88 scale, +0.12R shift → 2.0R-step kick-in 2.12R tripped,
+    // 3.0R-step kick-in 3.12R not: 0.85×0.88×3 = 2.244R.
+    expect(progressiveProfitLockR(3.0, 'EXTREME', 'STEADY')).toBeCloseTo(2.244, 3);
     // Full evaluate(): LONG runner at 1.5R peak books +1.2R floor (not the
     // 1.5−0.42 = 1.08R giveback trail alone).
     const runner = evaluatePreTp1NoLossTrail({ ...b, volClass: 'NORMAL', peakPrice: 101.5, ltp: 101.5 });

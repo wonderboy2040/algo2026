@@ -266,7 +266,7 @@ export function evaluateEventSessionFilter({
 export const DEFAULT_CALIBRATION_EDGES = Object.freeze([75, 80, 85, 90, 95, 101]);
 
 export function buildScoreCalibration(rows = [], {
-  minN = 30, edges = DEFAULT_CALIBRATION_EDGES,
+  minN = 30, edges = DEFAULT_CALIBRATION_EDGES, source = 'auto',
 } = {}) {
   const cleanEdges = (Array.isArray(edges) ? edges : DEFAULT_CALIBRATION_EDGES)
     .map(Number).filter(Number.isFinite).sort((a, b) => a - b);
@@ -276,40 +276,98 @@ export function buildScoreCalibration(rows = [], {
     buckets.push({
       lo: useEdges[i], hi: useEdges[i + 1],
       label: `${useEdges[i]}–${useEdges[i + 1] - 1}`,
-      n: 0, wins: 0, losses: 0, pnlSum: 0, rSum: 0, rN: 0,
+      n: 0, wins: 0, losses: 0, pnlSum: 0, pnlN: 0, rSum: 0, rN: 0,
     });
   }
   let settled = 0;
   let wins = 0;
+  const sources = { book: 0, ledger: 0 };
   for (const r of Array.isArray(rows) ? rows : []) {
     if (!r) continue;
     const st = String(r.status || '').toUpperCase();
-    if (st !== 'CLOSED') continue;
+    // Two settled-row shapes are accepted:
+    //   • CLOSED paper book rows — pnl (and optional win/risk) based.
+    //   • resolved MTF scan-ledger rows (resolved:true) — outcomeR based.
+    // An unresolved / OPEN row is never counted (no look-ahead).
+    const hasOutcomeR = r.outcomeR != null && r.outcomeR !== ''
+      && Number.isFinite(Number(r.outcomeR));
+    const ledgerSettled = r.resolved === true && hasOutcomeR && st !== 'OPEN';
+    const bookSettled = st === 'CLOSED';
+    if (!ledgerSettled && !bookSettled) continue;
     const score = Number(r.score ?? r.superScore ?? r.aiScore);
     if (!(score >= 0 && score <= 100)) continue;
     const pnl = Number(r.pnl);
-    const hasPnl = Number.isFinite(pnl);
+    const hasPnl = r.pnl != null && r.pnl !== '' && Number.isFinite(pnl);
     const explicitWin = typeof r.win === 'boolean' ? r.win : null;
-    if (!hasPnl && explicitWin == null) continue;
-    const win = explicitWin != null ? explicitWin : pnl > 0;
-    settled += 1;
-    if (win) wins += 1;
+    const outcomeR = ledgerSettled ? Number(r.outcomeR) : null;
+    if (!hasPnl && explicitWin == null && outcomeR == null) continue;
+    const win = explicitWin != null ? explicitWin
+      : outcomeR != null ? outcomeR > 0
+        : pnl > 0;
+    // Only rows inside a configured score bucket are calibration evidence
+    // (sub-floor scan rows like 20–60 are not tradeable MTF entries and must
+    // not inflate `settled` / `overall` win-rate).
     const b = buckets.find(x => score >= x.lo && score < x.hi);
     if (!b) continue;
+    settled += 1;
+    if (win) wins += 1;
+    if (bookSettled) sources.book += 1; else sources.ledger += 1;
     b.n += 1;
     if (win) b.wins += 1; else b.losses += 1;
-    if (hasPnl) b.pnlSum += pnl;
-    const risk = Number(r.riskINR ?? r.riskAmount ?? r.risk);
-    if (hasPnl && Number.isFinite(risk) && risk > 0) { b.rSum += pnl / risk; b.rN += 1; }
+    if (hasPnl) { b.pnlSum += pnl; b.pnlN += 1; }
+    if (outcomeR != null) {
+      // Ledger rows already carry the settled R-multiple — use it directly.
+      b.rSum += outcomeR;
+      b.rN += 1;
+    } else {
+      const risk = Number(r.riskINR ?? r.riskAmount ?? r.risk);
+      if (hasPnl && Number.isFinite(risk) && risk > 0) { b.rSum += pnl / risk; b.rN += 1; }
+    }
   }
   const min = Math.max(1, Number(minN) || 30);
   const finalized = buckets.map(b => ({
     ...b,
     winRate: b.n > 0 ? Math.round((b.wins / b.n) * 1000) / 10 : null,
-    avgPnl: b.n > 0 ? Math.round((b.pnlSum / b.n) * 100) / 100 : null,
+    avgPnl: b.pnlN > 0 ? Math.round((b.pnlSum / b.pnlN) * 100) / 100 : null,
     expectancyR: b.rN > 0 ? Math.round((b.rSum / b.rN) * 100) / 100 : null,
     sufficient: b.n >= min,
   }));
+  // v21.54.2 [CALIBRATION VALIDATION]: a score curve is only trustworthy when
+  // higher score buckets do not realise a LOWER win-rate (monotonic) and at
+  // least one bucket has enough settled n. Raw non-monotonic data must stay
+  // informational (gate refuses to enforce it) instead of blocking entries.
+  const evaluated = finalized.filter(b => b.n > 0 && b.winRate != null);
+  const sufficientBuckets = evaluated.filter(b => b.sufficient);
+  const violations = [];
+  for (let i = 1; i < evaluated.length; i += 1) {
+    const prev = evaluated[i - 1];
+    const cur = evaluated[i];
+    if (cur.winRate < prev.winRate) {
+      violations.push({
+        from: prev.label, fromWinRate: prev.winRate,
+        to: cur.label, toWinRate: cur.winRate,
+        dropPts: Math.round((prev.winRate - cur.winRate) * 10) / 10,
+      });
+    }
+  }
+  const monotonic = violations.length === 0;
+  const sufficient = sufficientBuckets.length > 0;
+  const validation = {
+    source: String(source || 'auto'),
+    sources,
+    evaluatedBuckets: evaluated.length,
+    sufficientBuckets: sufficientBuckets.length,
+    monotonic,
+    monotonicEvaluable: evaluated.length >= 2,
+    violations,
+    ready: Boolean(monotonic && sufficient),
+    reasons: [
+      ...(sufficient ? [] : [`no bucket reached n>=${min}`]),
+      ...(violations.length > 0
+        ? [`win-rate non-monotonic across score buckets (${violations.length} reversal${violations.length === 1 ? '' : 's'})`]
+        : []),
+    ],
+  };
   return {
     ok: true, minN: min, settled,
     overall: {
@@ -318,7 +376,8 @@ export function buildScoreCalibration(rows = [], {
       sufficient: settled >= min,
     },
     buckets: finalized,
-    sufficient: finalized.some(b => b.sufficient),
+    sufficient,
+    validation,
   };
 }
 
@@ -358,20 +417,34 @@ export function applyScoreCalibration({
 
 export function evaluateScoreCalibrationGate({
   row = {}, closedRows = [], mode = 'off', minN = 30, minWinRate = 55,
-  calibration = null,
+  calibration = null, requireValidation = true,
 } = {}) {
   const m = normalizeGuardMode(mode, 'off');
   const cal = calibration || buildScoreCalibration(closedRows, { minN });
   const score = Number(row.superScore ?? row.score ?? row.aiScore);
   const applied = applyScoreCalibration({ score, calibration: cal, minN, minWinRate });
+  const validation = cal?.validation && typeof cal.validation === 'object' ? cal.validation : null;
+  const validationFailed = Boolean(requireValidation && validation && validation.ready === false);
+  const wouldBlock = Boolean(applied.wouldBlock && !validationFailed);
   return {
     filter: 'scoreCalibration', mode: m, active: m !== 'off', score: Number.isFinite(score) ? score : null,
     ...applied,
-    blocked: m === 'enforce' && applied.wouldBlock,
+    wouldBlock,
+    blocked: m === 'enforce' && wouldBlock,
     shadow: m === 'shadow',
+    validation: validation ? {
+      ready: validation.ready === true,
+      monotonic: validation.monotonic === true,
+      sufficientBuckets: Number(validation.sufficientBuckets) || 0,
+      evaluatedBuckets: Number(validation.evaluatedBuckets) || 0,
+      violations: Array.isArray(validation.violations) ? validation.violations : [],
+      reasons: Array.isArray(validation.reasons) ? validation.reasons : [],
+    } : null,
     note: m === 'off'
       ? 'calibration OFF — raw score decides'
-      : (applied.sufficient ? 'calibrated bucket available' : 'insufficient per-bucket n — raw score decides'),
+      : validationFailed
+        ? `calibration NOT VALIDATED — raw score decides (${(validation.reasons || []).join('; ') || 'failed validation'})`
+        : (applied.sufficient ? 'calibrated bucket available' : 'insufficient per-bucket n — raw score decides'),
   };
 }
 

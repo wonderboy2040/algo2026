@@ -74,35 +74,28 @@ const STRONG_ADVERSE_TREND_PCT = -0.02;
 /** [minPeakR, lockPct] steps — peak >= minPeakR (after vol/momentum shift)
  *  par peak-move ka lockPct × VOL_LOCK_SCALE × vol/momentum-gated lock hota
  *  hai. Monotone: higher step = higher %.
- *  v21.46.x [WIDER PRE-TP1 TRAIL]: the EARLY steps (≤1.0R, the band where a
- *  normal dip stops the runner out) are softened so the no-loss floor rises
- *  more slowly and the trade gets room through routine pullbacks. The
- *  1.5R+ RUNNER-LOCK steps (80/85/90) are UNCHANGED — a big move still books
- *  near TP1/TP2. The fee+buffer floor always holds, so it stays no-loss. */
+ *  v21.54 [PROFIT-PROTECTION TRAIL — audit fix]:
+ *  Evidence: peak ~0.53R booked only +0.16R and peak ~0.85R booked +0.19R
+ *  because early steps locked 30–45% of peak while giveback stayed wider
+ *  than the peak itself. Trail now locks REAL profit:
+ *    peak ~0.5R   → ~0.25–0.30R
+ *    peak ~0.8–1R → ≥0.50R
+ *  Runner steps (1.5R/2.0R/3.0R → 80/85/90%) stay unchanged. */
 const PROGRESSIVE_LOCK_STEPS = Object.freeze([
-  Object.freeze({ minPeakR: 0.45, lockPct: 0.30 }),
-  Object.freeze({ minPeakR: 0.70, lockPct: 0.45 }),
-  Object.freeze({ minPeakR: 1.00, lockPct: 0.60 }),
-  // v21.35.5 [RUNNER-LOCK]: runner TP1/TP2 ki taraf bade hi — 1.5R+ se 80%,
-  // 2.0R+ se 85%, 3.0R+ se 90% lock. High-vol HIGH/EXTREME ke liye
-  // LOCK_VOL_SCALE se smooth chhota (whipsaw-safe) par monotonically
-  // compound hota jaata hai. "Jab tak TP1/TP2 na hojaye high profit book
-  // ho" — exactly yahi step: badi trade me se kabhi pullback poori profit
-  // kha na paye.
+  Object.freeze({ minPeakR: 0.45, lockPct: 0.55 }),
+  Object.freeze({ minPeakR: 0.70, lockPct: 0.67 }),
+  Object.freeze({ minPeakR: 1.00, lockPct: 0.72 }),
   Object.freeze({ minPeakR: 1.50, lockPct: 0.80 }),
   Object.freeze({ minPeakR: 2.00, lockPct: 0.85 }),
   Object.freeze({ minPeakR: 3.00, lockPct: 0.90 }),
 ]);
-// LOCK KICK-IN shift by vol class: HIGH/EXTREME trail pehle se wide giveback
-// rakhte hain (whipsaw-safe) — isliye inki lock THRESHOLD late (peak par jaake
-// book hoti hai) + kam scale (kam % lock, runner ko jagah). LOW early +
-// aggressive booking (chhoti moves me se bhi profit utha leta hai).
-const LOCK_THRESHOLD_VOL_SHIFT = Object.freeze({ LOW: -0.10, NORMAL: 0, HIGH: 0.15, EXTREME: 0.30 });
-/** Lock % ke upar volatile-class scale — "smooth" = high vol me kam lock,
- *  lekin trail (wide giveback) dominant rehta hai aur floor kabhi fee-breakeven
- *  se neeche nahi jaata. Ordering invariant: same peakR par
- *  NORMAL lock > HIGH lock > EXTREME lock (profit-lock floor). */
-const LOCK_VOL_SCALE = Object.freeze({ LOW: 1.0, NORMAL: 1.0, HIGH: 0.75, EXTREME: 0.50 });
+// Vol class now nudges the lock only modestly — the old wide shifts/scales
+// let HIGH/EXTREME-vol winners round-trip toward zero. Fee+buffer floor
+// still guarantees a no-loss stop.
+const LOCK_THRESHOLD_VOL_SHIFT = Object.freeze({ LOW: -0.05, NORMAL: 0, HIGH: 0.05, EXTREME: 0.12 });
+/** Lock scale by vol class. Ordering invariant: same peakR →
+ *  NORMAL lock > HIGH lock > EXTREME lock (strictly, for momentum STEADY). */
+const LOCK_VOL_SCALE = Object.freeze({ LOW: 1.0, NORMAL: 1.0, HIGH: 0.90, EXTREME: 0.88 });
 const ADVERSE_GEAR2_TICK_PCT = -0.04;    // strong reversal in 3s tick window
 const ADVERSE_GEAR1_FACTOR = 0.65;       // legacy tighten factor
 const ADVERSE_GEAR1_FLOOR_R = 0.15;      // legacy floor
@@ -297,9 +290,13 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   const givebackR = adverseGear > 0
     ? _round2(Math.max(adverseFloorR, profile.givebackR * adverseFactorR))
     : profile.givebackR;
+  // A giveback wider than the peak itself would place the trail behind entry
+  // (above the fee floor only by accident). Cap the effective trail room at
+  // the peak so the trail never surrenders more than what the trade made.
+  const effectiveGivebackR = _round2(Math.min(givebackR, Math.max(0, peakR)));
   const trailSl = isLong
-    ? peak - givebackR * risk
-    : peak + givebackR * risk;
+    ? peak - effectiveGivebackR * risk
+    : peak + effectiveGivebackR * risk;
   // v21.35.5 PROGRESSIVE PROFIT-LOCK — as the peak grows, lock a growing
   // fraction of the peak move (stepped, vol/momentum-shifted thresholds).
   // Profit-side only: it can only RAISE the candidate (LONG) / LOWER it
@@ -331,7 +328,8 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
     peakR: _round2(peakR),
     currentR: _round2(currentR),
     feeR: _round2(feeR),
-    givebackR,
+    givebackR: effectiveGivebackR,
+    profileGivebackR: givebackR,
     adverseGear,
     progressiveLockR: _round2(progressiveLockR),
     profitLockSl: _r6(profitLockSl),

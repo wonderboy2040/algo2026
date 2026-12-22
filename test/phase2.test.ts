@@ -171,6 +171,23 @@ describe('journal data capture (no AI needed)', () => {
     expect(j.entries.some(e => e.tradeId === 99902)).toBe(false);
   });
 
+  it('v21.54 uses lotSize × units and initialStopLoss (not trailed SL) for option rMultiple', () => {
+    recordTradeClose({
+      id: 99904, status: 'CLOSED', dayKey: TODAY_IST, symbol: 'NIFTY25250PE', direction: 'LONG',
+      entry: 200, qty: 1, lotSize: 65, stopLoss: 192, initialStopLoss: 180,
+      target1: 240, target2: 260, closeReason: 'FNO_GUARD', realizedPnl: -650,
+      openedAt: Date.now() - 1800000, closedAt: Date.now(),
+      assetKind: 'OPTION', underlying: 'NIFTY', strike: 25250, optType: 'PE', expiry: '2026-12-22',
+    });
+    const e = getJournal(14).entries.find(x => x.tradeId === 99904);
+    expect(e).toBeTruthy();
+    // -650 / (1 lot × 65 × |200 − 180 initial SL|) = -0.5R
+    expect(e.rMultiple).toBeCloseTo(-0.5, 2);
+    expect(e.lotSize).toBe(65);
+    expect(e.initialStopLoss).toBe(180);
+    expect(e.stopLoss).toBe(192);
+  });
+
   it('computes rMultiple as null when SL equals entry', () => {
     recordTradeClose({
       id: 99903, status: 'CLOSED', dayKey: TODAY_IST, symbol: 'TESTZ', direction: 'LONG',

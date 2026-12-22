@@ -645,8 +645,7 @@ export function evaluatePaper(quotes, events = [], byMarket = null) {
       continue;
     }
     // NSE hard square-off 15:10 IST (expiry-day options: 14:30) — crypto
-    // is 24/7, no EOD (it rolls at the UTC day boundary via the
-    // boot/restore stale checks).
+    // and USD-perp desks are 24/7, no EOD and no dayKey stale square-off.
     const sqOffMin = _sqoffMinFor(t);
     const afterSqOff = !_isUsdDesk(mkt) && m >= sqOffMin;
     // v21.17.0: per-desk quote domain guard (upar _quoteFor)
@@ -1382,13 +1381,29 @@ function _publicTrade(t) {
   };
 }
 
-// Boot-time cleanup: anything left open from a previous day (per-market
-// day key) gets squared off at its last known price. Crypto rolls at
-// UTC midnight; NSE at IST midnight.
+/**
+ * Full-history single-trade lookup by id (public shape).
+ * Linked-book reconcile must find trades that opened on a PREVIOUS day and
+ * closed today — `summary.closedToday` is dayKey-scoped to the opening day
+ * and capped at the last 15 closes, so it misses those and used to leave the
+ * book row stamped as generic PAPER_ENGINE_CLOSED / pnl null.
+ */
+export function getPaperTradeById(id) {
+  if (id == null) return null;
+  const want = String(id);
+  const t = _state.trades.find(x => String(x.id) === want);
+  return t ? _publicTrade(t) : null;
+}
+
+// Boot-time cleanup: anything left open from a previous day on a session-
+// bound desk (INDIA/NSE) gets squared off at its last known price. USD-perp
+// desks (CRYPTO/FUTURES/GLOBALFUTURES) are 24/7 — a UTC dayKey roll is NOT a
+// square-off reason (same rule as evaluatePaper's rollover guard).
 export function initPaperTrading() {
   const events = [];
   for (const t of _state.trades) {
-    if (t.dayKey !== dayKeyFor(_marketOfTrade(t)) && t.status !== 'CLOSED') {
+    const mkt = _marketOfTrade(t);
+    if (!_isUsdDesk(mkt) && t.dayKey !== dayKeyFor(mkt) && t.status !== 'CLOSED') {
       _closePart(t, t.remainingQty, t.lastPrice || t.entry, 'STALE_SQOFF');
       events.push({ type: 'PAPER_CLOSE', symbol: t.symbol, direction: t.direction, price: t.lastPrice || t.entry, pnl: t.realizedPnl, note: 'Stale paper trade squared off on restart' });
     }
@@ -1713,8 +1728,12 @@ export function restorePaperTrades(input) {
 
   // Restored trades left "open" from a PREVIOUS day are stale by the
   // same per-market rule as boot-time — square them off at last price.
+  // 24/7 USD-perp desks (CRYPTO/FUTURES/GLOBALFUTURES) are exempt: a dayKey
+  // change never force-closes a live-quoted crypto position (matches
+  // evaluatePaper's rollover guard).
   for (const t of _state.trades) {
-    if (t.dayKey !== dayKeyFor(_marketOfTrade(t)) && t.status !== 'CLOSED') {
+    const mkt = _marketOfTrade(t);
+    if (!_isUsdDesk(mkt) && t.dayKey !== dayKeyFor(mkt) && t.status !== 'CLOSED') {
       _closePart(t, t.remainingQty, t.lastPrice || t.entry, 'STALE_SQOFF');
     }
   }

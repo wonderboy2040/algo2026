@@ -124,6 +124,7 @@ function defaultState(day = istDateStr()) {
     lastDecision: null,
     cooldowns: {},
     exitCooldowns: {},
+    setupResets: {},
     livePositions: [],
     events: [],
   };
@@ -161,6 +162,7 @@ export function loadNseFnoState() {
     ...(s && typeof s === 'object' ? s : {}),
     cooldowns: (s?.cooldowns && typeof s.cooldowns === 'object') ? s.cooldowns : {},
     exitCooldowns: (s?.exitCooldowns && typeof s.exitCooldowns === 'object') ? s.exitCooldowns : {},
+    setupResets: (s?.setupResets && typeof s.setupResets === 'object') ? s.setupResets : {},
     livePositions: Array.isArray(s?.livePositions) ? s.livePositions : [],
     events: Array.isArray(s?.events) ? s.events.slice(-80) : [],
   };
@@ -171,6 +173,7 @@ export function loadNseFnoState() {
     base.paperEntriesToday = 0;
     base.cooldowns = {};
     base.exitCooldowns = {};
+    base.setupResets = {};
   }
   return base;
 }
@@ -520,21 +523,107 @@ function _stampExitCooldown(state, mode, underlying, optType, reason) {
   const ot = String(optType || '').toUpperCase();
   if (!u || !ot) return;
   if (!state.exitCooldowns || typeof state.exitCooldowns !== 'object') state.exitCooldowns = {};
-  state.exitCooldowns[`${mode === 'live' ? 'live' : 'paper'}:${u}|${ot}`] = {
+  const key = `${mode === 'live' ? 'live' : 'paper'}:${u}|${ot}`;
+  const sl = _isSlLikeCloseReason(reason);
+  state.exitCooldowns[key] = {
     at: Date.now(),
-    sl: _isSlLikeCloseReason(reason),
+    sl,
     reason: String(reason || '').slice(0, 120),
+  };
+  // v21.54 [FRESH-SETUP RESET]: an SL exit invalidates any earlier reset —
+  // re-entry now needs a new setup to appear AFTER this exit.
+  if (sl) {
+    if (!state.setupResets || typeof state.setupResets !== 'object') state.setupResets = {};
+    delete state.setupResets[key];
+  }
+}
+
+// ============================================================
+// v21.54 [RISK CAPS — audit fix]
+// Evidence: dailyMaxLossINR=₹1,000 was never enforced in PAPER mode; single
+// trades carried ₹915–₹2,836 SL risk (up to 2.8× the daily cap), and NIFTY +
+// SENSEX could both be open at once with correlated directional exposure.
+// Hard rules now applied to BOTH paper & live auto entries:
+//   • daily loss cap: realized net day P&L ≤ −dailyMaxLossINR → no new entries
+//   • per-trade SL risk ≤ 50% of dailyMaxLossINR
+//   • combined open SL risk ≤ 75% of dailyMaxLossINR
+//   • NIFTY & SENSEX share ONE correlated bucket ('INDIA_INDEX')
+// ============================================================
+export const FNO_RISK_LIMITS = Object.freeze({
+  perTradeFrac: 0.50,
+  combinedOpenRiskFrac: 0.75,
+  correlatedBucket: Object.freeze({ NIFTY: 'INDIA_INDEX', SENSEX: 'INDIA_INDEX' }),
+});
+
+export function computeFnoRiskCaps(cfg = {}) {
+  const daily = Math.max(0, Number(cfg?.dailyMaxLossINR) || 0);
+  return {
+    dailyMaxLossINR: daily,
+    perTradeMaxRiskINR: +(daily * FNO_RISK_LIMITS.perTradeFrac).toFixed(2),
+    combinedOpenRiskMaxINR: +(daily * FNO_RISK_LIMITS.combinedOpenRiskFrac).toFixed(2),
   };
 }
 
+export function fnoCorrelatedBucket(symbol) {
+  const u = String(symbol || '').toUpperCase();
+  return FNO_RISK_LIMITS.correlatedBucket[u] || u;
+}
+
+/** Worst-case SL loss in INR for a candidate option BUY (premium long). */
+export function computeFnoCandidateRiskINR(candidate, lots = 1) {
+  const l = Math.max(1, Number(lots) || 1);
+  const entry = Number(candidate?.entry) || 0;
+  const sl = Number(candidate?.stopLoss) || 0;
+  const lotSize = Number(candidate?.lotSize) || 1;
+  const fromLevels = Math.max(0, entry - sl) * lotSize * l;
+  if (fromLevels > 0) return +fromLevels.toFixed(2);
+  const perLot = Number(candidate?.perLotRisk);
+  return Number.isFinite(perLot) && perLot > 0 ? +(perLot * l).toFixed(2) : 0;
+}
+
+/** Sum of open-position INITIAL SL risk (₹) for live or paper rows. */
+export function computeFnoOpenRiskINR(openRows = [], mode = 'paper') {
+  let total = 0;
+  for (const p of Array.isArray(openRows) ? openRows : []) {
+    if (!p) continue;
+    if (mode === 'live') {
+      const entry = Number(p.entryPrice) || Number(p.entry) || 0;
+      const sl = Number(p.initialSl ?? p.initialStopLoss ?? p.sl ?? p.stopLoss) || 0;
+      const qty = Number(p.qty) || 0;
+      total += Math.max(0, entry - sl) * qty;
+    } else {
+      const entry = Number(p.entry) || Number(p.entryPrice) || 0;
+      const sl = Number(p.initialStopLoss ?? p.initialSl ?? p.stopLoss ?? p.sl) || 0;
+      const lot = Number(p.lotSize) || 1;
+      const lots = Number(p.qty) || 1;
+      total += Math.max(0, entry - sl) * lot * lots;
+    }
+  }
+  return +total.toFixed(2);
+}
+
+/** Realized NET P&L (₹) of today's closed auto/paper NSE F&O option trades. */
+export function computePaperFnoDayNetPnl(closedToday = []) {
+  let net = 0;
+  for (const t of Array.isArray(closedToday) ? closedToday : []) {
+    if (!t || t.assetKind !== 'OPTION') continue;
+    const u = String(t.underlying || '').toUpperCase();
+    if (u !== 'NIFTY' && u !== 'SENSEX') continue;
+    if (!String(t.source || '').toLowerCase().startsWith('nse-fno')) continue;
+    const netPnl = Number(t.netPnl);
+    net += Number.isFinite(netPnl) ? netPnl : (Number(t.realizedPnl) || 0);
+  }
+  return +net.toFixed(2);
+}
+
 /**
- * NSE F&O priority #2 — cooldown is measured from the last EXIT of the same
- * underlying+side (paper closedToday / live closed positions / watcher exit
- * stamp), not from entry. SL-like exits additionally enforce a longer
- * `postSlLockoutMin` (default 30m) lockout. Legacy entry stamps in
- * `state.cooldowns` still apply as a floor.
+ * v21.54 cooldown + fresh-setup decision.
+ * Time lockout (cooldownMin; SL-like exits use max(cooldownMin, postSlLockoutMin))
+ * is necessary but NOT sufficient after an SL: the same underlying+side must
+ * also show a fresh setup RESET (the qualifying board setup was absent at
+ * least once after the SL exit) before auto re-entry is allowed again.
  */
-function _isNseFnoCooldownBlocked(state, cfg, symbol, optType, nowMs = Date.now()) {
+function _fnoCooldownDecision(state, cfg, symbol, optType, nowMs = Date.now()) {
   const mode = cfg.mode === 'live' ? 'live' : 'paper';
   const u = String(symbol || '').toUpperCase();
   const ot = String(optType || '').toUpperCase();
@@ -543,21 +632,26 @@ function _isNseFnoCooldownBlocked(state, cfg, symbol, optType, nowMs = Date.now(
   const postSlMin = cfg.postSlLockoutMin == null ? DEFAULT_NSE_FNO_CFG.postSlLockoutMin : (Number(cfg.postSlLockoutMin) || 0);
   const postSlMs = Math.max(0, postSlMin) * 60_000;
   let blockedUntil = 0;
+  const slExitTimes = [];
 
   const entryStamp = Number(state.cooldowns?.[key]) || 0;
   if (entryStamp > 0) blockedUntil = Math.max(blockedUntil, entryStamp + cooldownMs);
 
   const stamped = state.exitCooldowns?.[key];
   if (stamped && Number(stamped.at) > 0) {
-    const wait = stamped.sl ? Math.max(cooldownMs, postSlMs) : cooldownMs;
+    const sl = stamped.sl === true || _isSlLikeCloseReason(stamped.reason);
+    const wait = sl ? Math.max(cooldownMs, postSlMs) : cooldownMs;
     blockedUntil = Math.max(blockedUntil, Number(stamped.at) + wait);
+    if (sl) slExitTimes.push(Number(stamped.at));
   }
 
   const applyExit = (closedAtRaw, reason) => {
     const closedAt = typeof closedAtRaw === 'number' ? closedAtRaw : Date.parse(String(closedAtRaw || ''));
     if (!Number.isFinite(closedAt) || closedAt <= 0) return;
-    const wait = _isSlLikeCloseReason(reason) ? Math.max(cooldownMs, postSlMs) : cooldownMs;
+    const sl = _isSlLikeCloseReason(reason);
+    const wait = sl ? Math.max(cooldownMs, postSlMs) : cooldownMs;
     blockedUntil = Math.max(blockedUntil, closedAt + wait);
+    if (sl) slExitTimes.push(closedAt);
   };
 
   if (mode === 'paper') {
@@ -578,7 +672,63 @@ function _isNseFnoCooldownBlocked(state, cfg, symbol, optType, nowMs = Date.now(
       applyExit(p.closedAt, p.closeReason);
     }
   }
-  return blockedUntil > nowMs;
+  const latestSlExitAt = slExitTimes.length ? Math.max(...slExitTimes) : 0;
+  const resetAt = Number(state.setupResets?.[key]) || 0;
+  const needsReset = latestSlExitAt > 0 && !(resetAt >= latestSlExitAt);
+  const timeBlocked = blockedUntil > nowMs;
+  const resetBlocked = !timeBlocked && needsReset;
+  return {
+    key, mode, underlying: u, optType: ot,
+    blocked: timeBlocked || resetBlocked,
+    timeBlocked,
+    resetBlocked,
+    blockedUntil,
+    latestSlExitAt,
+    resetAt,
+    needsReset,
+  };
+}
+
+function _isNseFnoCooldownBlocked(state, cfg, symbol, optType, nowMs = Date.now()) {
+  return _fnoCooldownDecision(state, cfg, symbol, optType, nowMs).blocked;
+}
+
+/** True when the board currently carries a qualifying setup for symbol+side. */
+function _hasQualifyingSetupForSide(trades, cfg, symbol, optType) {
+  const mode = cfg.mode === 'live' ? 'live' : 'paper';
+  const minScore = mode === 'live' ? Math.max(80, cfg.minAiScore) : cfg.minAiScore;
+  return (Array.isArray(trades) ? trades : []).some((c) => {
+    if (!c || c.symbol !== symbol || c.type !== optType) return false;
+    if (mode === 'live') {
+      if (!c.strongBoardQualified || !c.liveEligibleNow) return false;
+    } else {
+      if (cfg.requireStrongBoard && !c.strongBoardQualified) return false;
+      if (!cfg.allowPaperOnModelChain && !c.liveChain) return false;
+      if (!c.paperEligibleNow) return false;
+    }
+    return Number.isFinite(Number(c.fusedScore)) && Number(c.fusedScore) >= minScore;
+  });
+}
+
+/**
+ * Observe post-SL resets: once a side has NO qualifying board setup, mark the
+ * reset so a later fresh appearance may trade again (still subject to time
+ * lockout). Returns true when state was mutated.
+ */
+function _observeFnoSetupResets(state, cfg, trades, nowMs = Date.now()) {
+  let changed = false;
+  for (const u of NSE_FNO_INDICES) {
+    for (const ot of ['CE', 'PE']) {
+      const dec = _fnoCooldownDecision(state, cfg, u, ot, nowMs);
+      if (!dec.needsReset) continue;
+      // Still showing the same qualifying setup → no reset yet.
+      if (_hasQualifyingSetupForSide(trades, cfg, u, ot)) continue;
+      if (!state.setupResets || typeof state.setupResets !== 'object') state.setupResets = {};
+      state.setupResets[dec.key] = nowMs;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 function livePositionsDayRealizedPnl(state) {
@@ -590,6 +740,40 @@ function livePositionsDayRealizedPnl(state) {
     else if (Number(p.bookedPnlINR)) pnl += Number(p.bookedPnlINR);
   }
   return r2(pnl) || 0;
+}
+
+/**
+ * Unified risk-cap gate for an auto F&O entry (paper OR live):
+ * daily loss cap, per-trade SL risk cap, and combined correlated open-risk cap.
+ */
+function _evaluateFnoEntryRisk({
+  cfg, mode, candidate, lots = 1, openRows = [], paperClosedToday = [], state = null,
+}) {
+  const caps = computeFnoRiskCaps(cfg);
+  const riskINR = computeFnoCandidateRiskINR(candidate, lots);
+  const dayPnl = mode === 'live'
+    ? livePositionsDayRealizedPnl(state || {})
+    : computePaperFnoDayNetPnl(paperClosedToday);
+  if (caps.dailyMaxLossINR > 0 && dayPnl <= -caps.dailyMaxLossINR) {
+    return {
+      ok: false, code: 'daily-loss-cap', riskINR, dayPnlINR: dayPnl, caps,
+      reason: `${mode === 'live' ? 'Live' : 'Paper'} F&O daily loss cap hit (day net ₹${dayPnl} ≤ −₹${caps.dailyMaxLossINR})`,
+    };
+  }
+  if (riskINR > caps.perTradeMaxRiskINR) {
+    return {
+      ok: false, code: 'per-trade-risk-cap', riskINR, dayPnlINR: dayPnl, caps,
+      reason: `SL risk ₹${riskINR} exceeds per-trade cap ₹${caps.perTradeMaxRiskINR} (50% of daily cap ₹${caps.dailyMaxLossINR})`,
+    };
+  }
+  const openRiskINR = computeFnoOpenRiskINR(openRows, mode);
+  if (openRiskINR + riskINR > caps.combinedOpenRiskMaxINR) {
+    return {
+      ok: false, code: 'combined-open-risk-cap', riskINR, openRiskINR, combinedRiskINR: +(openRiskINR + riskINR).toFixed(2), dayPnlINR: dayPnl, caps,
+      reason: `Combined open F&O risk ₹${(openRiskINR + riskINR).toFixed(2)} exceeds cap ₹${caps.combinedOpenRiskMaxINR} (75% of daily cap)`,
+    };
+  }
+  return { ok: true, riskINR, openRiskINR, combinedRiskINR: +(openRiskINR + riskINR).toFixed(2), dayPnlINR: dayPnl, caps };
 }
 
 function isEntryWindowOpen(dte) {
@@ -691,6 +875,24 @@ async function _openPaperOption(candidate, liveLtp, lots, sourceLabel) {
     const latest = loadNseFnoConfig();
     if (loadConfig().killSwitch || !latest.enabled || latest.mode !== 'paper' ||
         (!candidate.liveChain && !latest.allowPaperOnModelChain)) return { ok: false, error: 'Paper entry disabled' };
+    // v21.54 risk caps — evaluated against ACTUAL entry/SL levels, not card levels.
+    const pSum = getPaperSummary() || {};
+    const pOpen = (_paperFn('getOpenPaperTradesFast')?.('INDIA') ?? pSum.open ?? [])
+      .filter(t => t && t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
+    const rg = _evaluateFnoEntryRisk({
+      cfg: latest,
+      mode: 'paper',
+      candidate: {
+        ...candidate,
+        entry: lv.entry,
+        stopLoss: lv.stopLoss,
+        lotSize: Number(candidate.lotSize) || (candidate.symbol === 'SENSEX' ? 20 : 75),
+      },
+      lots,
+      openRows: pOpen,
+      paperClosedToday: pSum.closedToday || [],
+    });
+    if (!rg.ok) return { ok: false, error: `Risk cap: ${rg.reason}`, riskBlocked: rg.code, risk: rg };
   }
   const tSym = resolved?.tradingSymbol || candidate.tradingSymbol || null;
   const res = openPaperTrade({
@@ -787,6 +989,11 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
   if (sameUnderlying >= cfg.maxPerUnderlying) {
     return { ok: false, error: `Already holding ${sameUnderlying} live ${candidate.symbol} option position` };
   }
+  // v21.54 [CORRELATED BUCKET]: NIFTY + SENSEX share one exposure bucket.
+  const sameBucket = openLive.filter(p => fnoCorrelatedBucket(p.underlying) === fnoCorrelatedBucket(candidate.symbol)).length;
+  if (sameBucket >= cfg.maxPerUnderlying) {
+    return { ok: false, error: `Correlated index bucket already exposed (${sameBucket}/${cfg.maxPerUnderlying}) — NIFTY & SENSEX count as one` };
+  }
   const dup = openLive.some(p => p.tradingSymbol === contract.tradingSymbol);
   if (dup) {
     return { ok: false, error: `Duplicate open live contract ${contract.tradingSymbol}` };
@@ -809,6 +1016,17 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
         !isEntryWindowOpen(dte).ok || !freshEntriesAllowedFor('INDIA', { isOption: true, isExpiryDay: dte === 0 })) {
       return { ok: false, error: 'Auto entry blocked by current session or risk settings' };
     }
+    // v21.54 risk caps — actual fill price / protective SL, live open book.
+    const liveOpenNow = (state.livePositions || []).filter(p => p.status === 'OPEN' || p.status === 'UNKNOWN');
+    const rg = _evaluateFnoEntryRisk({
+      cfg: latest,
+      mode: 'live',
+      candidate: { ...candidate, entry: lv.entry, stopLoss: lv.stopLoss, lotSize },
+      lots,
+      openRows: liveOpenNow,
+      state,
+    });
+    if (!rg.ok) return { ok: false, error: `Risk cap: ${rg.reason}`, riskBlocked: rg.code, risk: rg };
   }
   let entryResp;
   try {
@@ -1688,13 +1906,28 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       return { ok: true, idle: 'daily-quota-done', tradesToday: modeEntriesToday, mode: cfg.mode };
     }
 
-    if (cfg.mode === 'live') {
-      if (!cfg.liveArmedAt || !angelConnected()) {
-        return { ok: false, idle: 'live-not-armed', error: 'Auto Live paused — Angel One or LIVE arm missing' };
+    // v21.54 [DAILY LOSS CAP — paper AND live]: previously only live checked
+    // dailyMaxLossINR, so paper kept re-entering after breaching the cap.
+    if (cfg.mode === 'live' && (!cfg.liveArmedAt || !angelConnected())) {
+      return { ok: false, idle: 'live-not-armed', error: 'Auto Live paused — Angel One or LIVE arm missing' };
+    }
+    const fnoCfgCaps = computeFnoRiskCaps(cfg);
+    if (fnoCfgCaps.dailyMaxLossINR > 0) {
+      let dayPnl = 0;
+      let dayPnlLabel = '';
+      if (cfg.mode === 'live') {
+        dayPnl = livePositionsDayRealizedPnl(state);
+        dayPnlLabel = 'Live';
+      } else {
+        let closedToday = [];
+        try { closedToday = getPaperSummary()?.closedToday || []; } catch { closedToday = []; }
+        dayPnl = computePaperFnoDayNetPnl(closedToday);
+        dayPnlLabel = 'Paper';
       }
-      const dayLivePnl = livePositionsDayRealizedPnl(state);
-      if (dayLivePnl <= -cfg.dailyMaxLossINR) {
-        return { ok: true, idle: 'daily-loss-cap', dayPnl: dayLivePnl };
+      if (dayPnl <= -fnoCfgCaps.dailyMaxLossINR) {
+        state.lastDecision = { at: Date.now(), action: 'IDLE', reason: `${dayPnlLabel} F&O daily loss cap hit (day net ₹${dayPnl} ≤ −₹${fnoCfgCaps.dailyMaxLossINR})` };
+        saveNseFnoState(state);
+        return { ok: true, idle: 'daily-loss-cap', dayPnl, dailyMaxLossINR: fnoCfgCaps.dailyMaxLossINR, mode: cfg.mode };
       }
     }
 
@@ -1702,6 +1935,9 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
     const board = await buildNseFnoBoard(deps, { force: !!opts?.force });
     if (board) _lastBoardSnapshot = board;
     const trades = Array.isArray(board?.trades) ? board.trades : [];
+    // v21.54: after an SL-like exit, observe when the stale setup disappears
+    // so only a genuinely fresh setup can re-qualify after the lockout.
+    _observeFnoSetupResets(state, cfg, trades, Date.now());
 
     const paperOpen = _paperFn('getOpenPaperTradesFast')?.('INDIA') ?? getPaperSummary()?.open ?? [];
     const fnoPaperOpen = paperOpen.filter(t => t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
@@ -1715,6 +1951,25 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
     }
 
     const minScore = cfg.mode === 'live' ? Math.max(80, cfg.minAiScore) : cfg.minAiScore;
+    const pickCaps = computeFnoRiskCaps(cfg);
+    const modeOpenRiskINR = computeFnoOpenRiskINR(modeOpen, cfg.mode === 'live' ? 'live' : 'paper');
+
+    // v21.54: risk caps are enforced while PICKING too, so an oversized first
+    // candidate cannot shadow a later compliant one.
+    const pickRiskOk = (c) => {
+      if (!(pickCaps.dailyMaxLossINR > 0)) return true;
+      const r = computeFnoCandidateRiskINR(c, cfg.lotsPerTrade);
+      if (r <= 0) return true; // unknown card levels → actual entry gate re-checks
+      if (r > pickCaps.perTradeMaxRiskINR) {
+        pushEvent(state, { kind: 'RISK_SKIP', symbol: c.symbol, contract: c.name, reason: `SL risk ₹${r} > per-trade cap ₹${pickCaps.perTradeMaxRiskINR}` });
+        return false;
+      }
+      if (modeOpenRiskINR + r > pickCaps.combinedOpenRiskMaxINR) {
+        pushEvent(state, { kind: 'RISK_SKIP', symbol: c.symbol, contract: c.name, reason: `Combined risk ₹${(modeOpenRiskINR + r).toFixed(2)} > cap ₹${pickCaps.combinedOpenRiskMaxINR}` });
+        return false;
+      }
+      return true;
+    };
 
     const pick = trades.find((c) => {
       if (!cfg.underlyings?.[c.symbol]) return false;
@@ -1730,13 +1985,16 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       if (!win.ok) return false;
       if (!freshEntriesAllowedFor('INDIA', { isOption: true, isExpiryDay: c.dte === 0 })) return false;
 
-      const sameU = modeOpen.filter(p => (p.underlying || p.symbol) === c.symbol).length;
-      if (sameU >= cfg.maxPerUnderlying) return false;
+      // v21.54 [CORRELATED BUCKET]: NIFTY + SENSEX share one exposure bucket.
+      const bucket = fnoCorrelatedBucket(c.symbol);
+      const sameBucket = modeOpen.filter(p => fnoCorrelatedBucket(p.underlying || p.symbol) === bucket).length;
+      if (sameBucket >= cfg.maxPerUnderlying) return false;
       const dupSym = modeOpen.some(
         p => p.underlying === c.symbol && p.optType === c.type && Math.round(p.strike) === Math.round(c.strike),
       );
       if (dupSym) return false;
 
+      if (!pickRiskOk(c)) return false;
       if (_isNseFnoCooldownBlocked(state, cfg, c.symbol, c.type, Date.now())) return false;
       return true;
     });

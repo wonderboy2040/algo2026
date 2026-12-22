@@ -44,7 +44,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isNseMarketOpen, freshEntriesAllowedFor, dayKeyFor, istDayKey } from '../intraday/time.js';
-import { dualAutoCandidates, closedCandlesFor } from './mtfDualBoard.js';
+import { dualAutoCandidates, closedCandlesFor, ensureMtfLedgerHydrated } from './mtfDualBoard.js';
+import { getMtfLedgerSnapshot } from './signalLedger.js';
 import { SUPER_TIERS } from './superIntel.js';
 // v21.41.0 [ENTRY QUOTE FRESHNESS] — shared liveFeed ingest-age probe.
 import { quoteFreshness, entryFeedKeys } from '../liveFeed.js';
@@ -163,6 +164,54 @@ const STATE_FILE = () => path.join(_dataDir(), 'mtf-auto-state.json');
 export const MTF_AUTO_TICK_SEC = 60;
 const MAX_EVENTS = 200;
 const TIME_STOP_GRACE_MS = 4 * 60_000; // watcher ko SL/T1/T2 ka mauka do
+
+/**
+ * Time-stop sweep shared by mtfAutoTick and the 3s fast paper loop.
+ * Kept standalone on purpose: a slow/offline network call earlier in the
+ * tick must never postpone a purely local time-window exit (observed live:
+ * BTC/LTC time-stops slipped 9–38m during DNS/Telegram outages because the
+ * 60s tick was awaiting network before reaching this sweep).
+ */
+export function mtfAutoTimeStopSweep({
+  paper = {}, quotes = null, now = Date.now(), cfg = loadMtfAutoConfig(), notify = null,
+} = {}) {
+  const out = { closed: [] };
+  if (!cfg?.timeStopEnabled || typeof paper?.closePaperTrade !== 'function') return out;
+  const summary = cfg.timeStopSkipAfterT1 === true && typeof paper.getPaperSummary === 'function'
+    ? paper.getPaperSummary()
+    : null;
+  for (const b of _openLinked()) {
+    // v21.22.0: Never time-stop a LIVE CoinDCX position by timer (let Deep Monitor TP1/TP2/Trail control it)
+    if (b.executionMode === 'LIVE') continue;
+    // v21.52.0: Do not kill a winning runner that has already secured TP1
+    if (cfg.timeStopSkipAfterT1 === true) {
+      const lpRow = (summary?.open || []).find(t => t.id === b.paperId);
+      if (b.t1Hit === true || lpRow?.t1Hit === true) continue;
+    }
+    if (!b.holdMin || !b.openedAt) continue;
+    const ageMs = now - b.openedAt;
+    if (ageMs < b.holdMin * 60_000 + TIME_STOP_GRACE_MS) continue;
+    const timeStopReason = `TIME_STOP ${b.holdMin}m`;
+    const r = paper.closePaperTrade(b.paperId, quotes || {}, timeStopReason);
+    if (r?.ok) {
+      const ccyPrefix = b.ccy === 'USDT' ? '$' : '₹';
+      b.status = 'CLOSED';
+      b.closeReason = timeStopReason;
+      b.closedAt = now;
+      b.pnl = r.trade?.realizedPnl ?? null;
+      out.closed.push({ symbol: b.symbol, market: b.market, reason: b.closeReason, pnl: b.pnl });
+      _logEvent('time-exit', `TIME-STOP ${b.symbol} after ${Math.round(ageMs / 60000)}m (window ${b.holdMin}m) — pnl ${ccyPrefix}${b.pnl ?? '—'}`);
+      if (typeof notify === 'function') {
+        try {
+          const res = notify(`⏱ MTF AUTO time-stop: ${b.symbol} ${b.side} closed at ${b.holdMin}m window — pnl ${ccyPrefix}${b.pnl ?? '—'}`);
+          if (res && typeof res.catch === 'function') res.catch(() => {});
+        } catch { /* non-fatal */ }
+      }
+    }
+  }
+  if (out.closed.length > 0) _persistState();
+  return out;
+}
 
 export const CORE_4_UNIVERSE = Object.freeze(['BTC', 'ETH', 'XAU', 'XAG']);
 
@@ -1529,17 +1578,49 @@ export function evaluateManualEntryGates({
   return { ok, blocked: !ok, lane: laneLbl, blockers, warnings: quality.warnings, telemetry, quality, at: now };
 }
 
+/** Resolved MTF scan-ledger rows for score calibration (hydrates persisted
+ *  ledger lazily so telemetry/gates don't depend on a board build having run). */
+function _mtfCalibrationLedgerRows() {
+  try {
+    ensureMtfLedgerHydrated();
+    return getMtfLedgerSnapshot().rows || [];
+  } catch { return []; }
+}
+
+/**
+ * Closed-paper lookup for book reconciliation. Prefers the engine's full-history
+ * lookup (`getPaperTradeById`) so a trade opened on a previous UTC/IST day and
+ * closed today is found with its real closeReason/realizedPnl; falls back to
+ * the legacy summary.closedToday list for older/fake paper injectors.
+ */
+function _findClosedPaperTrade(paper, summary, paperId) {
+  if (paperId == null) return null;
+  if (typeof paper?.getPaperTradeById === 'function') {
+    try {
+      const hit = paper.getPaperTradeById(paperId);
+      if (hit) return hit;
+    } catch { /* fall through to summary */ }
+  }
+  const want = String(paperId);
+  return (Array.isArray(summary?.closedToday) ? summary.closedToday : [])
+    .find(t => String(t?.id) === want) || null;
+}
+
 /**
  * v21.29.0 [R10/R11] — read-only guard telemetry shared by status + the
  * deep-monitor payload. This is the UI's single source for:
  *   • which guards are off/shadow/enforce
  *   • shadow would-block evidence + acceptance gates
- *   • per-bucket score calibration from settled book rows
+ *   • per-bucket score calibration from settled book rows + resolved MTF ledger
  * Nothing here writes config or blocks anything.
  */
 export function mtfAutoGuardTelemetry(cfg = loadMtfAutoConfig()) {
   const st = _loadState();
-  const calibration = buildScoreCalibration(st.book, { minN: cfg?.calibrationMinN });
+  const ledgerRows = _mtfCalibrationLedgerRows();
+  const calibration = buildScoreCalibration(
+    [...(Array.isArray(st.book) ? st.book : []), ...ledgerRows],
+    { minN: cfg?.calibrationMinN, source: 'book+resolved-mtf-ledger' },
+  );
   const harness = shadowHarnessView(st.shadowStats || {});
   return {
     ok: true,
@@ -1623,6 +1704,12 @@ export function mtfAutoGuardTelemetry(cfg = loadMtfAutoConfig()) {
       leanEntryLane: resolveLeanLaneModes(cfg),
     },
     calibration,
+    calibrationCoverage: {
+      bookRows: Array.isArray(st.book) ? st.book.length : 0,
+      ledgerRows: ledgerRows.length,
+      ledgerResolved: ledgerRows.filter(r => r?.resolved === true).length,
+      validation: calibration?.validation || null,
+    },
     shadowHarness: harness,
     note: 'Shadow modes never block/close. Enforce requires the R11 gates + manual review (paper first).',
   };
@@ -4468,13 +4555,29 @@ export async function mtfAutoTick(p = {}) {
     if (b.executionMode === 'LIVE') continue;
     const live = (summary.open || []).find(t => t.id === b.paperId);
     if (!live) {
-      const closedRow = (summary.closedToday || []).find(t => t.id === b.paperId);
+      const closedRow = _findClosedPaperTrade(paper, summary, b.paperId);
       b.status = 'CLOSED';
       b.closeReason = closedRow?.closeReason || 'PAPER_ENGINE_CLOSED';
       b.closedAt = closedRow?.closedAt || now;
       b.pnl = closedRow?.realizedPnl ?? b.pnl ?? null;
     }
   }
+  // v21.54.2 [HISTORICAL BACKFILL]: earlier builds stamped linked rows that
+  // closed in the paper engine as generic PAPER_ENGINE_CLOSED / pnl null
+  // whenever the trade was missing from summary.closedToday (previous-day
+  // open or >15 closes ago). Heal those rows from the full-history lookup.
+  let _backfilledClosedRows = false;
+  for (const b of _loadState().book) {
+    if (b?.status !== 'CLOSED' || b.closeReason !== 'PAPER_ENGINE_CLOSED' || b.paperId == null) continue;
+    if (b.executionMode === 'LIVE') continue;
+    const closedRow = _findClosedPaperTrade(paper, summary, b.paperId);
+    if (closedRow?.status !== 'CLOSED') continue;
+    if (closedRow.closeReason) b.closeReason = closedRow.closeReason;
+    if (closedRow.realizedPnl != null) b.pnl = closedRow.realizedPnl;
+    if (Number(closedRow.closedAt) > 0) b.closedAt = Number(closedRow.closedAt);
+    _backfilledClosedRows = true;
+  }
+  if (_backfilledClosedRows) _persistState();
 
   // ---------- 0b) v21.22.0 ACTIVE-TRADE DEEP MONITOR + DYNAMIC TRAILING SL + REVERSAL PROFIT-BOOK SWEEP ----------
   // User spec #3: "Jab Auto Trade Lagta hai tho Vo Trade Symbol or Stock jo bhi hai Usko Deep monitor
@@ -4974,31 +5077,11 @@ export async function mtfAutoTick(p = {}) {
   }
 
   // ---------- 1) TIME-STOP sweep on LINKED trades ----------
+  // Extracted to mtfAutoTimeStopSweep so the 3s fast paper loop can also run
+  // it locally without waiting on network-dependent tick setup.
   if (cfg.timeStopEnabled && typeof paper.closePaperTrade === 'function') {
-    for (const b of _openLinked()) {
-      // v21.22.0: Never time-stop a LIVE CoinDCX position by timer (let Deep Monitor TP1/TP2/Trail control it)
-      if (b.executionMode === 'LIVE') continue;
-      // v21.52.0: Do not kill a winning runner that has already secured TP1
-      if (cfg.timeStopSkipAfterT1 === true) {
-        const lpRow = (summary?.open || []).find(t => t.id === b.paperId);
-        if (b.t1Hit === true || lpRow?.t1Hit === true) continue;
-      }
-      if (!b.holdMin || !b.openedAt) continue;
-      const ageMs = now - b.openedAt;
-      if (ageMs < b.holdMin * 60_000 + TIME_STOP_GRACE_MS) continue;
-      const timeStopReason = `TIME_STOP ${b.holdMin}m`;
-      const r = paper.closePaperTrade(b.paperId, p.quotes, timeStopReason);
-      if (r?.ok) {
-        const ccyPrefix = b.ccy === 'USDT' ? '$' : '₹';
-        b.status = 'CLOSED';
-        b.closeReason = timeStopReason;
-        b.closedAt = now;
-        b.pnl = r.trade?.realizedPnl ?? null;
-        out.closed.push({ symbol: b.symbol, market: b.market, reason: b.closeReason, pnl: b.pnl });
-        _logEvent('time-exit', `TIME-STOP ${b.symbol} after ${Math.round(ageMs / 60000)}m (window ${b.holdMin}m) — pnl ${ccyPrefix}${b.pnl ?? '—'}`);
-        if (typeof p.notify === 'function') { try { await p.notify(`⏱ MTF AUTO time-stop: ${b.symbol} ${b.side} closed at ${b.holdMin}m window — pnl ${ccyPrefix}${b.pnl ?? '—'}`); } catch { /* non-fatal */ } }
-      }
-    }
+    const ts = mtfAutoTimeStopSweep({ paper, quotes: p.quotes, now, cfg, notify: p.notify });
+    out.closed.push(...ts.closed);
     _persistState();
   }
 
@@ -5641,7 +5724,7 @@ export async function mtfAutoTick(p = {}) {
         cfg,
         row: { ...guardRow, execMarket: guardDesk },
         openRows: _openLinked(),
-        closedRows: guardState.book,
+        closedRows: [...(guardState.book || []), ..._mtfCalibrationLedgerRows()],
         now,
         desk: guardDesk,
         eventCheck: eventGuardCheck({ symbol: sym, desk: guardDesk, now }),
@@ -6274,7 +6357,7 @@ export async function mtfAutoTick(p = {}) {
         if (mcEval?.wouldBlock) gateWarnings.push({
           filter: mcEval.filter, mode: mcEval.mode, wouldBlock: true,
           reason: mcEval.evRealisticR != null
-            ? `${mcEval.reason || 'odds-against'} (ev=${mcEval.evRealisticR.toFixed(2)}R pStop=${mcEval.pStop}% pT1=${mcEval.pTarget}%)`
+            ? `${mcEval.reason || 'odds-against'} (ev=${mcEval.evRealisticR.toFixed(2)}R pStop=${mcEval.pStop}% pT1=${mcEval.pGreen}% pT2=${mcEval.pTarget}%)`
             : (mcEval.reason || 'odds-against'),
         });
         if (boEval?.wouldBlock) gateWarnings.push({
@@ -6297,9 +6380,12 @@ export async function mtfAutoTick(p = {}) {
           // A single negative-EV / late-wave / breakout miss is a warning;
           // two distinct gates (or an extreme pre-entry ratio) still block.
           if (mcEval?.blocked) {
+            // Quantitative odds are not a soft timing preference: when the
+            // enforced fee-aware Monte-Carlo gate says the ticket is
+            // negative-EV / stop-heavy, it blocks alone even under consensus.
             addQualityVeto(mcEval.filter || 'monteCarloOdds', mcEval.evRealisticR != null
-              ? `${mcEval.reason || 'odds-against'} (ev=${mcEval.evRealisticR.toFixed(2)}R pStop=${mcEval.pStop}% pT1=${mcEval.pTarget}%)`
-              : (mcEval.reason || 'odds-against'));
+              ? `${mcEval.reason || 'odds-against'} (ev=${mcEval.evRealisticR.toFixed(2)}R pStop=${mcEval.pStop}% pT1=${mcEval.pGreen}% pT2=${mcEval.pTarget}%)`
+              : (mcEval.reason || 'odds-against'), true);
           }
           if (boEval?.blocked) addQualityVeto(boEval.filter || 'breakoutConfirm', boEval.reason || 'not-confirmed');
           if (lwEval?.blocked) addQualityVeto(lwEval.filter || 'lateWave', lwEval.reason || 'late-entry');
@@ -7434,7 +7520,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   // LIVE mirrors are NOT reconciled this way: a paper-mirror SL is not proof
   // that the leveraged exchange position is closed.
   if (!isLivePos && summary && Array.isArray(summary.open) && b.paperId != null && !livePaper) {
-    const closed = (summary.closedToday || []).find(t => String(t.id) === String(b.paperId));
+    const closed = _findClosedPaperTrade(paper, summary, b.paperId);
     b.status = 'CLOSED';
     b.closeReason = closed?.closeReason || 'PAPER_ENGINE_CLOSED';
     b.closedAt = Number(closed?.closedAt) || now;

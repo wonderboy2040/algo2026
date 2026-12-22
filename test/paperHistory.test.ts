@@ -18,8 +18,8 @@ vi.mock('../server/intraday/journal.js', () => ({
 }));
 
 import {
-  getPaperHistory, restorePaperTrades, getPaperSummary,
-  openPaperTrade, _resetForTests,
+  getPaperHistory, restorePaperTrades, getPaperSummary, getPaperTradeById,
+  openPaperTrade, initPaperTrading, _resetForTests,
 } from '../server/intraday/paperTrading.js';
 import { backupConfigured, scheduleBackup, restoreBackup } from '../server/intraday/backup.js';
 
@@ -196,6 +196,67 @@ describe('restorePaperTrades — device mirror merge', () => {
     const t = getPaperHistory(365).trades[0];
     expect(t.closeReason).toBe('STALE_SQOFF');
     expect(t.realizedPnl).toBeCloseTo(120, 1); // (812-800)*10
+  });
+
+  it('24/7 USD-perp stale OPEN trades survive restore; INDIA stale trade still squares off', () => {
+    _resetForTests({ trades: [], nextId: 1, dayKey: today });
+    const oldOpen = (id, symbol, market) => trade(id, {
+      symbol, market, direction: 'LONG', entry: 100, qty: 2, remainingQty: 2,
+      stopLoss: 99, target1: 101, target2: 102,
+      dayKey: oldDay, status: 'OPEN', closedAt: null, closeReason: null,
+      realizedPnl: 0, lastPrice: 100, parts: [],
+    });
+    const r = restorePaperTrades({
+      trades: [
+        oldOpen(6, 'BTC', 'CRYPTO'),
+        oldOpen(7, 'ETH', 'FUTURES'),
+        oldOpen(8, 'SOL', 'GLOBALFUTURES'),
+        oldOpen(9, 'SBIN', 'INDIA'),
+      ],
+    });
+    expect(r.ok).toBe(true);
+    const open = getPaperSummary().open;
+    expect(open.map(t => t.id).sort()).toEqual([6, 7, 8]);
+    expect(open.every(t => t.closeReason == null)).toBe(true);
+    const sbin = getPaperHistory(365).trades.find(t => t.id === 9);
+    expect(sbin?.closeReason).toBe('STALE_SQOFF');
+  });
+
+  it('boot initPaperTrading only stale-squares non-USD desks (INDIA), never 24/7 crypto/perp desks', () => {
+    const oldOpen = (id, symbol, market) => trade(id, {
+      symbol, market, direction: 'LONG', entry: 100, qty: 2, remainingQty: 2,
+      stopLoss: 99, target1: 101, target2: 102,
+      dayKey: oldDay, status: 'OPEN', closedAt: null, closeReason: null,
+      realizedPnl: 0, lastPrice: 100, parts: [],
+    });
+    _resetForTests({
+      trades: [oldOpen(1, 'BTC', 'CRYPTO'), oldOpen(2, 'ETH', 'FUTURES'), oldOpen(3, 'SBIN', 'INDIA')],
+      nextId: 4, dayKey: today,
+    });
+    initPaperTrading();
+    const open = getPaperSummary().open;
+    expect(open.map(t => t.id).sort((a, b) => a - b)).toEqual([1, 2]);
+    const sbin = getPaperHistory(365).trades.find(t => t.id === 3);
+    expect(sbin?.closeReason).toBe('STALE_SQOFF');
+  });
+
+  it('getPaperTradeById finds full-history closed trades (incl. previous-day openings)', () => {
+    const oldDayKey = istDayKey(new Date(Date.now() - 2 * 24 * 3600_000));
+    _resetForTests({
+      trades: [trade(11, {
+        dayKey: oldDayKey, closeReason: 'STALE_SQOFF', realizedPnl: 2.5,
+        openedAt: Date.now() - 3 * 24 * 3600_000, closedAt: Date.now() - 3600_000,
+      })],
+      nextId: 12, dayKey: today,
+    });
+    // previous-day-opened trade is absent from closedToday, but full-history lookup finds it
+    expect(getPaperSummary().closedToday.some(t => t.id === 11)).toBe(false);
+    expect(getPaperTradeById(11)).toMatchObject({
+      id: 11, status: 'CLOSED', closeReason: 'STALE_SQOFF', realizedPnl: 2.5,
+    });
+    expect(getPaperTradeById('11')?.id).toBe(11);
+    expect(getPaperTradeById(999)).toBeNull();
+    expect(getPaperTradeById(null)).toBeNull();
   });
 
   it('rejects an empty/invalid payload with a 400-style error', () => {
