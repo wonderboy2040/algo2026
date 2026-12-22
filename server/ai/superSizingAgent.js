@@ -220,7 +220,14 @@ export function computeSuperSizingPlan({
   const r1Mult = volClass === 'EXTREME' ? 1.25 : isStrongTrend ? 1.50 : 1.35;
   const r2Mult = volClass === 'EXTREME' ? 1.90 : isStrongTrend ? 2.55 : 2.15;
   const isLong = side === 'LONG';
-  const stopLoss = (entry > 0 && rawSl > 0)
+  // Polarity guard (v21.55.1): a stopLoss on the WRONG side of entry
+  // (LONG stop above entry / SHORT stop below) must never pass through
+  // verbatim — it would arm a stop that fires instantly in the wrong
+  // direction and mask the inversion via |entry - rawSl| in risk math.
+  // Rebuild from the side-correct fallback distance instead.
+  const slOnCorrectSide = entry > 0 && rawSl > 0
+    && (isLong ? rawSl < entry : rawSl > entry);
+  const stopLoss = slOnCorrectSide
     ? +rawSl.toFixed(dp)
     : (entry > 0 ? +(isLong ? entry - riskDist : entry + riskDist).toFixed(dp) : 0);
 

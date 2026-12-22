@@ -45,6 +45,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isNseMarketOpen, freshEntriesAllowedFor, dayKeyFor, istDayKey } from '../intraday/time.js';
 import { dualAutoCandidates, closedCandlesFor, ensureMtfLedgerHydrated } from './mtfDualBoard.js';
+import { PLAN_MODES } from './tradePlanner.js';
+// v21.55.1 [TF-KEYED CLOSED CANDLE CACHE]: a closed-bar set is only valid
+// for the TF it was fetched on — a 15m series must never feed a 5m
+// PRIMARY_5M gate / TP1 confirmation. Resolve the trigger TF from the
+// trade's mode (book rows stamp `mode`) and ask the cache for that TF.
+function _triggerTfForMode(mode) {
+  return PLAN_MODES[String(mode || 'PRIMARY_5M').toUpperCase()]?.triggerTf || '5m';
+}
 import { getMtfLedgerSnapshot } from './signalLedger.js';
 import { SUPER_TIERS } from './superIntel.js';
 // v21.41.0 [ENTRY QUOTE FRESHNESS] — shared liveFeed ingest-age probe.
@@ -4706,7 +4714,7 @@ export async function mtfAutoTick(p = {}) {
       // Run Deep Monitor (5-stage dynamic SL trail + TP1/TP2 tracker + peak-giveback & trend-flip reversal guard)
       const rowCloseAtTp1 = b.closeAtTp1 != null ? b.closeAtTp1 === true : cfg.closeAtTp1 !== false;
       const syncTargetTp = (rowCloseAtTp1 && Number(b.t1) > 0) ? b.t1 : b.t2;
-      const deepCandles = closedCandlesFor(b.symbol, b.execMarket || b.market, { now });
+      const deepCandles = closedCandlesFor(b.symbol, b.execMarket || b.market, { now, tf: _triggerTfForMode(b.mode) });
       const deepEval = evaluateActiveTradeDeepMonitor({
         ...b,
         stopLoss: effectiveCurSl,
@@ -6320,9 +6328,9 @@ export async function mtfAutoTick(p = {}) {
         // `execMarket` missed the cache → "have 0 bars" → gates could never
         // evaluate odds. Try the source key first, exec domain as fallback.
         const gateCandles =
-          closedCandlesFor(sym, String(row.market || market).toUpperCase(), { now })
-          || closedCandlesFor(sym, execMarket, { now })
-          || closedCandlesFor(sym, market, { now });
+          closedCandlesFor(sym, String(row.market || market).toUpperCase(), { now, tf: row.triggerTf })
+          || closedCandlesFor(sym, execMarket, { now, tf: row.triggerTf })
+          || closedCandlesFor(sym, market, { now, tf: row.triggerTf });
         const mcEval = mcMode === 'off' ? null : evaluateMonteCarloOddsGate({
           row: gateRow, candles: gateCandles, mode: mcMode,
           minEvR: Number(cfg.mcOddsMinEvR) > 0 ? Number(cfg.mcOddsMinEvR) : 0.1,
@@ -6412,9 +6420,9 @@ export async function mtfAutoTick(p = {}) {
       const cdMode = lane.lean ? 'shadow' : crossDeskCorrMode();
       if (lqMode !== 'off') {
         const lcCandles =
-          closedCandlesFor(sym, String(row.market || market).toUpperCase(), { now })
-          || closedCandlesFor(sym, execMarket, { now })
-          || closedCandlesFor(sym, market, { now });
+          closedCandlesFor(sym, String(row.market || market).toUpperCase(), { now, tf: row.triggerTf })
+          || closedCandlesFor(sym, execMarket, { now, tf: row.triggerTf })
+          || closedCandlesFor(sym, market, { now, tf: row.triggerTf });
         const lcEval = evaluateLiquidityCascade({
           side: row.side, row, structCandles: lcCandles, livePrice: timingQuote ?? null,
         });
@@ -7037,7 +7045,7 @@ export function getActiveAutoTradesDeepMonitor(liveQuotes = {}, opts = {}) {
     // [FAST-LOOP FLIP VISIBILITY] 3s status loop ko latest known board row do —
     // warna woh reversal-aware trendStatus ko price-only "LIVE WATCH" se
     // overwrite kar deta hai (flip hua tha, UI par normal pullback dikhta tha).
-    const hbCandles = closedCandlesFor(b.symbol, b.execMarket || b.market, { now: hbNow });
+    const hbCandles = closedCandlesFor(b.symbol, b.execMarket || b.market, { now: hbNow, tf: _triggerTfForMode(b.mode) });
     const _hbBoardRow = _snapshotRowFor(b.symbol, hbNow);
     const _pbClsHb = classifyPullbackVsReversal({ side: b.side, boardRow: _hbBoardRow, minPakkaScore: Number(cfg.pullbackReversalMinScore) || 65 });
     const mon = evaluateActiveTradeDeepMonitor(b, {
@@ -7581,7 +7589,7 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   const tickFresh = !(Number.isFinite(tickAgeMs) && tickAgeMs > 5_000);
   const rowCloseAtTp1 = b.closeAtTp1 != null ? b.closeAtTp1 === true : cfg.closeAtTp1 !== false;
   const syncTargetTpSA = (rowCloseAtTp1 && Number(b.t1) > 0) ? Number(b.t1) : (Number(b.t2) || 0);
-  const saCandles = closedCandlesFor(b.symbol, b.execMarket || b.market, { now });
+  const saCandles = closedCandlesFor(b.symbol, b.execMarket || b.market, { now, tf: _triggerTfForMode(b.mode) });
   const deepEval = evaluateActiveTradeDeepMonitor({
     ...b,
     side,

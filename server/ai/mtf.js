@@ -112,11 +112,16 @@ async function _globalUsCandles(symbol, tf) {
     const h1 = await _globalUsCandles(sym, '1h');
     candles = h1 ? _resample(h1, 240) : null;
   } else {
+    // v21.55.1 [TF HONESTY]: unknown TF (e.g. '1m' SCALP trigger) must NOT
+    // silently fall back to daily bars — a 5m plan built on 1d candles is
+    // direction-meaningless. Map only what Yahoo serves intraday, else
+    // return null (honest degrade, caller falls back to CoinDCX chain).
     const cfg = tf === '5m' ? ['5m', '5d']
       : tf === '15m' ? ['15m', '5d']
         : tf === '1h' ? ['1h', '1mo']
-          : ['1d', '6mo'];
-    candles = await _yahooCandles(yfSym, cfg[0], cfg[1], 3500);
+          : tf === '1d' ? ['1d', '6mo']
+            : null;
+    candles = cfg ? await _yahooCandles(yfSym, cfg[0], cfg[1], 3500) : null;
   }
   _globalUsCache.set(cacheKey, { at: Date.now(), payload: candles });
   while (_globalUsCache.size > 64) {

@@ -1082,7 +1082,11 @@ export function rememberClosedCandles({ symbol, market, tf = null, candles, now 
   // The newest bar is the forming/live-overlay bar in this chain.
   const closed = asc.slice(0, -1).slice(-200);
   if (closed.length === 0) return null;
-  const key = `${mkt}:${sym}`;
+  // v21.55.1 [TF-KEYED CACHE]: the slot is keyed by TF too. A single
+  // `${mkt}:${sym}` slot let the last board mode (5m trigger vs 15m vs 1m)
+  // overwrite every other TF, so entry gates / deep-monitor TP1
+  // confirmation could consume 15m bars for a 5m PRIMARY_5M ticket.
+  const key = `${mkt}:${sym}:${tf ? String(tf).toLowerCase() : 'any'}`;
   CLOSED_CANDLE_CACHE.set(key, { at: now, tf: tf || null, candles: closed });
   while (CLOSED_CANDLE_CACHE.size > CLOSED_CANDLE_CACHE_MAX) {
     const k = CLOSED_CANDLE_CACHE.keys().next().value;
@@ -1103,23 +1107,42 @@ export function rememberClosedCandles({ symbol, market, tf = null, candles, now 
  * The alias chain below is symbol-scoped (the symbol is part of every key),
  * so it can never return another symbol's bars.
  */
-export function closedCandlesFor(symbol, market, { now = Date.now(), maxAgeMs = CLOSED_CANDLE_TTL_MS } = {}) {
+export function closedCandlesFor(symbol, market, { now = Date.now(), maxAgeMs = CLOSED_CANDLE_TTL_MS, tf = null } = {}) {
   const sym = String(symbol || '').toUpperCase().trim();
   const mkt = String(market || '').toUpperCase().trim();
   if (!sym || !mkt) return null;
   const USD_DESKS = ['FUTURES', 'METALS', 'GLOBALFUTURES', 'CRYPTO'];
-  // Requested key always comes first (the most specific match). For USD-desk
-  // queries the other USD source/exec keys follow — a crypto row stored under
-  // CRYPTO:SYM must answer a FUTURES:SYM exec-domain lookup and vice versa.
-  const keys = [`${mkt}:${sym}`];
-  if (USD_DESKS.includes(mkt)) {
-    for (const k of USD_DESKS) if (!keys.includes(`${k}:${sym}`)) keys.push(`${k}:${sym}`);
+  // v21.55.1 [TF-KEYED CACHE]: when the caller knows its TF, only that TF's
+  // slot answers. Legacy TF-less slots are only accepted as a last resort
+  // (older builds stored one slot per symbol) and only for TF-less callers.
+  const tfNorm = tf ? String(tf).toLowerCase() : null;
+  const keys = [];
+  if (USD_DESKS.includes(mkt) || !tfNorm) {
+    for (const d of (USD_DESKS.includes(mkt) ? USD_DESKS : [mkt])) {
+      keys.push(tfNorm ? `${d}:${sym}:${tfNorm}` : `${d}:${sym}`);
+    }
   }
   for (const k of keys) {
     const hit = CLOSED_CANDLE_CACHE.get(k);
     if (!hit || !Array.isArray(hit.candles) || hit.candles.length === 0) continue;
     if (now - Number(hit.at || 0) > maxAgeMs) continue;
     return hit.candles;
+  }
+  if (!tfNorm) {
+    // Legacy fallback: a TF-keyed slot of any TF is better than nothing for
+    // callers that do not know their TF (they cannot validate it anyway).
+    // Check every USD desk (exec-market callers ask with FUTURES while the
+    // board stored under CRYPTO/METALS/GLOBALFUTURES) — a single-desk
+    // prefix check missed the alias chain entirely.
+    const desks = USD_DESKS.includes(mkt) ? USD_DESKS : [mkt];
+    for (const d of desks) {
+      for (const [k, hit] of CLOSED_CANDLE_CACHE) {
+        if (!k.startsWith(`${d}:${sym}:`)) continue;
+        if (!Array.isArray(hit.candles) || hit.candles.length === 0) continue;
+        if (now - Number(hit.at || 0) > maxAgeMs) continue;
+        return hit.candles;
+      }
+    }
   }
   return null;
 }

@@ -27,6 +27,7 @@ import {
 } from '../server/ai/mtfAutoLink.js';
 import {
   rememberClosedCandles,
+  closedCandlesFor,
   __clearDualBoardCaches,
 } from '../server/ai/mtfDualBoard.js';
 
@@ -128,6 +129,42 @@ describe('MTF TP1 fix — sizing preserves planner reward geometry', () => {
     } as never, { totalWalletINR: 10000, userMaxDeployPct: 45 });
     expect(preview.rrT1).toBeCloseTo(1.05, 2);
     expect(preview.rrT2).toBeCloseTo(2.55, 2);
+  });
+});
+
+describe('SuperSizing SL polarity (v21.55.1)', () => {
+  it('wrong-side stopLoss is rebuilt on the correct side, never passed through', () => {
+    const longBad = computeSuperSizingPlan({
+      signal: { symbol: 'XAU', side: 'LONG', tier: 'ELITE', superScore: 91, entry: 3594.67, stopLoss: 3623.36, t1: 3623.36 },
+      wallet: { mode: 'paper', totalWalletINR: 10000, availableWalletINR: 10000, fxRate: 106 },
+      caps: { userMaxDeployPct: 45, maxRiskPerTradePct: 2.0 },
+    });
+    expect(longBad.stopLoss).toBeLessThan(3594.67);
+    const shortBad = computeSuperSizingPlan({
+      signal: { symbol: 'XAU', side: 'SHORT', tier: 'ELITE', superScore: 91, entry: 3594.67, stopLoss: 3564.55, t1: 3564.55 },
+      wallet: { mode: 'paper', totalWalletINR: 10000, availableWalletINR: 10000, fxRate: 106 },
+      caps: { userMaxDeployPct: 45, maxRiskPerTradePct: 2.0 },
+    });
+    expect(shortBad.stopLoss).toBeGreaterThan(3594.67);
+    const shortOk = computeSuperSizingPlan({
+      signal: { symbol: 'XAU', side: 'SHORT', tier: 'ELITE', superScore: 91, entry: 3594.67, stopLoss: 3623.36, t1: 3564.55, t2: 3521.51 },
+      wallet: { mode: 'paper', totalWalletINR: 10000, availableWalletINR: 10000, fxRate: 106 },
+      caps: { userMaxDeployPct: 45, maxRiskPerTradePct: 2.0 },
+    });
+    expect(shortOk.stopLoss).toBeCloseTo(3623.36, 2);
+  });
+});
+
+describe('Closed-candle cache TF isolation (v21.55.1)', () => {
+  it('a 15m write never answers a 5m lookup, and a missing TF answers null', () => {
+    const mk = (close: number) => Array.from({ length: 8 }, (_, i) => ({ ts: 1700000000000 + i * 300_000, open: 100 + i, high: 101 + i, low: 99 + i, close, volume: 100 }));
+    rememberClosedCandles({ symbol: 'TFTEST', market: 'CRYPTO', tf: '5m', candles: mk(100), now: Date.now() });
+    rememberClosedCandles({ symbol: 'TFTEST', market: 'CRYPTO', tf: '15m', candles: mk(200), now: Date.now() });
+    expect(closedCandlesFor('TFTEST', 'FUTURES', { tf: '5m' })?.[0]?.close).toBe(100);
+    expect(closedCandlesFor('TFTEST', 'FUTURES', { tf: '15m' })?.[0]?.close).toBe(200);
+    expect(closedCandlesFor('TFTEST', 'FUTURES', { tf: '1m' })).toBeNull();
+    // TF-less callers still get a same-symbol series (alias desks included)
+    expect(closedCandlesFor('TFTEST', 'FUTURES')?.length).toBeGreaterThan(0);
   });
 });
 
