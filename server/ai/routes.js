@@ -4581,9 +4581,10 @@ export function registerAITradingRoutes(app, deps) {
 
   // v6.8: GLOBAL FUTURES watcher — SL/TP/trailing/liquidation + exchange
   // reconcile (native TP/SL closes) + paper simulation.
-  // v20.8.5: 60s → 30s — TP1/TP2 profit-booking + SL detection ka
-  // worst-case latency aadha (price fetch public + single-flight hai;
-  // signed listFuturesPositions sirf LIVE positions par chalti hai).
+  // v20.8.5: 60s → 30s. v21.55.2: 30s → 5s — SL/TP detection ka
+  // worst-case latency 30s se 5s (price fetch public + single-flight hai;
+  // signed listFuturesPositions sirf LIVE positions par chalti hai;
+  // _futGuard inflight pass ko defer karta hai, double-fire nahi hota).
   const futuresWatcher = setInterval(async () => {
     try {
       const pass = _futGuard(() => watchFuturesPositions({
@@ -4607,14 +4608,14 @@ export function registerAITradingRoutes(app, deps) {
         console.log(`[ai] futures watcher partial TP: ${partials.map(c => `${c.pair} - ${c.reason}`).join(' | ')}`);
       }
     } catch { /* non-fatal */ }
-  }, 30_000);
+  }, 5_000);
   if (futuresWatcher.unref) futuresWatcher.unref();
 
   // v10.4: GLOBAL EQUITY FUTURES watcher — SL/TP/trailing/partial-TP/
   // liquidation sweep on the USDC perp/candle/Yahoo quote (or SIM)
-  // price. v21.3.0 (Issue-6): 60s → 30s — the futures desk ka twin cadence
-  // (SL/TP latency paper positions par bhi utni hi honi chahiye; quotes
-  // 5s-cached hain isliye extra upstream load ~zero hai).
+  // price. v21.3.0 (Issue-6): 60s → 30s. v21.55.2: 30s → 5s — futures
+  // desk ka twin cadence (SL/TP latency paper positions par bhi utni hi
+  // honi chahiye; quotes 5s-cached hain isliye extra upstream load ~zero hai).
   const globalWatcher = setInterval(async () => {
     try {
       const pass = _globGuard(() => watchGlobalPositions({ sendTelegram }));
@@ -4625,7 +4626,7 @@ export function registerAITradingRoutes(app, deps) {
         console.log(`[ai] global-futures watcher closed ${closures.length} position(s): ${closures.map(c => `${c.pair} ${c.pnlINR}`).join(', ')}`);
       }
     } catch { /* non-fatal */ }
-  }, 30_000);
+  }, 5_000);
   if (globalWatcher.unref) globalWatcher.unref();
 
   // v6.8: SUPERINTELLIGENCE AGENT loop — wallet scan → auto entry/exit,
