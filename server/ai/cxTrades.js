@@ -48,6 +48,37 @@ export function acceptTrade(payload, now, exchangeNow) {
   return { ...entry.last, domain: pair.endsWith('_USDC') ? 'GLOB' : 'FUT', sym: pair.slice(2, -5) };
 }
 
+/**
+ * v21.55.3 [BYBIT FALLBACK PRINT]: CoinDCX's public futures socket
+ * delivers ZERO attributable trades in this host's probe (cxRt
+ * domains.fut:0 — only the book channel flows), so the 100ms trade-
+ * based forming-bar overlay in cxWsCandles.js never fired and charts
+ * rode the 30-60s REST anchor instead. Bybit's linear WS (bybitFutWs)
+ * is live ~10/s on this host and lands every FUT lastPrice in the
+ * shared book — feed those prints into the SAME per-TF trade-bar
+ * grids here (pair-keyed, subscription-gated, 5s exchange-time
+ * freshness) so the chart overlay has a real live source. Returns
+ * the accepted print, or null when the pair is not watched / stale /
+ * out-of-order — same guards as acceptTrade.
+ */
+export function acceptBybitTrade(pair, price, atMs, now = Date.now()) {
+  const key = String(pair || '').toUpperCase();
+  const entry = pairs.get(key);
+  if (!entry) return null;
+  const p = Number(price), t = Number(atMs);
+  if (!(p > 0) || !Number.isFinite(t) || t <= 0 ||
+      t > now + 3000 || now - t > 5000 || t < (entry.last?.atMs || 0)) return null;
+  if (entry.last?.atMs === t && entry.last.price === p) return null;
+  entry.last = { price: p, atMs: t, receivedAt: now };
+  for (const ms of grids) {
+    const time = Math.floor(t / ms) * ms;
+    const bar = entry.bars.get(ms);
+    if (!bar || bar.time !== time) entry.bars.set(ms, { time, open: p, high: p, low: p });
+    else { bar.high = Math.max(bar.high, p); bar.low = Math.min(bar.low, p); }
+  }
+  return { ...entry.last, domain: 'FUT', sym: key.slice(2, -5) };
+}
+
 // One sparse frame per non-empty window. Materialize ages only at dispatch.
 export function createTradeBatch(send, enrich, exchangeNow) {
   const pending = new Map();

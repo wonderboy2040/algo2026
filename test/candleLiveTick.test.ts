@@ -8,6 +8,20 @@ const T0 = 1_700_000_000_000; // arbitrary 5m-grid bar open
 const bar = (t, close, high = close, low = close) => ({ time: t, open: close, high, low, close, volume: 12 });
 const series = () => [bar(T0 - 300_000, 100), bar(T0, 100, 101, 99)];
 
+describe('mergeLiveTick — 1m live forming bar (v21.55.3)', () => {
+  it('patches the 1m forming bar in place and rolls exactly one live bar', () => {
+    const base = [bar(T0 - 60_000, 100), bar(T0, 100, 101, 99)];
+    const out = mergeLiveTick(base, 102, '1m', T0 + 30_000);
+    expect(out).not.toBe(base);
+    expect(out[1]).toMatchObject({ time: T0, close: 102, high: 102, low: 99 });
+    const rolled = mergeLiveTick(base, 103, '1m', T0 + 60_000 + 1_000);
+    expect(rolled).toHaveLength(3);
+    expect(rolled[2]).toEqual({ time: T0 + 60_000, open: 103, high: 103, low: 103, close: 103, volume: 0 });
+    // a series >=2 minutes stale is left untouched (hidden-tab wake-up safety)
+    expect(mergeLiveTick(base, 103, '1m', T0 + 120_000)).toBe(base);
+  });
+});
+
 describe('mergeLiveTick — live forming bar', () => {
   it('patches the forming bar in place (close/high/low) without mutating the anchor', () => {
     const base = series();

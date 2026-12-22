@@ -7,6 +7,7 @@ import {
 } from '../server/ai/bybitFutWs.js';
 import { futBookSnapshot, futBookRow, mergeFutBook, _resetFutBookForTest } from '../server/ai/cxBookState.js';
 import { getTick } from '../server/liveFeed.js';
+import { watchTrades, recentTrade, tradeBar, resetTrades } from '../server/ai/cxTrades.js';
 
 class FakeWs extends EventEmitter {
   readyState = 0;
@@ -97,6 +98,33 @@ describe('bybitFutWs — 100ms linear ticker accelerator', () => {
     expect(futBookRow('B-BTC_USDT')!.last).toBe(47123.4);
     expect(futBookRow('B-BTC_USDT')!.source).toBe('bybit-fut-ws');
     expect(getTick('FUT_BTC')?.source).toBe('bybit-fut-ws');
+  });
+
+  it('v21.55.3: Bybit lastPrice feeds the trade-bar grids (chart forming-bar source while CoinDCX trades channel is dark)', () => {
+    _setBybitFutWsEnabledForTest(false);
+    ensureBybitFutSubscribed(['BTC']); // desired only (no socket while disabled)
+    watchTrades(['BTC'], [], null, 1); // cx=100 client watching BTC
+    const now = Date.now();
+    _feedBybitMessageForTest({
+      topic: 'tickers.BTCUSDT', type: 'snapshot', ts: now,
+      data: { symbol: 'BTCUSDT', lastPrice: '47000.5', ts: now },
+    });
+    expect(recentTrade('B-BTC_USDT', now)?.price).toBe(47000.5);
+    expect(tradeBar('B-BTC_USDT', 60000)).toMatchObject({ time: Math.floor(now / 60000) * 60000, open: 47000.5, high: 47000.5, low: 47000.5 });
+    _feedBybitMessageForTest({
+      topic: 'tickers.BTCUSDT', type: 'delta', ts: now + 100,
+      data: { symbol: 'BTCUSDT', lastPrice: '47001.5', ts: now + 100 },
+    });
+    expect(tradeBar('B-BTC_USDT', 60000)).toMatchObject({ high: 47001.5, low: 47000.5 });
+    expect(tradeBar('B-BTC_USDT', 900000)).toMatchObject({ high: 47001.5 });
+    // un-watched pairs must not be fed (acceptBybitTrade subscription gate)
+    _feedBybitMessageForTest({
+      topic: 'tickers.ETHUSDT', type: 'snapshot', ts: now,
+      data: { symbol: 'ETHUSDT', lastPrice: '1550', ts: now },
+    });
+    expect(recentTrade('B-ETH_USDT', now)).toBeNull();
+    watchTrades(['BTC'], [], null, -1);
+    resetTrades();
   });
 
   it('healthy only while connected AND a real lastPrice tick is fresh', () => {

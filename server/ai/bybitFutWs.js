@@ -21,7 +21,7 @@
 // is unreachable the module backs off and the existing REST chain keeps serving.
 // ============================================================
 import WebSocket from 'ws';
-import { recentTrade } from './cxTrades.js';
+import { recentTrade, acceptBybitTrade } from './cxTrades.js';
 import { setTick } from '../liveFeed.js';
 import { mergeFutBook, futBookRow } from './cxBookState.js';
 const CX_PRIORITY_MS = 3_000; // live CoinDCX book print owns display while fresh
@@ -278,6 +278,16 @@ function _onMessage(buf) {
   if (hasLast) _lastTickAt = _nowFn();
   const cxRow = futBookRow(`B-${base}_USDT`);
   const cxFresh = !!cxRow && cxRow.source === 'ws-book' && (_nowFn() - Number(cxRow.at || 0)) < CX_PRIORITY_MS;
+  // v21.55.3 [CHART FEED BEFORE CX-FRESH GATE]: the trade-bar feed is
+  // the forming-bar source for cxFutOverlayCandles — it must land even
+  // when CoinDCX's own book print is fresh (that only guards the
+  // DISPLAYED LTP, not the chart's high/low envelope). Skipping here
+  // left the chart on the REST anchor whenever CoinDCX printed first.
+  // Guarded: acceptBybitTrade no-ops for unwatched pairs and rejects
+  // stale/out-of-order prints, so a busy chart can never be poisoned.
+  if (hasLast) {
+    try { acceptBybitTrade(`B-${base}_USDT`, next.last, next.ts, _nowFn()); } catch { /* non-fatal */ }
+  }
   if (cxFresh || recentTrade(`B-${base}_USDT`, _nowFn())) return;
   // Shared book: keep `at` fresh on every frame (heartbeat), even when the
   // delta only moved bid/ask/volume. futBookSnapshot() serves these rows.
@@ -293,6 +303,8 @@ function _onMessage(buf) {
   // is not a new price). Snapshots and price-changing deltas land here.
   if (hasLast) {
     _msgs += 1;
+    // (trade-bar feed lives above the CoinDCX-fresh gate — see
+    // v21.55.3 note there; feeding here too would be a no-op duplicate)
     setTick(`FUT_${base}`, {
       price: next.last,
       change: chg,

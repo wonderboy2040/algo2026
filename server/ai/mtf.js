@@ -94,7 +94,12 @@ const INDIA_TTL_MS = { '1m': 60_000, '5m': 90_000, '15m': 120_000, '1h': 300_000
 const _indiaCache = new Map();
 const INDIA_CACHE_MAX = 96;
 
-const GLOBAL_US_TTL_MS = { '5m': 60_000, '15m': 90_000, '1h': 180_000, '4h': 180_000, '1d': 600_000 };
+// v21.55.3 [1M GLOBAL]: Yahoo serves 1m intraday (range 1d). The
+// CoinDCX USDC-perp leg has no 1m candles (fetchFuturesCandles
+// res=1 → null, probed live), so the Yahoo leg is the honest source
+// for the 1m chart; 1m anchor expires fast (15s) like the crypto
+// chart so a bar roll is never a minute stale.
+const GLOBAL_US_TTL_MS = { '1m': 15_000, '5m': 60_000, '15m': 90_000, '1h': 180_000, '4h': 180_000, '1d': 600_000 };
 const _globalUsCache = new Map();
 
 async function _globalUsCandles(symbol, tf) {
@@ -116,7 +121,8 @@ async function _globalUsCandles(symbol, tf) {
     // silently fall back to daily bars — a 5m plan built on 1d candles is
     // direction-meaningless. Map only what Yahoo serves intraday, else
     // return null (honest degrade, caller falls back to CoinDCX chain).
-    const cfg = tf === '5m' ? ['5m', '5d']
+    const cfg = tf === '1m' ? ['1m', '1d']
+      : tf === '5m' ? ['5m', '5d']
       : tf === '15m' ? ['15m', '5d']
         : tf === '1h' ? ['1h', '1mo']
           : tf === '1d' ? ['1d', '6mo']
@@ -885,7 +891,14 @@ export function __tfVote(candles, tf) { return _tfVote(candles, tf); }
 // the chart in the desk's native currency (INR spot / USDT futures).
 // 60s response cache — the SAME chain MTF-6 uses, zero new upstreams.
 // ------------------------------------------------------------
-const CHART_TFS = new Set(['5m', '15m', '1h', '1d']);
+// v21.55.3 [1M CHART]: the CoinDCX tab chart now offers 1m too — the
+// SCALP leg (5m→1m trigger) and the ultrafast trade-feed bars need a
+// visible 1m series. The upstream chain already serves it (CoinDCX
+// futures `resolution=1` + Binance/Bybit kline race, 1m TTL 30s);
+// only the chart gate rejected it. 1m gets its own shorter cache so a
+// 60s-old anchor is never served as "live" — the per-read WS overlay
+// (tradeBar grids include 60_000) still moves the forming bar.
+const CHART_TFS = new Set(['1m', '5m', '15m', '1h', '1d']);
 const _chartCache = new Map();
 // v21.37.2 [LIVE-ANCHOR]: 60s → 15s. The chart response rides the SAME
 // futures-candle cache as the board (12s TTL for 1m/5m/15m), so a 15s
@@ -894,12 +907,13 @@ const _chartCache = new Map();
 // ho jate hain instead of staying synthetic for a full minute. The
 // forming bar's close still rides the CoinDCX WS overlay per READ.
 const CHART_TTL_MS = 15_000;
+const CHART_TTL_1M_MS = 8_000;
 const CHART_CACHE_MAX = 64;
 
 export async function chartCandles(symbol, market, tf, opts = {}) {
   const mkt = String(market || 'INDIA').toUpperCase();
   const t = String(tf || '15m').toLowerCase();
-  if (!CHART_TFS.has(t)) return { ok: false, error: 'tf must be one of 5m/15m/1h/1d' };
+  if (!CHART_TFS.has(t)) return { ok: false, error: 'tf must be one of 1m/5m/15m/1h/1d' };
   const sym = String(symbol || '').toUpperCase().trim();
   if (!sym || sym.length > 16) return { ok: false, error: 'bad symbol' };
   const ltp = Number(opts.ltp);
@@ -908,7 +922,10 @@ export async function chartCandles(symbol, market, tf, opts = {}) {
   const key = `${mkt}:${sym}:${t}:${bars}`;
   const hit = _chartCache.get(key);
   const now = Date.now();
-  let base = hit && now - hit.at < CHART_TTL_MS ? hit.payload : null;
+  // v21.55.3: 1m anchors expire faster — a 15s-old 1m series can be
+  // two full bars behind the tape; the WS overlay cannot fix a
+  // missed roll beyond one bar.
+  let base = hit && now - hit.at < (t === '1m' ? CHART_TTL_1M_MS : CHART_TTL_MS) ? hit.payload : null;
   // v21.23.9 [F2]: cache-hit fetchedAt honesty — pehle har read `now`
   // bolta tha jabki forming bar `hit.at` ka freeze tha.
   const dataAt = base && hit ? hit.at : now;
@@ -960,7 +977,7 @@ export async function chartCandles(symbol, market, tf, opts = {}) {
   return {
     ok: true, symbol: sym, market: mkt, tf: t, bars: candles.length,
     candles, scaled: scale, fetchedAt: dataAt,
-    tfMs: t === '5m' ? 300_000 : t === '15m' ? 900_000 : t === '1h' ? 3_600_000 : 86_400_000,
+    tfMs: t === '1m' ? 60_000 : t === '5m' ? 300_000 : t === '15m' ? 900_000 : t === '1h' ? 3_600_000 : 86_400_000,
   };
 }
 
