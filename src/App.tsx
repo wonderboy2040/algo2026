@@ -25,8 +25,8 @@ import { AiModeSwitch } from './components/AiModeSwitch';
 import { WifiOff, Bot, Landmark, Activity, Layers, Sun, Moon, LogOut, AlertTriangle, Loader } from 'lucide-react';
 import { APP_VERSION, APP_TITLE } from './version';
 
-type Desk = 'india' | 'nsefno' | 'crypto' | 'bots';
-const DESK_ORDER: Desk[] = ['india', 'nsefno', 'crypto', 'bots'];
+type Desk = 'india' | 'nsefno' | 'crypto' | 'bots' | 'premium';
+const DESK_ORDER: Desk[] = ['india', 'nsefno', 'crypto', 'bots', 'premium'];
 
 // Lazy desks with auto-recovery after deploys (stale hashed chunks
 // in the SW cache -> one forced reload instead of a broken screen).
@@ -61,12 +61,15 @@ const NseFnoTab = lazyWithRetry(() => import('./components/tabs/NseFnoTab'), 'ns
 const CoinDcxTab = lazyWithRetry(() => import('./components/tabs/CoinDcxTab'), 'coindcx');
 // v20.8.0 JEV BOT LAB desk — 3-arm honest-signal pipeline dashboard.
 const BotsTab = lazyWithRetry(() => import('./components/tabs/BotsTab'), 'bots');
+// Premium Candle Desk — Angel One premium candles (NIFTY/SENSEX ATM CE/PE).
+const PremiumCandleTab = lazyWithRetry(() => import('./components/tabs/PremiumCandleTab'), 'premium');
 
 const DESK_META: Record<Desk, { label: string; icon: 'landmark' | 'layers' | 'bot' | 'activity' }> = {
   india: { label: 'India Intraday', icon: 'landmark' },
   nsefno: { label: 'NSE F&O', icon: 'layers' },
   crypto: { label: 'CoinDCX', icon: 'bot' },
   bots: { label: 'Bot Lab', icon: 'activity' },
+  premium: { label: 'Premium Candles', icon: 'activity' },
 };
 
 // Desk icon — one lucide set, inherits the text color of its row
@@ -168,6 +171,7 @@ export default function App() {
       if (e.key === '2') setDesk('nsefno');
       if (e.key === '3') setDesk('crypto');
       if (e.key === '4') setDesk('bots');
+      if (e.key === '5') setDesk('premium');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -340,6 +344,7 @@ export default function App() {
             {desk === 'nsefno' && <NseFnoTab />}
             {desk === 'crypto' && <CoinDcxTab />}
             {desk === 'bots' && <BotsTab />}
+            {desk === 'premium' && <PremiumCandleTab />}
           </ErrorBoundary>
         </Suspense>
       </main>

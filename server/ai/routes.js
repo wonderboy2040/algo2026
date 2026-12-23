@@ -129,6 +129,13 @@ import {
 } from './optionsAutoEntry.js';
 // v21.52: NSE F&O Weekly Expiry Strong Trade Board + Auto Live/Paper engine
 import { buildNseFnoBoard, indexSpotChart } from './nseFnoBoard.js';
+import { buildPremiumBoard } from './premiumCandleEngine.js';
+// Premium desk extras (monetery-terminal port): option-chain order flow,
+// OI spurts, F&O heatmap, Scalper V3, any-contract premium candles.
+import {
+  getPremiumFlow, getOiSpurts, getPremiumCandles, getFnoHeatmap, getScalperV3,
+} from './premiumFlow.js';
+import { getPremiumBacktest, getPreSessionRegime } from './premiumUpgrades.js';
 import {
   nseFnoStatus,
   toggleNseFnoAuto,
@@ -2774,6 +2781,62 @@ export function registerAITradingRoutes(app, deps) {
     res.json(st);
   });
 
+  // ---------------- Premium Candle Desk (Angel One premium candles) ----------------
+  app.get('/api/ai/premium/board', async (req, res) => {
+    try {
+      const force = req.query.fresh === '1' || req.query.fresh === 'true';
+      res.json(await buildPremiumBoard(depsForSignals(), { force }));
+    } catch (e) {
+      jsonError(res, 500, 'premium board failed', e);
+    }
+  });
+  app.get('/api/ai/premium/flow', async (req, res) => {
+    try {
+      res.json(await getPremiumFlow(String(req.query.symbol || 'NIFTY').toUpperCase(), String(req.query.expiry || '')));
+    } catch (e) { jsonError(res, e.status || 500, 'premium flow failed', e); }
+  });
+  app.get('/api/ai/premium/oi-spurts', async (req, res) => {
+    try {
+      res.json(await getOiSpurts(String(req.query.symbol || 'NIFTY').toUpperCase(), String(req.query.expiry || '')));
+    } catch (e) { jsonError(res, e.status || 500, 'oi spurts failed', e); }
+  });
+  app.get('/api/ai/premium/candles', async (req, res) => {
+    try {
+      res.json(await getPremiumCandles({
+        symbol: String(req.query.symbol || 'NIFTY').toUpperCase(),
+        expiry: String(req.query.expiry || ''),
+        strike: Number(req.query.strike),
+        side: String(req.query.side || 'CE').toUpperCase(),
+        interval: String(req.query.interval || '5'),
+      }));
+    } catch (e) { jsonError(res, e.status || 500, 'premium candles failed', e); }
+  });
+  app.get('/api/ai/premium/heatmap', async (req, res) => {
+    try {
+      res.json(await getFnoHeatmap());
+    } catch (e) { jsonError(res, e.status || 500, 'fno heatmap failed', e); }
+  });
+  app.get('/api/ai/premium/scalper', async (req, res) => {
+    try {
+      res.json(await getScalperV3(String(req.query.symbol || 'NIFTY').toUpperCase()));
+    } catch (e) { jsonError(res, e.status || 500, 'scalper v3 failed', e); }
+  });
+  app.get('/api/ai/premium/backtest', async (req, res) => {
+    try {
+      res.json(await getPremiumBacktest({
+        symbol: String(req.query.symbol || 'NIFTY').toUpperCase(),
+        expiry: String(req.query.expiry || ''),
+        strike: Number(req.query.strike),
+        side: String(req.query.side || 'CE').toUpperCase(),
+        interval: String(req.query.interval || '5'),
+      }));
+    } catch (e) { jsonError(res, e.status || 500, 'premium backtest failed', e); }
+  });
+  app.get('/api/ai/premium/regime', async (_req, res) => {
+    try {
+      res.json(await getPreSessionRegime());
+    } catch (e) { jsonError(res, e.status || 500, 'premium regime failed', e); }
+  });
   // ---------------- v21.52: NSE F&O WEEKLY STRONG TRADE BOARD ----------------
   app.get('/api/ai/nse-fno/board', async (req, res) => {
     try {

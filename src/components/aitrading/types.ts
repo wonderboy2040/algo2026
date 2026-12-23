@@ -2300,6 +2300,30 @@ export interface MtfBoard {
 // ============================================================
 // v21.52 NSE F&O WEEKLY EXPIRY STRONG TRADE BOARD TYPES
 // ============================================================
+export interface IndexHtfTfRead {
+  tf: string;
+  available: boolean;
+  dir: number;
+  label: string;
+  score?: number | null;
+  close?: number | null;
+  ema20?: number | null;
+  ema50?: number | null;
+  superTrendDir?: number | null;
+  bars?: number;
+  lastBarTime?: number;
+}
+
+export interface IndexHtfTrend {
+  available: boolean;
+  dir: number;
+  label: string;
+  score?: number | null;
+  parts?: { '4h'?: IndexHtfTfRead | null; '1d'?: IndexHtfTfRead | null } | null;
+  availableTfs?: string[];
+  reason?: string | null;
+}
+
 export interface MarketLabIndexSnapshot {
   symbol: 'NIFTY' | 'SENSEX' | string;
   available: boolean;
@@ -2324,6 +2348,7 @@ export interface MarketLabIndexSnapshot {
   ema21?: number | null;
   ema50?: number | null;
   trendI?: 'BULL' | 'BEAR' | 'NEUTRAL' | string | null;
+  htf?: IndexHtfTrend | null;
   orb15?: {
     hi: number | null;
     lo: number | null;
@@ -2503,6 +2528,9 @@ export interface NseFnoBoardCandidate extends OptionSignalCard {
   strategyAligned?: boolean;
   marketLabTrigger?: string | null;
   trendVerdict?: string | null;
+  htfTrend?: IndexHtfTrend | null;
+  htfAligned?: boolean;
+  htfOpposed?: boolean;
   marketLabReasons?: string[];
   costEstimate?: {
     estCostPerLotINR: number;
@@ -2521,6 +2549,7 @@ export interface NseFnoBoardCandidate extends OptionSignalCard {
     aiConfirmOk: boolean;
     costOk: boolean;
     rrOk: boolean;
+    htfNotOpposed?: boolean;
     entryWindowOpen: boolean;
   };
   liveEligibleNow: boolean;
@@ -2658,4 +2687,73 @@ export interface NseFnoAutoStatus {
   paperOpen: Record<string, unknown>[];
   paperClosedToday: Record<string, unknown>[];
   events: NseFnoEvent[];
+}
+
+// ---------------- Premium desk extras (monetery-terminal port: premiumFlow.js) ----------------
+export interface PremiumFlowRow {
+  strike: number;
+  expiry: string;
+  ce_oi: number; ce_oi_chg: number; ce_oi_chg_pct: number | null;
+  ce_ltp: number; ce_ltp_chg_pct: number | null;
+  ce_delta: number | null; ce_iv: number | null; ce_volume: number;
+  ce_label: string; ce_dir: number; ce_live: boolean;
+  ce_oi_day_open?: number | null; ce_oi_intra_chg?: number | null; ce_oi_intra_chg_pct?: number | null;
+  pe_oi: number; pe_oi_chg: number; pe_oi_chg_pct: number | null;
+  pe_ltp: number; pe_ltp_chg_pct: number | null;
+  pe_delta: number | null; pe_iv: number | null; pe_volume: number;
+  pe_label: string; pe_dir: number; pe_live: boolean;
+  pe_oi_day_open?: number | null; pe_oi_intra_chg?: number | null; pe_oi_intra_chg_pct?: number | null;
+  callGreeks?: { delta: number | null; gamma: number | null; theta: number | null; vega: number | null } | null;
+  putGreeks?: { delta: number | null; gamma: number | null; theta: number | null; vega: number | null } | null;
+  greeksLive?: boolean;
+}
+export interface PremiumFlowPayload {
+  ok: boolean;
+  symbol: string; expiry: string;
+  spot: number | null; atm: number | null;
+  chainSource: string; liveChain: boolean; chainFresh: boolean;
+  oiSource?: string;
+  greeksLive?: boolean;
+  rows: PremiumFlowRow[];
+  tot_ce: number; tot_pe: number;
+  pcr: number | null; max_pain: number | null;
+  pos_ce_chg: number; pos_pe_chg: number;
+  net_ce_chg: number; net_pe_chg: number;
+  res: number[]; sup: number[];
+  tape: Array<{ at: number; text: string; up: boolean }>;
+  asOf: number;
+}
+export interface OiSpurt {
+  strike: number; side: 'CE' | 'PE'; expiry: string;
+  oi: number; oiChg: number; oiChgPct: number; ltp: number;
+  moneyness: number | null; spurtScore: number; kind: string;
+}
+export interface OiSpurtsPayload {
+  ok: boolean; symbol: string; expiry: string;
+  spot: number | null; atm: number | null;
+  spurts: OiSpurt[]; asOf: number; note: string;
+}
+export interface PremiumCandleRow { time: number; open: number; high: number; low: number; close: number; volume: number }
+export interface PremiumCandlesPayload {
+  ok: boolean; symbol: string; expiry: string; strike: number;
+  side: 'CE' | 'PE'; tradingSymbol: string; interval: string;
+  candles: PremiumCandleRow[]; count: number; source: string;
+}
+export interface HeatmapPayload {
+  ok: boolean; asOf: number; marketOpen: boolean;
+  indices: Record<string, { ltp: number | null; pct: number | null }>;
+  stocks: Array<{ sym: string; ltp: number | null; pct: number | null }>;
+  sectors: Array<{ name: string; pct: number | null; n: number }>;
+  niftyPct: number; count: number; source: string;
+}
+export interface ScalperV3Payload {
+  ok: boolean; symbol: string; source: string;
+  direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  score: number; tier: string;
+  signals: Array<{ label: string; detail: string; pts: number }>;
+  spot: number | null; vwap: number | null;
+  ema9: number | null; ema21: number | null; rsi: number | null; atr: number | null;
+  entry: number | null; stopLoss: number | null; target: number | null;
+  timeframe: string; note: string;
+  chain: { spot: number | null; expiry: string; pcr: number | null; maxPain: number | null; liveChain: boolean; source: string } | null;
 }
