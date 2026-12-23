@@ -2349,6 +2349,22 @@ export interface MarketLabIndexSnapshot {
   ema50?: number | null;
   trendI?: 'BULL' | 'BEAR' | 'NEUTRAL' | string | null;
   htf?: IndexHtfTrend | null;
+  /** Monetery feature pack (lab/features.py): CPR/pivots, OR30, NR7, RVOL, gap. */
+  trendDI?: 'BULL' | 'BEAR' | 'NEUTRAL' | string | null;
+  moneteryPack?: {
+    or30: { hi: number | null; lo: number | null };
+    cpr: { top: number; bottom: number; r1: number | null; s1: number | null; narrow: boolean } | null;
+    gapPct: number | null; chgPct: number | null; nr7: boolean | null;
+    rvol: number | null; rsi2: number | null; hod: number | null; lod: number | null;
+    dailyUp: boolean | null;
+  } | null;
+  moneteryStrategies?: {
+    dir5: number; dir15: number; confidence5: number; confidence15: number;
+    agreement5: number; agreement15: number;
+    topDrivers5: Array<{ name: string; dir: number; strength: number }>;
+    topDrivers15: Array<{ name: string; dir: number; strength: number }>;
+    ready5: number; ready15: number;
+  } | null;
   orb15?: {
     hi: number | null;
     lo: number | null;
@@ -2550,6 +2566,8 @@ export interface NseFnoBoardCandidate extends OptionSignalCard {
     costOk: boolean;
     rrOk: boolean;
     htfNotOpposed?: boolean;
+    diAligned?: boolean;
+    moneteryAligned?: boolean;
     entryWindowOpen: boolean;
   };
   liveEligibleNow: boolean;

@@ -43,6 +43,8 @@ import {
   supertrend,
 } from './lib/indicators.js';
 import { evaluateStrategies } from './lib/strategies/index.js';
+import { evaluateMoneteryStrategies } from './lib/strategies/monetery.js';
+import { sessionFeatures, dailyContext } from './lib/sessionLevels.js';
 import { canonicalizeCandles as canonicalIndexBars } from './lib/candles.js';
 import { fetchYahooCandles, fetchYahoo5mCandles, fetchYahooIntradayCandles } from './signals.js';
 import {
@@ -122,6 +124,150 @@ function resampleBars(bars, bucketMin = 15) {
 }
 
 /**
+ * Bucket index candles into session-aligned bars (default 4h starting 09:15 IST).
+ * Yahoo hourly NSE bars run 09:15..15:15 IST, so a 240m bucket yields the
+ * standard two 4h bars per session (09:15-13:15 and 13:15-15:30).
+ */
+function resampleSessionAlignedBars(bars, bucketMin = 240, sessionOpenMin = 9 * 60 + 15) {
+  if (!Array.isArray(bars) || bars.length === 0) return [];
+  const stepMs = bucketMin * 60_000;
+  const sessionLenMin = (15 * 60 + 30) - sessionOpenMin;
+  const maxBucketIdx = Math.max(0, Math.ceil(sessionLenMin / bucketMin) - 1);
+  const map = new Map();
+  for (const b of bars) {
+    if (!Number.isFinite(b?.close) || !Number.isFinite(b?.time)) continue;
+    const t = Number(b.time);
+    const istDayStart = Math.floor((t + IST_OFFSET_MS) / 86_400_000) * 86_400_000 - IST_OFFSET_MS;
+    const openAt = istDayStart + sessionOpenMin * 60_000;
+    let k;
+    if (t < openAt) k = Math.floor(t / stepMs) * stepMs;
+    else k = openAt + Math.min(Math.floor((t - openAt) / stepMs), maxBucketIdx) * stepMs;
+    const prev = map.get(k);
+    if (!prev) {
+      map.set(k, {
+        time: k,
+        open: b.open ?? b.close,
+        high: b.high ?? b.close,
+        low: b.low ?? b.close,
+        close: b.close,
+        volume: Number(b.volume) || 0,
+      });
+    } else {
+      prev.high = Math.max(prev.high, b.high ?? b.close);
+      prev.low = Math.min(prev.low, b.low ?? b.close);
+      prev.close = b.close;
+      prev.volume += Number(b.volume) || 0;
+    }
+  }
+  return [...map.values()].sort((a, b) => a.time - b.time);
+}
+
+// ------------------------------------------------------------
+// v21.56 [HTF 4H/1D TREND FILTER]: higher-timeframe read for the
+// NSE F&O board. Yahoo serves both indices' 1h/1d history; 4h is
+// resampled locally onto the 09:15 IST session grid. Cached 5m/15m
+// with a 60s negative cache so board rebuilds never hammer Yahoo.
+// ------------------------------------------------------------
+const HTF_CACHE_TTL_MS = { '4h': 5 * 60_000, '1d': 15 * 60_000 };
+const HTF_MISS_TTL_MS = 60_000;
+const _indexHtfCache = new Map();
+async function fetchIndexHtfBars(symbol, tf) {
+  const key = `${symbol}:${tf}`;
+  const hit = _indexHtfCache.get(key);
+  const now = Date.now();
+  const ttl = hit?.data?.length ? (HTF_CACHE_TTL_MS[tf] || 300_000) : HTF_MISS_TTL_MS;
+  if (hit && now - hit.at < ttl) return hit.data;
+  let data = null;
+  try {
+    if (tf === '4h') {
+      const h1 = await fetchYahooCandles(symbol, '3mo', '1h');
+      data = Array.isArray(h1) && h1.length ? resampleSessionAlignedBars(h1, 240) : null;
+    } else if (tf === '1d') {
+      data = await fetchYahooCandles(symbol, '1y', '1d');
+    }
+  } catch { data = null; }
+  const clean = Array.isArray(data) && data.length ? data : null;
+  _indexHtfCache.set(key, { at: now, data: clean });
+  while (_indexHtfCache.size > 16) {
+    const k = _indexHtfCache.keys().next().value;
+    if (k === undefined) break;
+    _indexHtfCache.delete(k);
+  }
+  return clean;
+}
+
+function readHtfTimeframe(barsIn, tf) {
+  const bars = (Array.isArray(barsIn) ? barsIn : [])
+    .filter(b => Number.isFinite(b?.time) && Number.isFinite(b?.open) && Number.isFinite(b?.close)
+      && Number.isFinite(b?.high) && Number.isFinite(b?.low))
+    .slice()
+    .sort((a, b) => a.time - b.time);
+  if (bars.length < 30) return null;
+  const closes = bars.map(b => b.close);
+  const close = closes.at(-1);
+  const e20s = emaSeries(closes, 20);
+  const e50s = emaSeries(closes, 50);
+  const e20 = Number.isFinite(e20s?.at(-1)) ? e20s.at(-1) : null;
+  const e50 = Number.isFinite(e50s?.at(-1)) ? e50s.at(-1) : null;
+  const st = supertrend(bars, 10, 3);
+  let score = 0;
+  if (e20 != null && e50 != null) score += e20 > e50 ? 1 : e20 < e50 ? -1 : 0;
+  if (e20 != null) score += close > e20 ? 0.5 : close < e20 ? -0.5 : 0;
+  if (e50 != null) score += close > e50 ? 0.25 : close < e50 ? -0.25 : 0;
+  const stDir = Number(st?.direction) || 0;
+  score += stDir * 0.5;
+  const dir = score >= 1 ? 1 : score <= -1 ? -1 : 0;
+  return {
+    tf,
+    available: true,
+    dir,
+    label: dir === 1 ? 'BULL' : dir === -1 ? 'BEAR' : 'NEUTRAL',
+    score: r2(score),
+    close: r2(close),
+    ema20: r2(e20),
+    ema50: r2(e50),
+    superTrendDir: stDir || null,
+    bars: bars.length,
+    lastBarTime: bars.at(-1).time,
+  };
+}
+
+/**
+ * Pure higher-timeframe trend read (4h weight 1.0, 1d weight 1.5).
+ * Returns dir 0 / available:false when both series are missing, so callers
+ * degrade honestly instead of inventing a trend.
+ */
+export function computeIndexHtfTrend(bars4hIn = [], bars1dIn = []) {
+  const h4 = readHtfTimeframe(bars4hIn, '4h');
+  const d1 = readHtfTimeframe(bars1dIn, '1d');
+  if (!h4 && !d1) {
+    return {
+      available: false,
+      dir: 0,
+      label: 'NO DATA',
+      score: 0,
+      parts: { '4h': null, '1d': null },
+      availableTfs: [],
+      reason: 'HTF 4h/1d data unavailable (filter neutral)',
+    };
+  }
+  let weighted = 0;
+  if (h4) weighted += h4.dir * 1.0;
+  if (d1) weighted += d1.dir * 1.5;
+  const dir = weighted >= 1 ? 1 : weighted <= -1 ? -1 : 0;
+  const label = dir === 1 ? 'BULL' : dir === -1 ? 'BEAR' : 'NEUTRAL';
+  return {
+    available: true,
+    dir,
+    label,
+    score: r2(weighted),
+    parts: { '4h': h4, '1d': d1 },
+    availableTfs: [h4 ? '4h' : null, d1 ? '1d' : null].filter(Boolean),
+    reason: `HTF 4h ${h4?.label || 'n/a'} / 1d ${d1?.label || 'n/a'} => ${label}`,
+  };
+}
+
+/**
  * Updates the active bar's close/high/low (or appends current live candle) with `liveSpot`
  * so SuperTrend / EMA / ORB15 react immediately even if Yahoo 5m bars lag by a few minutes.
  */
@@ -183,7 +329,9 @@ function computeSessionVwapOrTwap(sessionBars) {
  * Pure Market-Lab + Real-Time Multi-Indicator Trend-Follow Engine on 5m & 15m index bars.
  * Preserves legacy `computeMarketLabIndex` properties while adding full institutional trend reads.
  */
-export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spotHint = null, desk = null) {
+export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spotHint = null, desk = null, htfIn = null, dailyIn = null) {
+  const htf = htfIn && typeof htfIn === 'object' ? htfIn : null;
+  const dailyBars = Array.isArray(dailyIn) ? dailyIn : null;
   const b5Raw = Array.isArray(bars5mIn)
     ? bars5mIn.filter(b => Number.isFinite(b?.close) && Number.isFinite(b?.open)).slice().sort((a, b) => a.time - b.time)
     : [];
@@ -219,6 +367,7 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
       vwapMode: null,
       ema21: null,
       ema50: null,
+      htf,
       checks: ['5m/15m candle feed unavailable'],
       trendFollow: {
         available: false,
@@ -318,6 +467,16 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
   const trendBull = vwap != null && e21 != null && e50 != null && spot > vwap && e21 > e50;
   const trendBear = vwap != null && e21 != null && e50 != null && spot < vwap && e21 < e50;
   const trendI = trendBull ? 'BULL' : trendBear ? 'BEAR' : 'NEUTRAL';
+  // Monetery trend_mask "DI": daily stack (EMA20>EMA50 on DAILY closes,
+  // yesterday-close only — never intraday closes) AND intraday stack.
+  // Kept separate from trendI so the DI gate can veto counter-daily
+  // setups without flipping trendI.
+  const _dailyCtx = dailyBars && dailyBars.length >= 21
+    ? dailyContext(dailyBars.map((c) => c.close))
+    : null;
+  const dailyUp = _dailyCtx?.up === true;
+  const dailyDn = _dailyCtx?.dn === true;
+  const trendDI = dailyUp && trendBull ? 'BULL' : dailyDn && trendBear ? 'BEAR' : 'NEUTRAL';
 
   // Institutional Indicator Suite on 5m & 15m
   const st5 = supertrend(primary, 10, 3);
@@ -362,6 +521,38 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
   const strat5 = primary.length >= 30 ? evaluateStrategies(primary.slice(-160), { market: 'INDIA', symbol }) : null;
   const strat15 = b15.length >= 30 ? evaluateStrategies(b15.slice(-160), { market: 'INDIA', symbol }) : null;
   const chainFlow = desk && (desk.source === 'nse' || desk.source === 'bse') ? directionRead(desk) : null;
+
+  // Monetery feature pack (lab/features.py): CPR/pivots, OR30, NR7, RVOL,
+  // daily context (yesterday-close only), gap/RSI2 — no-lookahead.
+  const sess = primary.length >= 20 ? sessionFeatures(primary) : null;
+  const lastI = primary.length - 1;
+  const moneteryPack = sess ? {
+    or30: { hi: sess.or30h[lastI] ?? null, lo: sess.or30l[lastI] ?? null },
+    cpr: sess.cprTop[lastI] != null ? { top: sess.cprTop[lastI], bottom: sess.cprBot[lastI], r1: sess.r1[lastI], s1: sess.s1[lastI], narrow: (sess.cprTop[lastI] - sess.cprBot[lastI]) / Math.max(1, spot) < 0.004 } : null,
+    gapPct: sess.gapPct[lastI] ?? null,
+    chgPct: sess.chgPct[lastI] ?? null,
+    nr7: sess.nr7[lastI] ?? null,
+    rvol: sess.rvol[lastI] ?? null,
+    rsi2: sess.rsi2[lastI] != null ? r2(sess.rsi2[lastI]) : null,
+    hod: sess.hod[lastI] ?? null,
+    lod: sess.lod[lastI] ?? null,
+    dailyUp: _dailyCtx?.up ?? null,
+  } : null;
+  // Monetery entry+stop pack (lab/strategies.py subset) on 5m & 15m
+  const mon5 = primary.length >= 20 ? evaluateMoneteryStrategies(primary.slice(-120)) : null;
+  const mon15 = b15.length >= 20 ? evaluateMoneteryStrategies(b15.slice(-120)) : null;
+  const moneteryStrategies = {
+    dir5: mon5?.dir ?? 0,
+    dir15: mon15?.dir ?? 0,
+    confidence5: mon5?.confidence ?? 0,
+    confidence15: mon15?.confidence ?? 0,
+    agreement5: mon5?.agreement ?? 0,
+    agreement15: mon15?.agreement ?? 0,
+    topDrivers5: (mon5?.topDrivers || []).slice(0, 4),
+    topDrivers15: (mon15?.topDrivers || []).slice(0, 4),
+    ready5: mon5?.readyCount ?? 0,
+    ready15: mon15?.readyCount ?? 0,
+  };
 
   // -------- Build 10-Check Real-Time Trend-Follow Checklist --------
   const checklist = [];
@@ -537,6 +728,77 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
     );
   }
 
+  // Monetery levels: CPR narrow break / Pivot R1, OR30 break, RVOL/NR7 quality
+  if (moneteryPack) {
+    const cpr = moneteryPack.cpr;
+    const cprState = cpr ? (spot > cpr.top ? 'BULL' : spot < cpr.bottom ? 'BEAR' : 'NEUTRAL') : 'NEUTRAL';
+    if (cpr) {
+      addCheck(
+        'monetery_cpr',
+        'CPR / Pivot (prev-day)',
+        'Daily',
+        cprState,
+        cpr.narrow ? `Narrow CPR ${r2(cpr.bottom)}–${r2(cpr.top)}` : `Wide CPR ${r2(cpr.bottom)}–${r2(cpr.top)}`,
+        6,
+        cprState === 'NEUTRAL'
+          ? `R1 ${r2(cpr.r1)} · S1 ${r2(cpr.s1)} · inside CPR`
+          : `Closed ${cprState === 'BULL' ? 'above CPR top' : 'below CPR bottom'}${cpr.narrow ? ' (narrow = high conviction)' : ''}`,
+      );
+    }
+    const or30 = moneteryPack.or30;
+    if (or30.hi != null && or30.lo != null) {
+      const or30State = spot > or30.hi ? 'BULL' : spot < or30.lo ? 'BEAR' : 'NEUTRAL';
+      addCheck(
+        'monetery_or30',
+        'Opening Range 30m',
+        '30m',
+        or30State,
+        `${or30State} (${r2(or30.lo)}–${r2(or30.hi)})`,
+        5,
+        or30State === 'NEUTRAL' ? 'Inside OR30' : `Break of ${or30State === 'BULL' ? 'OR30 high' : 'OR30 low'}`,
+      );
+    }
+    if (moneteryPack.rvol != null || moneteryPack.nr7 != null || moneteryPack.gapPct != null) {
+      const rvol = moneteryPack.rvol ?? 1;
+      const state = rvol >= 1.5 && (spot > sessionOpen) ? 'BULL' : rvol >= 1.5 && (spot < sessionOpen) ? 'BEAR' : 'NEUTRAL';
+      addCheck(
+        'monetery_quality',
+        'RVOL / NR7 / Gap',
+        'Session',
+        state,
+        `RVOL ${rvol}x${moneteryPack.nr7 ? ' · NR7' : ''}`,
+        4,
+        `RVOL ${rvol}x vs 10-day same-bar avg · gap ${moneteryPack.gapPct != null ? `${moneteryPack.gapPct}%` : '—'}${moneteryPack.nr7 ? ' · NR7 compression yesterday' : ''}`,
+      );
+    }
+    if ((moneteryStrategies.dir5 !== 0 || moneteryStrategies.dir15 !== 0)) {
+      const d5 = moneteryStrategies.dir5, d15 = moneteryStrategies.dir15;
+      const state = d5 !== 0 && d5 === d15 ? (d5 === 1 ? 'BULL' : 'BEAR') : d5 !== 0 ? (d5 === 1 ? 'BULL' : 'BEAR') : d15 !== 0 ? (d15 === 1 ? 'BULL' : 'BEAR') : 'NEUTRAL';
+      const topDrv = [...moneteryStrategies.topDrivers5, ...moneteryStrategies.topDrivers15].slice(0, 3).map((d) => d.name).join(', ');
+      addCheck(
+        'monetery_pack',
+        'Monetery Entry+Stop Pack',
+        '5m+15m',
+        state,
+        `${state} (5m ${moneteryStrategies.confidence5}% · 15m ${moneteryStrategies.confidence15}%)`,
+        7,
+        topDrv ? `Drivers: ${topDrv}` : 'No Monetery setup active',
+      );
+    }
+    // DI trend mask: daily + intraday stacks must agree
+    if (trendDI !== 'NEUTRAL') {
+      addCheck(
+        'monetery_di',
+        'DI Trend (daily + intraday)',
+        'Daily+5m',
+        trendDI === 'BULL' ? 'BULL' : 'BEAR',
+        `DI ${trendDI} · daily ${dailyUp ? 'UP' : 'DOWN'}`,
+        5,
+        `Daily stack ${dailyUp ? 'EMA20>EMA50' : 'EMA20<EMA50'} + intraday ${trendI}`,
+      );
+    }
+  }
+
   // LuxAlgo Institutional Quant Suite (IB 60m + Volumetric OB/FVG 50% + Regression Channel/Squeeze)
   const luxQuant = buildLuxQuantBundle({
     candles5m: primary,
@@ -702,6 +964,10 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
     ema21,
     ema50,
     trendI,
+    trendDI,
+    moneteryPack,
+    moneteryStrategies,
+    htf,
     orb15: {
       hi: orHi,
       lo: orLo,
@@ -1101,6 +1367,19 @@ export function computeFnoExtensionRisk(marketLab, sideSign = 1) {
  * Scores an option candidate against Real-Time Dual Trend Follow + 25-Strategy Ensemble
  * + SMC/ORB + Chain OI Confluence + AI Confirm + CostR reality.
  */
+function spotAboveCpr(monPack, marketLab) {
+  const cpr = monPack?.cpr;
+  if (!cpr || cpr.top == null) return false;
+  const spot = Number(marketLab?.spot);
+  return Number.isFinite(spot) && spot > cpr.top;
+}
+function spotBelowCpr(monPack, marketLab) {
+  const cpr = monPack?.cpr;
+  if (!cpr || cpr.bottom == null) return false;
+  const spot = Number(marketLab?.spot);
+  return Number.isFinite(spot) && spot < cpr.bottom;
+}
+
 export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   const sessionOpen = opts.sessionOpen ?? isNseMarketOpen();
   const istMin = opts.istMin ?? istMinutes();
@@ -1121,6 +1400,22 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   const trendAligned = mlAvailable && ((sideSign === 1 && marketLab.trendI === 'BULL') || (sideSign === -1 && marketLab.trendI === 'BEAR'));
   const smc5Aligned = mlAvailable && (marketLab.structure5m?.lastEvent?.dir === sideSign || marketLab.smc5m?.dir === sideSign);
   const stratAligned = Boolean(tf?.strategies5m?.dir === sideSign || tf?.strategies15m?.dir === sideSign);
+  // Monetery pack: DI trend mask (daily+intraday) + entry+stop pack consensus
+  const mon = marketLab?.moneteryStrategies || null;
+  const diAligned = mlAvailable && ((sideSign === 1 && marketLab.trendDI === 'BULL') || (sideSign === -1 && marketLab.trendDI === 'BEAR'));
+  const diOpposed = mlAvailable && ((sideSign === 1 && marketLab.trendDI === 'BEAR') || (sideSign === -1 && marketLab.trendDI === 'BULL'));
+  const monAligned = Boolean(mon && (mon.dir5 === sideSign || mon.dir15 === sideSign));
+  const monOpposed = Boolean(mon && ((mon.dir5 !== 0 && mon.dir5 === -sideSign) || (mon.dir15 !== 0 && mon.dir15 === -sideSign)));
+  const monPack = marketLab?.moneteryPack || null;
+  const cprAligned = Boolean(monPack?.cpr && ((sideSign === 1 && spotAboveCpr(monPack, marketLab)) || (sideSign === -1 && spotBelowCpr(monPack, marketLab))));
+
+  // v21.56 [HTF 4H/1D FILTER]: counter-HTF option setups are penalised and
+  // blocked from Strong Board qualification. Missing/neutral HTF data never
+  // blocks (honest degrade, mirrors `strategyAligned || !mlAvailable`).
+  const htf = marketLab?.htf?.available ? marketLab.htf : null;
+  const htfDir = Number(htf?.dir) || 0;
+  const htfAligned = !!htf && htfDir === sideSign;
+  const htfOpposed = !!htf && htfDir === -sideSign;
 
   const cost = computeOptionCostEstimate({
     venue: card?.venue || (card?.symbol === 'SENSEX' ? 'BSE' : 'NSE'),
@@ -1140,6 +1435,11 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
       else if (mlOpposed) d = -10;
       else if (orbAligned || trendAligned || stratAligned) d = 1;
       if (tf?.isChop) d -= 6;
+      if (diAligned) d += 3;
+      else if (diOpposed) d -= 5;
+      if (monAligned) d += 2;
+      else if (monOpposed) d -= 3;
+      if (cprAligned) d += 2;
       const ch = marketLab?.luxQuant?.channel;
       const ls = marketLab?.luxQuant?.structure;
       const sess = marketLab?.luxQuant?.session;
@@ -1169,6 +1469,8 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
         else if ((sideSign === 1 && fk.kind === 'BEAR_TRAP') || (sideSign === -1 && fk.kind === 'BULL_TRAP')) d += 2;
       }
     }
+    if (htfAligned) d += 3;
+    else if (htfOpposed) d -= 6;
     return d;
   })();
   const extension = computeFnoExtensionRisk(marketLab, sideSign);
@@ -1188,6 +1490,8 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   if (tf?.isChop) fusedScore = Math.min(fusedScore, 74);
   // Severe extension cannot be ELITE/STRONG: cap below the 80 threshold.
   if (extension.severe) fusedScore = Math.min(fusedScore, 79);
+  // Counter-HTF setups cannot qualify as ELITE/STRONG (cap below 80 too).
+  if (htfOpposed) fusedScore = Math.min(fusedScore, 78);
 
   let tier = 'WATCH';
   if (fusedScore >= 85 && card?.liveChain && card?.chainFresh) tier = 'ELITE';
@@ -1206,12 +1510,15 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     strategyAligned: stratAligned || !mlAvailable,
     chainFlowOk: !card?.chainConfluence?.opposed,
     aiConfirmOk: !card?.aiConflict,
-    costOk: cost.costOk,
-    rrOk: (Number(card?.rr) || 0) >= 1.25,
-    extensionOk: !extension.severe,
-    popOk,
-    entryWindowOpen,
-  };
+      costOk: cost.costOk,
+      rrOk: (Number(card?.rr) || 0) >= 1.25,
+      extensionOk: !extension.severe,
+      popOk,
+      htfNotOpposed: !htfOpposed,
+      diAligned,
+      moneteryAligned: monAligned,
+      entryWindowOpen,
+    };
 
   const strongBoardQualified = !!(
     tier === 'ELITE' || tier === 'STRONG'
@@ -1227,11 +1534,32 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     gates.costOk &&
     gates.rrOk &&
     gates.extensionOk &&
-    gates.popOk
+    gates.popOk &&
+    gates.htfNotOpposed &&
+    !diOpposed &&
+    !monOpposed
   );
 
   const marketLabReasons = [];
   if (tf?.verdict) marketLabReasons.push(`Trend: ${tf.verdict} (${tf.bullishPct}%B / ${tf.bearishPct}%S)`);
+  if (diAligned) marketLabReasons.push(`DI trend ${marketLab.trendDI} aligned: +3pts`);
+  else if (diOpposed) marketLabReasons.push(`DI trend ${marketLab.trendDI} against: -5pts`);
+  if (monAligned) marketLabReasons.push(`Monetery pack aligned (5m ${marketLab.moneteryStrategies?.dir5 ?? 0} / 15m ${marketLab.moneteryStrategies?.dir15 ?? 0})`);
+  else if (monOpposed) marketLabReasons.push(`Monetery pack opposed: -3pts`);
+  if (cprAligned) marketLabReasons.push(`CPR break aligned (narrow ${monPack?.cpr?.narrow})`);
+  if (htfOpposed) {
+    const h4L = htf?.parts?.['4h']?.label || 'n/a';
+    const d1L = htf?.parts?.['1d']?.label || 'n/a';
+    marketLabReasons.push(`HTF ${htf.label} (4h ${h4L} / 1d ${d1L}) against ${sideSign === 1 ? 'CE' : 'PE'}: -6pts, Strong Board blocked`);
+  } else if (htfAligned) {
+    const h4L = htf?.parts?.['4h']?.label || 'n/a';
+    const d1L = htf?.parts?.['1d']?.label || 'n/a';
+    marketLabReasons.push(`HTF ${htf.label} (4h ${h4L} / 1d ${d1L}) aligned: +3pts`);
+  } else if (htf) {
+    const h4L = htf?.parts?.['4h']?.label || 'n/a';
+    const d1L = htf?.parts?.['1d']?.label || 'n/a';
+    marketLabReasons.push(`HTF ${htf.label} (4h ${h4L} / 1d ${d1L})`);
+  }
   if (mlOpposed) marketLabReasons.push(`CONFLICT vs ${marketLab.triggerName}`);
   else if (mlAligned && marketLab?.triggerName) marketLabReasons.push(`Trigger: ${marketLab.triggerName}`);
   if (tf?.strategies5m?.topDrivers?.length) {
@@ -1264,6 +1592,15 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     strategyAligned: stratAligned,
     marketLabTrigger: marketLab?.triggerName || null,
     trendVerdict: tf?.verdict || null,
+    htfTrend: htf ? {
+      available: true,
+      dir: htfDir,
+      label: htf.label || (htfDir === 1 ? 'BULL' : htfDir === -1 ? 'BEAR' : 'NEUTRAL'),
+      parts: htf.parts || null,
+      reason: htf.reason || null,
+    } : { available: false, dir: 0, label: 'NO DATA', parts: null, reason: 'HTF 4h/1d data unavailable (filter neutral)' },
+    htfAligned,
+    htfOpposed,
     marketLabReasons,
     costEstimate: cost,
     gates,
@@ -1289,7 +1626,7 @@ export function liveIndexLabs(ticks) {
       if (ctx.seq !== tick.seq || !ctx.lab) {
         const b5 = getAngelStitchedBars(sym, 5, ctx.base5);
         const b15 = getAngelStitchedBars(sym, 15, ctx.base15);
-        ctx.lab = computeMarketLabIndex(sym, b5, b15, tick.ltp, ctx.desk);
+        ctx.lab = computeMarketLabIndex(sym, b5, b15, tick.ltp, ctx.desk, ctx.htf || null, ctx.daily || null);
         ctx.seq = tick.seq;
       }
       if (ctx.lab.available) result[sym] = ctx.lab;
@@ -1451,12 +1788,16 @@ export async function buildNseFnoBoard(deps, opts = {}) {
       const marketOpenNow = isNseOpen() || isNseMarketOpen();
       const yahooBudgetMs = useAngel ? 3_000 : (marketOpenNow ? 5_000 : 3_000);
       const deskBudgetMs = marketOpenNow ? 4_500 : 3_000;
-      const [optView, n5, s5, n15, s15, niftyDeskDirect, sensexDeskDirect] = await Promise.all([
+      const [optView, n5, s5, n15, s15, nH4, nD1, sH4, sD1, niftyDeskDirect, sensexDeskDirect] = await Promise.all([
         withBoardBudget(getOptionSignalsView(deps, NSE_FNO_INDICES), 3_500, null),
         withBoardBudget(fetchYahoo5mCandles('NIFTY'), yahooBudgetMs, null),
         withBoardBudget(fetchYahoo5mCandles('SENSEX'), yahooBudgetMs, null),
         withBoardBudget(fetchYahooIntradayCandles('NIFTY', 'INDIA'), yahooBudgetMs, null),
         withBoardBudget(fetchYahooIntradayCandles('SENSEX', 'INDIA'), yahooBudgetMs, null),
+        withBoardBudget(fetchIndexHtfBars('NIFTY', '4h'), yahooBudgetMs, null),
+        withBoardBudget(fetchIndexHtfBars('NIFTY', '1d'), yahooBudgetMs, null),
+        withBoardBudget(fetchIndexHtfBars('SENSEX', '4h'), yahooBudgetMs, null),
+        withBoardBudget(fetchIndexHtfBars('SENSEX', '1d'), yahooBudgetMs, null),
         withBoardBudget(getOptionsDesk('NIFTY'), deskBudgetMs, null),
         withBoardBudget(getOptionsDesk('SENSEX'), deskBudgetMs, null),
         useAngel ? withBoardBudget(warmupAngelIndexCandles(NSE_FNO_INDICES), 2_500, null) : Promise.resolve(null),
@@ -1519,9 +1860,13 @@ export async function buildNseFnoBoard(deps, opts = {}) {
         })(), 2_000, null);
       }
 
+      const htfMap = {
+        NIFTY: computeIndexHtfTrend(nH4 || [], nD1 || []),
+        SENSEX: computeIndexHtfTrend(sH4 || [], sD1 || []),
+      };
       const marketLabMap = {
-        NIFTY: computeMarketLabIndex('NIFTY', n5Bars, n15Bars, nSpotLive, deskMap.NIFTY),
-        SENSEX: computeMarketLabIndex('SENSEX', s5Bars, s15Bars, sSpotLive, deskMap.SENSEX),
+        NIFTY: computeMarketLabIndex('NIFTY', n5Bars, n15Bars, nSpotLive, deskMap.NIFTY, htfMap.NIFTY, nD1 || null),
+        SENSEX: computeMarketLabIndex('SENSEX', s5Bars, s15Bars, sSpotLive, deskMap.SENSEX, htfMap.SENSEX, sD1 || null),
       };
 
       const sessionOpen = isNseOpen() || isNseMarketOpen();
@@ -1654,8 +1999,8 @@ export async function buildNseFnoBoard(deps, opts = {}) {
       liveLabs.clear();
       if (useAngel && sessionOpen) {
         const at = Date.now();
-        liveLabs.set('NIFTY', { at, base5: n5, base15: n15, desk: deskMap.NIFTY });
-        liveLabs.set('SENSEX', { at, base5: s5, base15: s15, desk: deskMap.SENSEX });
+        liveLabs.set('NIFTY', { at, base5: n5, base15: n15, desk: deskMap.NIFTY, htf: htfMap.NIFTY, daily: nD1 || null });
+        liveLabs.set('SENSEX', { at, base5: s5, base15: s15, desk: deskMap.SENSEX, htf: htfMap.SENSEX, daily: sD1 || null });
       }
       const payload = applyLiveAngelOverlay({
         ok: true,
@@ -1687,29 +2032,42 @@ export async function buildNseFnoBoard(deps, opts = {}) {
 export function __clearNseFnoBoardCacheForTests() {
   liveLabs.clear();
   _boardCache = { at: 0, promise: null, data: null };
+  _indexHtfCache.clear();
+  indexHistory.clear();
 }
 
 // Display only. Do not use an option premium or scale a historical index to a new quote.
 const indexHistory = new Map();
 export async function indexSpotChart(symbol, tf) {
-  if (!NSE_FNO_INDICES.includes(symbol) || !['5m','15m','1h','1d'].includes(tf)) {
-    return {ok:false,error:'Unsupported index or interval'};
+  if (!NSE_FNO_INDICES.includes(symbol) || !['1m', '5m', '15m', '1h', '4h', '1d'].includes(tf)) {
+    return { ok: false, error: 'Unsupported index or interval' };
   }
   const key = `${symbol}:${tf}`;
   const cached = indexHistory.get(key);
-  let rows = cached?.rows;
-  let fetchedAt = cached?.at;
-  if (!rows || Date.now() - fetchedAt > (tf === '1d' ? 300000 : tf === '1h' ? 60000 : 15000)) {
-    rows = tf === '5m' ? await fetchYahoo5mCandles(symbol)
-      : tf === '15m' ? await fetchYahooIntradayCandles(symbol, 'INDIA')
-      : await fetchYahooCandles(symbol, tf === '1d' ? '1y' : '1mo', tf);
+  const ttl = tf === '1m' ? 15_000 : tf === '1h' ? 60_000 : (tf === '4h' || tf === '1d') ? 300_000 : 15_000;
+  const fresh = cached && Date.now() - cached.at < (cached.rows?.length ? ttl : Math.min(ttl, 30_000));
+  let rows = cached?.rows || null;
+  let fetchedAt = cached?.at || 0;
+  if (!fresh) {
+    let next = null;
+    if (tf === '1m') next = await fetchYahooCandles(symbol, '1d', '1m');
+    else if (tf === '5m') next = await fetchYahoo5mCandles(symbol);
+    else if (tf === '15m') next = await fetchYahooIntradayCandles(symbol, 'INDIA');
+    else if (tf === '4h') {
+      // Yahoo has no clean session-aligned 4h for NSE indices: resample 1h locally.
+      const h1 = await fetchYahooCandles(symbol, '3mo', '1h');
+      next = Array.isArray(h1) && h1.length ? resampleSessionAlignedBars(h1, 240) : null;
+    } else next = await fetchYahooCandles(symbol, tf === '1d' ? '1y' : '1mo', tf);
     fetchedAt = Date.now();
-    if (rows?.length) indexHistory.set(key,{at:fetchedAt,rows});
+    rows = Array.isArray(next) && next.length ? next : null;
+    indexHistory.set(key, { at: fetchedAt, rows });
   }
-  if (angelFeedEnabled() && (tf === '5m' || tf === '15m')) {
-    rows = getAngelStitchedBars(symbol, parseInt(tf,10), rows || []);
+  // Angel One 1m live bars also back 1m/5m/15m chart; 1m works from the
+  // warmed 1m map even before Yahoo's first intraday page fills up.
+  if (angelFeedEnabled() && (tf === '1m' || tf === '5m' || tf === '15m')) {
+    rows = getAngelStitchedBars(symbol, parseInt(tf, 10), rows || []);
   }
-  const candles = canonicalIndexBars(rows,{label:key,minBars:20});
-  if (!candles) return {ok:false,error:'Index history unavailable'};
-  return {ok:true, symbol, tf, fetchedAt, candles:candles.slice(-96)};
+  const candles = canonicalIndexBars(rows, { label: key, minBars: tf === '1m' ? 15 : 20 });
+  if (!candles) return { ok: false, error: 'Index history unavailable' };
+  return { ok: true, symbol, tf, fetchedAt, candles: candles.slice(-96) };
 }
