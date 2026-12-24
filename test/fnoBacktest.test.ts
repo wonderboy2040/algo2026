@@ -1,18 +1,23 @@
-// Bot Lab F&O backtest — pure engine tests. No I/O: synthetic bars only.
+// Bot Lab F&O backtest v3 — pure engine tests. No I/O: synthetic bars only.
 import { describe, it, expect } from 'vitest';
 import {
-  FNO_STRATEGIES, simulateStrategy, buildContext, summarizeTrades, bucketizeTrades,
-  weekdayProfile, isOosSplit, runFnoBacktest,
+  FNO_STRATEGIES, buildContext, precomputeSignals, simulateFromSignals, summarizeTrades,
+  bucketizeTrades, weekdayProfile, legProfile, walkForwardSplits, htfAllows,
+  timeWindowAllowed, istMinutesOfDay, runFnoBacktest,
 } from '../server/ai/fnoBacktest.js';
 
-function makeBars(n = 160, start = 100, drift = 0.08, seed = 1) {
+// Regime-switching daily data: 40-bar trend up, 40 down, repeat —
+// EMA ribbon / SuperTrend / MACD flips fire regularly (monotonic
+// drift never flips them, so strategies would never trade).
+function makeDaily(n = 400, start = 100, drift = 0.08, seed = 1) {
   const bars = [];
   let p = start;
   let s = seed;
   const rnd = () => { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; };
   for (let i = 0; i < n; i++) {
+    const regime = Math.floor(i / 40) % 2 === 0 ? 1 : -1;
     const o = p;
-    const c = o + drift + (rnd() - 0.5) * 0.6;
+    const c = o + regime * Math.abs(drift) * 4 + (rnd() - 0.5) * 1.4;
     bars.push({
       time: Date.parse('2026-12-01T03:30:00Z') + i * 86_400_000,
       open: o, high: Math.max(o, c) + 0.2, low: Math.min(o, c) - 0.2, close: c, volume: 1000,
@@ -22,161 +27,204 @@ function makeBars(n = 160, start = 100, drift = 0.08, seed = 1) {
   return bars;
 }
 
-describe('fnoBacktest engine', () => {
-  it('has the F&O strategies with event-based eval functions and tf tags', () => {
-    expect(FNO_STRATEGIES.map((s) => s.id)).toEqual([
-      'ema-ribbon', 'supertrend', 'rsi-pullback', 'vwap', 'donchian', 'prev-day-break', 'bollinger-squeeze', 'orb', 'macd-cross',
-    ]);
+function makeIntraday(days = 25, start = 25000, seed = 7) {
+  // 25 trading days x 25 15m bars, 09:15-15:15 IST.
+  const bars = [];
+  let p = start;
+  let s = seed;
+  const rnd = () => { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; };
+  for (let d = 0; d < days; d++) {
+    const dayMs = Date.UTC(2026, 11, 1 + d, 3, 45); // 09:15 IST
+    for (let k = 0; k < 25; k++) {
+      const o = p;
+      const c = o + (rnd() - 0.48) * 18;
+      bars.push({
+        time: dayMs + k * 15 * 60_000,
+        open: o, high: Math.max(o, c) + 6, low: Math.min(o, c) - 6, close: c, volume: 1000 + Math.floor(rnd() * 900),
+      });
+      p = c;
+    }
+  }
+  return bars;
+}
+
+describe('fnoBacktest v3 engine', () => {
+  it('registry: 8 core + 14 monetery, all tf-tagged, no eval() API', () => {
+    expect(FNO_STRATEGIES).toHaveLength(22);
+    expect(FNO_STRATEGIES.filter((s) => s.source === 'core')).toHaveLength(8);
+    expect(FNO_STRATEGIES.filter((s) => s.source === 'monetery')).toHaveLength(14);
     for (const s of FNO_STRATEGIES) {
-      expect(typeof s.eval).toBe('function');
       expect(Array.isArray(s.tf)).toBe(true);
+      expect(s.tf.length).toBeGreaterThan(0);
+      expect(s).not.toHaveProperty('eval');
     }
-    // VWAP / ORB are intraday-only; prev-day-break is daily-only.
-    expect(FNO_STRATEGIES.find((s) => s.id === 'vwap')!.tf).toEqual(['15m']);
-    expect(FNO_STRATEGIES.find((s) => s.id === 'orb')!.tf).toEqual(['15m']);
+    expect(FNO_STRATEGIES.find((s) => s.id === 'vwap-reclaim')!.tf).toEqual(['15m']);
     expect(FNO_STRATEGIES.find((s) => s.id === 'prev-day-break')!.tf).toEqual(['1d']);
+    expect(FNO_STRATEGIES.find((s) => s.id === 'monetery_orb15')!.tf).toEqual(['15m']);
   });
 
-  it('event triggers fire rarely (not every bar in a trend)', () => {
-    const bars = makeBars(200, 100, 0.15);
-    const ctx = buildContext(bars);
-    for (const s of FNO_STRATEGIES) {
-      if (!s.tf.includes('1d')) continue;
-      let hits = 0;
-      for (let i = 0; i < bars.length; i++) if (s.eval(ctx, i)) hits++;
-      // A trend state fires ~every bar; an event fires only on the flip.
-      // prev-day-break is inherently daily-state (one bar per session).
-      const limit = s.id === 'prev-day-break' ? 0.6 : 0.3;
-      expect(hits, s.id).toBeLessThan(bars.length * limit);
+  it('precomputeSignals fires rarely (events, not states) on daily bars', () => {
+    const ctx = buildContext(makeDaily(400, 100, 0.15));
+    const sigs = precomputeSignals(ctx);
+    for (const [id, arr] of Object.entries(sigs)) {
+      const hits = arr.filter(Boolean).length;
+      // prev-day-break is a state (every bar above/below yesterday's range), not an event.
+      const limit = id === 'prev-day-break' ? 0.85 : 0.3;
+      expect(hits, id).toBeLessThan(ctx.bars.length * limit);
     }
+    expect(sigs['ema-ribbon']).toBeDefined();
   });
 
-  it('buildContext precomputes aligned indicator arrays', () => {
-    const bars = makeBars(160);
+  it('precomputeSignals on intraday includes Monetery + sessionFeatures sess', () => {
+    const bars = makeIntraday(25);
+    const ctx = buildContext(bars);
+    expect(ctx.isIntraday).toBe(true);
+    expect(ctx.sess.or15h.length).toBe(bars.length);
+    const sigs = precomputeSignals(ctx);
+    expect(Object.keys(sigs)).toContain('monetery_orb15');
+    expect(Object.keys(sigs)).toContain('monetery_cpr_break');
+    expect(Object.keys(sigs)).toContain('vwap-reclaim');
+    expect(sigs['monetery_orb15'].filter(Boolean).length).toBeGreaterThan(0);
+  });
+
+  it('buildContext aligns indicator arrays; daily has no VWAP/session', () => {
+    const bars = makeDaily(200);
     const ctx = buildContext(bars);
     expect(ctx.e9.length).toBe(bars.length);
     expect(ctx.rsi.length).toBe(bars.length);
     expect(ctx.atr.length).toBe(bars.length);
     expect(ctx.st.length).toBe(bars.length);
-    expect(ctx.vwap.every((v) => v === null)).toBe(true); // daily series: no session VWAP
+    expect(ctx.vwap.every((v) => v === null)).toBe(true);
     expect(ctx.isIntraday).toBe(false);
+    expect(ctx.sess).toBeNull();
   });
 
-  it('simulateStrategy returns trades with R, legs and no overlap', () => {
-    const bars = makeBars();
+  it('simulateFromSignals: trades have R, CE/PE leg, non-overlapping, entry next bar', () => {
+    const bars = makeDaily();
     const ctx = buildContext(bars);
-    const { trades, stats } = simulateStrategy(ctx, FNO_STRATEGIES[0], { tf: '1d', maxHoldBars: 10 });
+    const signals = precomputeSignals(ctx);
+    const { trades, stats } = simulateFromSignals(ctx, signals['ema-ribbon'], { tf: '1d', maxHoldBars: 10 });
     expect(Array.isArray(trades)).toBe(true);
     for (const t of trades) {
       expect(['BUY CE', 'BUY PE']).toContain(t.leg);
+      expect(t.leg).toBe(t.dir === 1 ? 'BUY CE' : 'BUY PE');
       expect(typeof t.r).toBe('number');
       expect(t.win).toBe(t.r > 0);
-      expect(t.exitWhy).toMatch(/SL|T1\/T2|TIME/);
+      expect(['SL', 'T1/T2', 'TIME']).toContain(t.exitWhy);
     }
-    if (stats) {
-      expect(stats.n).toBe(trades.length);
-      expect(stats.winPct).toBeGreaterThanOrEqual(0);
-      expect(stats.winPct).toBeLessThanOrEqual(100);
-    }
+    if (trades.length) expect(stats).not.toBeNull();
+  });
+
+  it('hard filters cut trades: adxMin / requireSt / confluence', () => {
+    const bars = makeDaily(400, 100, 0.1);
+    const ctx = buildContext(bars);
+    const signals = precomputeSignals(ctx);
+    const base = simulateFromSignals(ctx, signals['donchian'], { tf: '1d' }).trades.length;
+    const adx = simulateFromSignals(ctx, signals['donchian'], { tf: '1d', filters: { adxMin: 99 } }).trades.length;
+    const st = simulateFromSignals(ctx, signals['donchian'], { tf: '1d', filters: { requireSt: true } }).trades.length;
+    expect(adx).toBeLessThanOrEqual(base);
+    expect(st).toBeLessThanOrEqual(base);
+    expect(adx).toBe(0);
   });
 
   it('insufficient bars returns empty trades and null stats', () => {
-    const { trades, stats } = simulateStrategy(buildContext(makeBars(20)), FNO_STRATEGIES[0], { tf: '1d' });
+    const ctx = buildContext(makeDaily(30));
+    const { trades, stats } = simulateFromSignals(ctx, new Array(30).fill(1), { tf: '1d' });
     expect(trades).toEqual([]);
     expect(stats).toBeNull();
   });
 
-  it('hard filters cut trades: adxMin / requireSt / confluence', () => {
-    const bars = makeBars(200, 100, 0.1);
-    const ctx = buildContext(bars);
-    const base = simulateStrategy(ctx, FNO_STRATEGIES[0], { tf: '1d' });
-    const filtered = simulateStrategy(ctx, FNO_STRATEGIES[0], { tf: '1d', filters: { adxMin: 20, requireSt: true, confluenceMin: 2 } });
-    expect(filtered.trades.length).toBeLessThanOrEqual(base.trades.length);
-  });
-
-  it('breakeven trail exit never exits worse than a stop below entry on winners', () => {
-    const bars = makeBars(200, 100, 0.15);
-    const ctx = buildContext(bars);
-    const { trades } = simulateStrategy(ctx, FNO_STRATEGIES[0], { tf: '1d', exitMode: 'trail' });
-    for (const t of trades) expect(typeof t.r).toBe('number');
-  });
-
   it('summarizeTrades computes winPct, PF and maxDD', () => {
     const s = summarizeTrades([
-      { r: 1.8, win: true }, { r: -1.1, win: false }, { r: 1.8, win: true }, { r: 1.8, win: true },
+      { r: 1.5, win: true }, { r: -0.5, win: false }, { r: 1.5, win: true }, { r: -0.5, win: false },
     ]);
-    expect(s.n).toBe(4);
-    expect(s.wins).toBe(3);
-    expect(s.winPct).toBe(75);
-    expect(s.pf).toBeGreaterThan(1);
+    expect(s.winPct).toBe(50);
+    expect(s.pf).toBe(3);
     expect(s.maxDD).toBeLessThanOrEqual(0);
   });
 
-  it('bucketizeTrades splits 09:15-11:00 / 11:00-13:30 / 13:30-15:15', () => {
-    const trades = [
-      { mins: 560, win: true, r: 1.8 }, { mins: 570, win: false, r: -1.1 },
-      { mins: 700, win: true, r: 1.8 }, { mins: 800, win: true, r: 1.8 },
-      { mins: 850, win: false, r: -1.1 },
-    ];
-    const buckets = bucketizeTrades(trades);
-    expect(buckets.map((b) => b.label)).toContain('09:15–11:00');
-    expect(buckets.map((b) => b.label)).toContain('11:00–13:30');
-    expect(buckets.map((b) => b.label)).toContain('13:30–15:15');
-    const morning = buckets.find((b) => b.label === '09:15–11:00')!;
-    expect(morning.n).toBe(2);
-    expect(morning.winPct).toBe(50);
-  });
-
-  it('weekdayProfile only reports weekdays with trades', () => {
-    const mon = Date.parse('2026-12-07T03:30:00Z'); // Monday
-    const out = weekdayProfile([{ entryTime: mon, win: true, r: 1.8 }]);
-    expect(out.length).toBe(1);
-    expect(out[0].day).toBe('Mon');
+  it('bucketizeTrades splits 09:15-11:00 / 11:00-13:30 / 13:30-15:15 by IST minutes', () => {
+    const mk = (mins, win) => ({ mins, r: win ? 1 : -1, win });
+    const out = bucketizeTrades([mk(600, true), mk(700, false), mk(900, true)]);
+    expect(out.map((b) => b.label)).toContain('09:15–11:00');
+    expect(out.map((b) => b.label)).toContain('11:00–13:30');
+    expect(out.map((b) => b.label)).toContain('13:30–15:15');
     expect(out[0].n).toBe(1);
   });
 
-  it('isOosSplit uses last 30% as OOS and needs >= 10 trades', () => {
-    const trades = Array.from({ length: 10 }, (_, i) => ({ r: i % 2 === 0 ? 1.8 : -1.1, win: i % 2 === 0 }));
-    const { is, oos } = isOosSplit(trades);
-    expect(is.n).toBe(7);
-    expect(oos.n).toBe(3);
-    expect(isOosSplit(trades.slice(0, 5))).toEqual({ is: null, oos: null });
+  it('weekdayProfile only reports weekdays with trades', () => {
+    const mon = Date.UTC(2026, 11, 7, 3, 45); // Monday
+    const out = weekdayProfile([{ entryTime: mon, r: 1, win: true }]);
+    expect(out).toEqual([{ day: 'Mon', n: 1, winPct: 100, avgR: 1 }]);
   });
 
-  it('runFnoBacktest sweeps params, ranks by OOS, strict live-ready gates', async () => {
-    const daily = makeBars(300, 100, 0.1);
-    const intraday = makeBars(160, 100, 0.05);
-    const out = await runFnoBacktest({
-      symbol: 'NIFTY',
-      fetchBars: async () => ({
-        symbol: 'NIFTY', daily, intraday,
-        coverage: { daily: { from: '2021-01-01', to: '2026-12-01', bars: daily.length, years: 5.9 },
-          intraday: { from: '2026-10-01', to: '2026-12-01', bars: intraday.length, days: 61, source: 'yahoo' },
-          fiveYearTarget: '2021-12-24', fiveYearMet: true },
-      }),
+  it('legProfile separates BUY CE and BUY PE', () => {
+    const out = legProfile([
+      { leg: 'BUY CE', r: 1, win: true }, { leg: 'BUY CE', r: -1, win: false }, { leg: 'BUY PE', r: 2, win: true },
+    ]);
+    expect(out).toEqual([
+      { leg: 'BUY CE', n: 2, winPct: 50, avgR: 0 },
+      { leg: 'BUY PE', n: 1, winPct: 100, avgR: 2 },
+    ]);
+  });
+
+  it('walkForwardSplits: expanding window in thirds, last fold is OOS, needs >=18 trades', () => {
+    const trades = Array.from({ length: 90 }, (_, i) => ({ r: i % 3 === 0 ? 1 : -1, win: i % 3 === 0 }));
+    const folds = walkForwardSplits(trades);
+    expect(folds).toHaveLength(2);
+    expect(folds.at(-1).isLast).toBe(true);
+    expect(folds[0].train.length).toBe(30);
+    expect(folds[0].val.length).toBe(30);
+    expect(folds[1].train.length).toBe(60);
+    expect(folds[1].val.length).toBe(30);
+    expect(walkForwardSplits(trades.slice(0, 12))).toEqual([]);
+  });
+
+  it('timeWindowAllowed gates 15m only', () => {
+    expect(timeWindowAllowed('15m', 'morning', 600)).toBe(true);
+    expect(timeWindowAllowed('15m', 'morning', 700)).toBe(false);
+    expect(timeWindowAllowed('1d', 'morning', 700)).toBe(true);
+    expect(timeWindowAllowed('15m', 'all', 700)).toBe(true);
+    expect(istMinutesOfDay(Date.UTC(2026, 11, 7, 3, 45))).toBe(555); // 09:15 IST
+  });
+
+  it('htfAllows: off passes, bias requires daily EMA9>EMA50 agreement', () => {
+    const ctxDaily = { dayIndex: new Map([['2026-12-07', 60]]), e9: [], e50: [], adx: [] };
+    ctxDaily.e9[60] = 110; ctxDaily.e50[60] = 100; ctxDaily.adx[60] = 25;
+    expect(htfAllows(ctxDaily, '2026-12-07', 1, 'off')).toBe(true);
+    expect(htfAllows(ctxDaily, '2026-12-07', 1, 'bias')).toBe(true);
+    expect(htfAllows(ctxDaily, '2026-12-07', -1, 'bias')).toBe(false);
+    expect(htfAllows(ctxDaily, '2026-12-07', 1, 'bias-adx')).toBe(true);
+    ctxDaily.adx[60] = 10;
+    expect(htfAllows(ctxDaily, '2026-12-07', 1, 'bias-adx')).toBe(false);
+  });
+
+  it('runFnoBacktest sweeps walk-forward, ranks by OOS, strict live-ready gates', async () => {
+    const fetchBars = async (symbol) => ({
+      symbol,
+      daily: makeDaily(600, 100, 0.05, 3),
+      intraday: makeIntraday(25),
+      coverage: { daily: { from: '2021-12-01', to: '2026-12-24', bars: 600, years: 5 }, intraday: { from: '2026-11-25', to: '2026-12-24', bars: 625, days: 29, source: 'angel-one-historical' }, fiveYearTarget: '2021-12-24', fiveYearMet: true },
     });
+    const out = await runFnoBacktest({ symbol: 'NIFTY', fetchBars });
     expect(out.ok).toBe(true);
     expect(out.strategies.length).toBeGreaterThan(0);
-    expect(out.strategies.every((s) => s.stats?.n > 0)).toBe(true);
-    // Every result carries the IS-selected params incl. HTF gate + RR.
-    expect(out.strategies.every((s) => s.params && 'exitMode' in s.params && 'timeWindow' in s.params && 'htfMode' in s.params && 'rr' in s.params)).toBe(true);
-    for (const lr of out.liveReady) {
-      expect(lr.oos!.n).toBeGreaterThanOrEqual(20);
-      expect(lr.oos!.avgR).toBeGreaterThan(0);
-      expect(lr.oos!.winPct).toBeGreaterThanOrEqual(50);
-      expect(lr.oos!.pf ?? 0).toBeGreaterThanOrEqual(1.2);
-      expect(lr.is!.avgR).toBeGreaterThan(0);
-      expect(lr.maxDD).toBeGreaterThanOrEqual(-15);
+    expect(out.strategies[0]).toHaveProperty('folds');
+    expect(out.strategies[0]).toHaveProperty('plateauPct');
+    expect(out.strategies[0]).toHaveProperty('legs');
+    for (const r of out.strategies) {
+      if (r.oos) expect(r.oos.n).toBeLessThanOrEqual(r.n);
+      expect(Array.isArray(r.folds)).toBe(true);
     }
-    // On synthetic drift data most strategies stay below the OOS n>=10
-    // rank bar — best is then null (honest), never a fabricated winner.
-    if (out.best) expect(out.best).toBe(out.strategies[0]);
-    else expect(out.strategies.every((s) => !s.oos || s.oos.n < 10)).toBe(true);
+    expect(out.liveReady.every((r) => r.oos.n >= 20 && r.oos.avgR > 0 && r.oos.winPct >= 50 && (r.oos.pf ?? 0) >= 1.2 && r.plateauPct >= 60)).toBe(true);
   });
 
   it('runFnoBacktest is honest when no history exists', async () => {
     const out = await runFnoBacktest({ symbol: 'NIFTY', fetchBars: async () => null });
     expect(out.ok).toBe(false);
     expect(out.strategies).toEqual([]);
+    expect(out.best).toBeNull();
+    expect(out.liveReady).toEqual([]);
+    expect(out.bestTime).toBeNull();
   });
 });

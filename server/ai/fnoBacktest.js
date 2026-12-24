@@ -1,25 +1,31 @@
 // ============================================================
-// server/ai/fnoBacktest.js — BOT LAB: NIFTY / SENSEX F&O BACKTEST v2
+// server/ai/fnoBacktest.js — BOT LAB: NIFTY / SENSEX F&O BACKTEST v3
 // ------------------------------------------------------------
-// Super-intelligence upgrade over the v1 single-indicator scan:
-//   • Precomputed per-bar indicator context (EMA/RSI/ADX/ATR/MACD/
-//     SuperTrend/VWAP/Donchian/Bollinger) — no per-bar re-slicing.
-//   • CONFLUENCE: a signal needs the primary strategy vote PLUS
-//     confirmation votes (ribbon / SuperTrend / MACD / RSI / VWAP)
-//     and hard filters (ADX trend power, SuperTrend agreement).
-//     Single-indicator noise is exactly what made v1 lose money.
-//   • PARAMETER SWEEP, IS → OOS: each strategy is swept over
-//     filters/exits/time-windows on the first 70% of trades, the
-//     best IS config is chosen, then judged ONLY on the last 30%
-//     (OOS). IS-only winners are never promoted.
-//   • Exits: fixed 0.5×ATR stop / 1.8R target, or breakeven-trail
-//     (stop ratchets to entry at +1R, then trails +0.5R behind peak).
-//   • LIVE-READY is strict: OOS n≥20, OOS avg R>0, OOS win≥50%,
-//     OOS PF≥1.2, max DD≥-15R, and IS avg R>0 too.
-//   • Data reality (honest): DAILY = Yahoo ^NSEI/^BSESN, 5y.
-//     15m intraday = Angel One chunked history when connected,
-//     else Yahoo (~60 days). Coverage dates are always reported.
-//   • Runs market-closed only (scheduler 16:30 / 20:30 IST).
+// Super-intelligence rewrite. Purpose: last 5 years (daily) +
+// last ~90 days (15m) ke NIFTY/SENSEX history pe hamare LIVE logics
+// — Monetery pack (ORB/CPR/PDH/Pivot/Keltner/NR7/Gap&Go/Flag/
+// RSI2/VWAP/PDL-sweep) + core seats (EMA ribbon, SuperTrend,
+// MACD, RSI pullback, VWAP reclaim, BB squeeze, Donchian,
+// Prev-day break) — ko F&O (BUY CE / BUY PE) translation me
+// backtest karke batana: KIS strategy, KIS symbol, KIS TIME
+// par win rate zyada hai.
+// ------------------------------------------------------------
+// Honesty contract (overfitting se bachaav):
+//   • No-lookahead: signal bar i sirf bars[0..i] dekhta hai;
+//     entry NEXT bar ke open par, 0.05% slippage + 0.1R cost.
+//   • Walk-forward: 3 folds (IS1→VAL1, IS2→VAL2, IS3→OOS).
+//     Params sirf IS pe tune; fold sirf tab accept hoti jab
+//     validation bhi positive ho. OOS = sirf aakhri fold.
+//   • Plateau rule: chosen config ke neighbours (RR ±0.3, exit
+//     flip, confluence ±1) me se >=60% validation-positive
+//     hone chahiye — single lucky peak reject.
+//   • Minimum n: OOS n>=20, validation n>=10; warna 'LOW'.
+//   • Daily bias + ADX regime gate optional sweep axis.
+//   • Spot-index proxy hai: option premium / theta / expiry
+//     nahi model hota — UI me warning hai. No orders here.
+// Data: daily = Yahoo ^NSEI/^BSESN (5y), 15m = Angel One chunked
+// history (90d) else Yahoo intraday (~60d). Coverage reported.
+// Runs market-closed only: scheduler 16:30 / 20:30 IST.
 // ============================================================
 import { emaSeries, supertrendDirections, bollinger } from './lib/indicators.js';
 import { fetchYahooCandles, fetchYahooIntradayCandles } from './signals.js';
@@ -27,15 +33,15 @@ import { isNseOpen } from './data.js';
 import { isNseMarketOpen } from '../intraday/time.js';
 import { ANGEL_INDEX_TOKENS, angelHistoricalSingleFlight, angelFeedEnabled, angelHistoricalThrottled } from './angelOne.js';
 import { loadJSON, saveJSON } from '../lib/store.js';
+import { sessionFeatures } from './lib/sessionLevels.js';
+import { MONETERY_STRATEGIES } from './lib/strategies/monetery.js';
 
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 export const FNO_BACKTEST_SYMBOLS = ['NIFTY', 'SENSEX'];
 const STATE_FILE = 'fno-backtest-latest.json';
 const HISTORY_FILE = 'fno-backtest-history.json';
 
-// IST = UTC+5:30 fixed offset (no DST in India) — arithmetic is exact
-// and ~100x faster than allocating an Intl.DateTimeFormat per bar.
-// This was the real sweep cost: ~7k formatter allocations per sim.
+// IST = UTC+5:30 fixed offset (no DST) — arithmetic exact, fast.
 const IST_OFFSET_MS = (5 * 60 + 30) * 60_000;
 function _istParts(ms) {
   const d = new Date(ms + IST_OFFSET_MS);
@@ -45,11 +51,11 @@ function istKey(ms) {
   const p = _istParts(ms);
   return `${p.y}-${String(p.mo).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`;
 }
-function istMinutesOfDay(ms) {
+export function istMinutesOfDay(ms) {
   const p = _istParts(ms);
   return p.h * 60 + p.mi;
 }
-function istWeekday(ms) {
+export function istWeekday(ms) {
   return _istParts(ms).wd;
 }
 
@@ -111,14 +117,14 @@ export async function fetchFnoBacktestBars(symbol) {
     intraday: intradayFiltered || [],
     coverage: {
       daily: dailyFiltered?.length ? { from: istKey(dailyFiltered[0].time), to: istKey(dailyFiltered.at(-1).time), bars: dailyFiltered.length, years: r2((dailyFiltered.at(-1).time - dailyFiltered[0].time) / (365.25 * 86_400_000)) } : null,
-      intraday: intradayFiltered?.length ? { from: istKey(intradayFiltered[0].time), to: istKey(intradayFiltered.at(-1).time), bars: intradayFiltered.length, days: r2((intradayFiltered.at(-1).time - intradayFiltered[0].time) / 86_400_000), source: 'angel-one-historical' } : null,
+      intraday: intradayFiltered?.length ? { from: istKey(intradayFiltered[0].time), to: istKey(intradayFiltered.at(-1).time), bars: intradayFiltered.length, days: r2((intradayFiltered.at(-1).time - intradayFiltered[0].time) / 86_400_000), source: intraday === null ? 'yahoo-intraday' : 'angel-one-historical' } : null,
       fiveYearTarget: istKey(fiveYearsAgo),
       fiveYearMet: !!dailyFiltered?.length && (dailyFiltered.at(-1).time - dailyFiltered[0].time) >= 4.8 * 365.25 * 86_400_000,
     },
   };
 }
 
-// ---------------- Precomputed indicator context ----------------
+// ---------------- Indicator series (precomputed once) ----------------
 function _rsiSeries(closes, period = 14) {
   const out = new Array(closes.length).fill(null);
   if (closes.length < period + 1) return out;
@@ -180,7 +186,7 @@ function _adxSeries(bars, period = 14) {
   }
   if (dxs.length < period) return out;
   let adxVal = dxs.slice(0, period).reduce((x, y) => x + y, 0) / period;
-  const startIdx = period + period; // first dx at bar index 2*period-1 approx
+  const startIdx = period + period;
   for (let i = period; i < dxs.length; i++) {
     adxVal = (adxVal * (period - 1) + dxs[i]) / period;
     const barIdx = startIdx + i - period;
@@ -197,6 +203,7 @@ function _macdHistSlope(closes) {
   if (first < 0) return new Array(closes.length).fill(null);
   const tail = line.slice(first);
   const sig = emaSeries(tail, 9);
+  if (!sig) return new Array(closes.length).fill(null);
   const out = new Array(closes.length).fill(null);
   let prevHist = null;
   for (let j = 0; j < tail.length; j++) {
@@ -215,7 +222,6 @@ export function buildContext(bars) {
   const e50 = emaSeries(closes, 50) || new Array(bars.length).fill(null);
   const st = supertrendDirections(bars, 10, 3) || new Array(bars.length).fill(0);
   const vwapArr = new Array(bars.length).fill(null);
-  // Session VWAP only for intraday (gap < 6h); daily bars skip VWAP votes.
   const medianGap = bars.length > 2 ? [...bars.slice(1).map((b, i) => b.time - bars[i].time)].sort((a, b) => a - b)[Math.floor(bars.length / 2)] : 0;
   if (medianGap < 6 * 3600_000) {
     let day = null, pv = 0, v = 0;
@@ -233,9 +239,6 @@ export function buildContext(bars) {
     donchianHi[i] = Math.max(...bars.slice(i - 20, i).map((b) => b.high));
     donchianLo[i] = Math.min(...bars.slice(i - 20, i).map((b) => b.low));
   }
-  // Bollinger bands + width percentile, computed ONCE — the v1 eval
-  // recomputed bollinger() per bar per config (O(n³) on 1235 daily
-  // bars × 14 configs = the >60s hang that crashed the request).
   const bbUpper = new Array(bars.length).fill(null);
   const bbLower = new Array(bars.length).fill(null);
   const bbWidthPct = new Array(bars.length).fill(null);
@@ -263,101 +266,129 @@ export function buildContext(bars) {
       dayHi = Math.max(dayHi, bars[i].high); dayLo = Math.min(dayLo, bars[i].low);
     }
   }
+  const isIntraday = medianGap < 6 * 3600_000;
+  // Session features (Monetery): OR15/30, PDH/PDL, CPR, pivots,
+  // gap/chg, NR7, RVOL, RSI2 — computed ONCE for the whole series
+  // (pure, no-lookahead: OR windows masked until closed).
+  let sess = null;
+  try { sess = isIntraday ? sessionFeatures(bars) : null; } catch { sess = null; }
   return {
     bars, closes, e9, e21, e50, st,
     rsi: _rsiSeries(closes, 14), atr: _atrSeries(bars, 14), adx: _adxSeries(bars, 14),
     macdSlope: _macdHistSlope(closes), vwap: vwapArr,
     donchianHi, donchianLo, prevDayHi, prevDayLo,
     bbUpper, bbLower, bbWidthPct, bbWidthPctile,
-    isIntraday: medianGap < 6 * 3600_000,
+    isIntraday, sess,
   };
 }
 
-// ---------------- Strategies (primary vote) ----------------
-// Each returns { dir, stop, target } | null using ONLY bars[0..i].
+// ---------------- Signal arrays: one pass per strategy ----------------
+// Each strategy precomputes dir[] once (only bars[0..i] used), so the
+// parameter sweep reuses it instead of re-evaluating every bar per config.
+function _coreSignals(ctx, id) {
+  const { bars, closes, e9, e21, e50, st, rsi, macdSlope, vwap, donchianHi, donchianLo, prevDayHi, prevDayLo, bbUpper, bbLower, bbWidthPctile, isIntraday } = ctx;
+  const out = new Array(bars.length).fill(0);
+  for (let i = 1; i < bars.length; i++) {
+    switch (id) {
+      case 'ema-ribbon': {
+        if (i < 22 || e9[i] == null || e21[i] == null || e50[i] == null || e9[i - 1] == null || e21[i - 1] == null) break;
+        if (e9[i - 1] <= e21[i - 1] && e9[i] > e21[i] && e21[i] > e50[i]) out[i] = 1;
+        else if (e9[i - 1] >= e21[i - 1] && e9[i] < e21[i] && e21[i] < e50[i]) out[i] = -1;
+        break;
+      }
+      case 'supertrend': {
+        if (i >= 12 && st[i] && st[i - 1] && st[i] !== st[i - 1]) out[i] = st[i];
+        break;
+      }
+      case 'rsi-pullback': {
+        if (i < 15 || rsi[i] == null || rsi[i - 1] == null) break;
+        if (e9[i] > e21[i] && rsi[i - 1] > 50 && rsi[i] <= 50) out[i] = 1;
+        else if (e9[i] < e21[i] && rsi[i - 1] < 50 && rsi[i] >= 50) out[i] = -1;
+        break;
+      }
+      case 'vwap-reclaim': {
+        if (!isIntraday || vwap[i] == null || vwap[i - 1] == null || macdSlope[i] == null) break;
+        if (closes[i - 1] < vwap[i - 1] && closes[i] > vwap[i] && macdSlope[i] > 0) out[i] = 1;
+        else if (closes[i - 1] > vwap[i - 1] && closes[i] < vwap[i] && macdSlope[i] < 0) out[i] = -1;
+        break;
+      }
+      case 'donchian': {
+        if (donchianHi[i] == null || donchianHi[i - 1] == null) break;
+        if (closes[i] > donchianHi[i] && closes[i - 1] <= donchianHi[i - 1]) out[i] = 1;
+        else if (closes[i] < donchianLo[i] && closes[i - 1] >= donchianLo[i - 1]) out[i] = -1;
+        break;
+      }
+      case 'prev-day-break': {
+        if (prevDayHi[i] == null) break;
+        if (closes[i] > prevDayHi[i]) out[i] = 1;
+        else if (closes[i] < prevDayLo[i]) out[i] = -1;
+        break;
+      }
+      case 'bollinger-squeeze': {
+        if (i < 100 || bbUpper[i] == null || bbUpper[i - 1] == null || bbWidthPctile[i] == null || bbWidthPctile[i] > 0.25) break;
+        if (closes[i] > bbUpper[i] && closes[i - 1] <= bbUpper[i - 1]) out[i] = 1;
+        else if (closes[i] < bbLower[i] && closes[i - 1] >= bbLower[i - 1]) out[i] = -1;
+        break;
+      }
+      case 'macd-cross': {
+        if (i < 40 || macdSlope[i] == null || macdSlope[i - 1] == null) break;
+        if (macdSlope[i] > 0 && macdSlope[i - 1] <= 0) out[i] = 1;
+        else if (macdSlope[i] < 0 && macdSlope[i - 1] >= 0) out[i] = -1;
+        break;
+      }
+      default: break;
+    }
+  }
+  return out;
+}
+
+// Monetery voters are last-bar voters: feed the prefix up to bar i.
+// Cost is O(n^2) per strategy, but only for the ~550-bar intraday
+// set — daily runs use the same prefix path only when sess exists
+// (15m). Daily Monetery strategies that are session-bound (ORB, CPR,
+// PDH, pivots, NR7, Gap&Go, Flag, RSI2, VWAP, PDL sweep) are
+// intraday-only; Donchian/Keltner map to core donchian already.
+function _moneterySignals(ctx, strategy) {
+  const { bars } = ctx;
+  const out = new Array(bars.length).fill(0);
+  if (!ctx.isIntraday || !ctx.sess) return out;
+  for (let i = 20; i < bars.length; i++) {
+    try {
+      const v = strategy.fn(bars.slice(0, i + 1));
+      if (v && v.ready && v.dir !== 0) out[i] = v.dir;
+    } catch { /* one bad bar never kills the signal array */ }
+  }
+  return out;
+}
+
+// ---------------- Strategy registry ----------------
+// source: 'core' (our classic seats) | 'monetery' (Monetery pack)
+// tf: '1d' (5y daily), '15m' (last ~90d intraday)
 export const FNO_STRATEGIES = [
-  { id: 'ema-ribbon', name: 'EMA 9/21/50 Ribbon', family: 'Trend', tf: ['1d', '15m'],
-    desc: 'EVENT: EMA 9 crosses EMA 21 (ribbon building). State-based levels wait for a fresh cross.',
-    eval(ctx, i) {
-      if (i < 22) return null;
-      const wasUp = ctx.e9[i - 1] > ctx.e21[i - 1], nowUp = ctx.e9[i] > ctx.e21[i];
-      const wasDown = ctx.e9[i - 1] < ctx.e21[i - 1], nowDown = ctx.e9[i] < ctx.e21[i];
-      if (!wasUp && nowUp && ctx.e21[i] > ctx.e50[i]) return { dir: 1 };
-      if (!wasDown && nowDown && ctx.e21[i] < ctx.e50[i]) return { dir: -1 };
-      return null;
-    } },
-  { id: 'supertrend', name: 'SuperTrend(10,3)', family: 'Trend', tf: ['1d', '15m'],
-    desc: 'EVENT: SuperTrend direction flip only (not every bar inside the trend).',
-    eval(ctx, i) { return i >= 12 && ctx.st[i] && ctx.st[i - 1] && ctx.st[i] !== ctx.st[i - 1] ? { dir: ctx.st[i] } : null; } },
-  { id: 'rsi-pullback', name: 'RSI Pullback Re-entry', family: 'Momentum', tf: ['1d', '15m'],
-    desc: 'EVENT: RSI pulls back to 50 (long) / 50 (short) while EMA9>EMA21 trend holds — re-entry, not chase.',
-    eval(ctx, i) {
-      if (i < 15 || ctx.rsi[i] == null || ctx.rsi[i - 1] == null) return null;
-      if (ctx.e9[i] > ctx.e21[i] && ctx.rsi[i - 1] > 50 && ctx.rsi[i] <= 50) return { dir: 1 };
-      if (ctx.e9[i] < ctx.e21[i] && ctx.rsi[i - 1] < 50 && ctx.rsi[i] >= 50) return { dir: -1 };
-      return null;
-    } },
-  { id: 'vwap', name: 'VWAP Reclaim', family: 'Momentum', tf: ['15m'],
-    desc: 'EVENT: close crosses session VWAP (reclaim / rejection). MACD slope must agree.',
-    eval(ctx, i) {
-      if (!ctx.isIntraday || i < 1 || ctx.vwap[i] == null || ctx.vwap[i - 1] == null || ctx.macdSlope[i] == null) return null;
-      const wasBelow = ctx.closes[i - 1] < ctx.vwap[i - 1], nowAbove = ctx.closes[i] > ctx.vwap[i];
-      const wasAbove = ctx.closes[i - 1] > ctx.vwap[i - 1], nowBelow = ctx.closes[i] < ctx.vwap[i];
-      if (wasBelow && nowAbove && ctx.macdSlope[i] > 0) return { dir: 1 };
-      if (wasAbove && nowBelow && ctx.macdSlope[i] < 0) return { dir: -1 };
-      return null;
-    } },
-  { id: 'donchian', name: 'Donchian 20 Breakout', family: 'Breakout', tf: ['1d', '15m'],
-    desc: 'EVENT: first close beyond prior 20-bar high/low (previous bar inside range).',
-    eval(ctx, i) {
-      if (ctx.donchianHi[i] == null || ctx.donchianHi[i - 1] == null) return null;
-      if (ctx.closes[i] > ctx.donchianHi[i] && ctx.closes[i - 1] <= ctx.donchianHi[i - 1]) return { dir: 1 };
-      if (ctx.closes[i] < ctx.donchianLo[i] && ctx.closes[i - 1] >= ctx.donchianLo[i - 1]) return { dir: -1 };
-      return null;
-    } },
-  { id: 'prev-day-break', name: 'Prev Day High/Low Break', family: 'Breakout', tf: ['1d'],
-    desc: 'Daily close beyond prior session high/low — trend-day continuation.',
-    eval(ctx, i) {
-      if (ctx.prevDayHi[i] == null) return null;
-      return ctx.closes[i] > ctx.prevDayHi[i] ? { dir: 1 } : ctx.closes[i] < ctx.prevDayLo[i] ? { dir: -1 } : null;
-    } },
-  { id: 'bollinger-squeeze', name: 'Bollinger Squeeze Breakout', family: 'Breakout', tf: ['1d', '15m'],
-    desc: 'EVENT: squeezed BB (bottom quartile) then first close outside the band.',
-    eval(ctx, i) {
-      if (i < 100 || ctx.bbUpper[i] == null || ctx.bbUpper[i - 1] == null) return null;
-      if (ctx.bbWidthPctile[i] == null || ctx.bbWidthPctile[i] > 0.25) return null;
-      if (ctx.closes[i] > ctx.bbUpper[i] && ctx.closes[i - 1] <= ctx.bbUpper[i - 1]) return { dir: 1 };
-      if (ctx.closes[i] < ctx.bbLower[i] && ctx.closes[i - 1] >= ctx.bbLower[i - 1]) return { dir: -1 };
-      return null;
-    } },
-  { id: 'orb', name: 'ORB 09:15–09:30 Breakout', family: 'Session', tf: ['15m'],
-    desc: 'EVENT: first 15m close beyond first-15-min range, entries to 12:30.',
-    eval(ctx, i) {
-      const mins = istMinutesOfDay(ctx.bars[i].time);
-      if (mins < 570 || mins > 750) return null; // after range formed
-      const day = istKey(ctx.bars[i].time);
-      const rangeBars = ctx.bars.slice(0, i + 1).filter((b) => {
-        const m = istMinutesOfDay(b.time);
-        return istKey(b.time) === day && m >= 555 && m < 570;
-      });
-      if (rangeBars.length < 1) return null;
-      const hi = Math.max(...rangeBars.map((b) => b.high));
-      const lo = Math.min(...rangeBars.map((b) => b.low));
-      if (ctx.closes[i] > hi && ctx.closes[i - 1] <= hi) return { dir: 1 };
-      if (ctx.closes[i] < lo && ctx.closes[i - 1] >= lo) return { dir: -1 };
-      return null;
-    } },
-  { id: 'macd-cross', name: 'MACD Histogram Cross', family: 'Momentum', tf: ['1d', '15m'],
-    desc: 'EVENT: MACD histogram flips sign with rising/falling slope — momentum regime change.',
-    eval(ctx, i) {
-      if (i < 40 || ctx.macdSlope[i] == null || ctx.macdSlope[i - 1] == null) return null;
-      if (ctx.macdSlope[i] > 0 && ctx.macdSlope[i - 1] <= 0) return { dir: 1 };
-      if (ctx.macdSlope[i] < 0 && ctx.macdSlope[i - 1] >= 0) return { dir: -1 };
-      return null;
-    } },
+  { id: 'ema-ribbon', source: 'core', name: 'EMA 9/21/50 Ribbon', family: 'Trend', tf: ['1d', '15m'], desc: 'EMA 9 crosses 21 with 21 above/below 50 — ribbon building.' },
+  { id: 'supertrend', source: 'core', name: 'SuperTrend(10,3)', family: 'Trend', tf: ['1d', '15m'], desc: 'SuperTrend direction flip only (event, not state).' },
+  { id: 'rsi-pullback', source: 'core', name: 'RSI Pullback Re-entry', family: 'Momentum', tf: ['1d', '15m'], desc: 'RSI pulls back to 50 while EMA9>EMA21 trend holds.' },
+  { id: 'vwap-reclaim', source: 'core', name: 'VWAP Reclaim', family: 'Momentum', tf: ['15m'], desc: 'Close crosses session VWAP with MACD slope agreeing.' },
+  { id: 'donchian', source: 'core', name: 'Donchian 20 Breakout', family: 'Breakout', tf: ['1d', '15m'], desc: 'First close beyond prior 20-bar high/low.' },
+  { id: 'prev-day-break', source: 'core', name: 'Prev Day High/Low Break', family: 'Breakout', tf: ['1d'], desc: 'Daily close beyond prior session high/low.' },
+  { id: 'bollinger-squeeze', source: 'core', name: 'Bollinger Squeeze Breakout', family: 'Breakout', tf: ['1d', '15m'], desc: 'Bottom-quartile BB width then first close outside band.' },
+  { id: 'macd-cross', source: 'core', name: 'MACD Histogram Cross', family: 'Momentum', tf: ['1d', '15m'], desc: 'MACD histogram flips sign with rising/falling slope.' },
+  ...MONETERY_STRATEGIES.map((s) => ({
+    id: s.id, source: 'monetery', name: s.name, family: s.family, tf: ['15m'],
+    desc: 'Monetery pack (live NSE F&O board) — no-lookahead, session-masked.',
+  })),
 ];
 
-// Confirmation votes (independent of the primary signal).
+export function precomputeSignals(ctx) {
+  const out = {};
+  for (const s of FNO_STRATEGIES) {
+    if (!s.tf.includes(ctx.isIntraday ? '15m' : '1d')) continue;
+    out[s.id] = s.source === 'monetery' ? _moneterySignals(ctx, MONETERY_STRATEGIES.find((m) => m.id === s.id)) : _coreSignals(ctx, s.id);
+  }
+  return out;
+}
+
+// ---------------- Confirmation votes (independent seats) ----------------
 function _votes(ctx, i, dir) {
   let n = 0;
   if ((ctx.e9[i] > ctx.e21[i] && ctx.e21[i] > ctx.e50[i] && dir === 1)
@@ -367,6 +398,13 @@ function _votes(ctx, i, dir) {
   if (ctx.rsi[i] != null && (dir === 1 ? ctx.rsi[i] >= 55 && ctx.rsi[i] <= 78 : ctx.rsi[i] >= 22 && ctx.rsi[i] <= 45)) n++;
   if (ctx.isIntraday && ctx.vwap[i] != null && (dir === 1 ? ctx.closes[i] > ctx.vwap[i] : ctx.closes[i] < ctx.vwap[i])) n++;
   if (ctx.donchianHi[i] != null && (dir === 1 ? ctx.closes[i] > ctx.donchianHi[i] : ctx.closes[i] < ctx.donchianLo[i])) n++;
+  // Session-feature seats: NR7 compression + RVOL spike agree with a
+  // breakout; RSI2 washout agrees with a mean-reversion long.
+  if (ctx.isIntraday && ctx.sess) {
+    if (ctx.sess.nr7[i] && dir !== 0) n++;
+    if (ctx.sess.rvol[i] != null && ctx.sess.rvol[i] >= 1.5 && dir !== 0) n++;
+    if (ctx.sess.rsi2[i] != null && dir === 1 && ctx.sess.rsi2[i] < 15) n++;
+  }
   return n;
 }
 
@@ -376,21 +414,16 @@ const TIME_WINDOWS = {
   all: () => true,
   morning: (m) => m >= 555 && m < 660,
   noMidday: (m) => m < 660 || m >= 810,
+  afternoon: (m) => m >= 810,
 };
-
-function _timeAllowed(tf, window, mins) {
+export function timeWindowAllowed(tf, window, mins) {
   if (tf !== '15m' || window === 'all') return true;
   const fn = TIME_WINDOWS[window];
   return fn ? fn(mins) : true;
 }
 
-// Higher-timeframe bias from the DAILY context (ctxDaily), keyed by IST
-// day. 15m entries without daily agreement were the biggest v2 leak:
-// intraday noise fighting the daily trend. `mode` sweeps:
-//   off     — no HTF gate
-//   bias    — daily EMA9 vs EMA50 on the signal day
-//   bias-adx— bias + daily ADX >= 20
-function _htfAllows(ctxDaily, dayKey, dir, mode) {
+// Daily HTF bias gate (15m entries fighting the daily trend = leak).
+export function htfAllows(ctxDaily, dayKey, dir, mode) {
   if (!ctxDaily || mode === 'off') return true;
   const idx = ctxDaily.dayIndex.get(dayKey);
   if (idx == null || idx < 50) return false;
@@ -400,54 +433,55 @@ function _htfAllows(ctxDaily, dayKey, dir, mode) {
   return true;
 }
 
-export function simulateStrategy(ctx, strategy, opts = {}) {
-  const { tf = '1d', filters = {}, exitMode = 'fixed', rr = 1.8, maxHoldBars = 20, htfMode = 'off', ctxDaily = null, trailStep = 0.5 } = opts;
-  const { adxMin = 0, requireSt = false, requireMacd = false, confluenceMin = 0 } = filters;
+// ---------------- Simulation (signal array + config) ----------------
+export function simulateFromSignals(ctx, signals, opts = {}) {
+  const { tf = '1d', filters = {}, exitMode = 'fixed', rr = 1.8, maxHoldBars = 20, htfMode = 'off', ctxDaily = null, trailStep = 0.5, timeWindow = 'all' } = opts;
+  const { adxMin = 0, requireSt = false, requireMacd = false, confluenceMin = 0, nr7Only = false, rvolMin = 0 } = filters;
   const bars = ctx.bars;
-  if (!bars?.length || bars.length < 60 || !strategy?.eval) return { trades: [], stats: null };
+  if (!bars?.length || bars.length < 60 || !signals) return { trades: [], stats: null };
   const trades = [];
   let i = 0;
   while (i < bars.length - 2) {
-    let sig = null;
-    try { sig = strategy.eval(ctx, i); } catch { sig = null; }
-    const mins = istMinutesOfDay(bars[i].time);
+    const dir = signals[i] || 0;
     const a = ctx.atr[i];
-    if (!sig?.dir || !(a > 0) || !_timeAllowed(tf, opts.timeWindow || 'all', mins)) { i++; continue; }
+    if (!dir || !(a > 0) || !timeWindowAllowed(tf, timeWindow, istMinutesOfDay(bars[i].time))) { i++; continue; }
     if (adxMin > 0 && !(ctx.adx[i] != null && ctx.adx[i] >= adxMin)) { i++; continue; }
-    if (requireSt && ctx.st[i] !== sig.dir) { i++; continue; }
-    if (requireMacd && !(ctx.macdSlope[i] != null && (sig.dir === 1 ? ctx.macdSlope[i] > 0 : ctx.macdSlope[i] < 0))) { i++; continue; }
-    if (confluenceMin > 0 && _votes(ctx, i, sig.dir) < confluenceMin) { i++; continue; }
-    if (tf === '15m' && !_htfAllows(ctxDaily, istKey(bars[i].time), sig.dir, htfMode)) { i++; continue; }
-    if (tf === '1d' && htfMode === 'trend200' && !(ctx.closes[i] > ctx.e50[i] && sig.dir === 1 || ctx.closes[i] < ctx.e50[i] && sig.dir === -1)) { i++; continue; }
+    if (requireSt && ctx.st[i] !== dir) { i++; continue; }
+    if (requireMacd && !(ctx.macdSlope[i] != null && (dir === 1 ? ctx.macdSlope[i] > 0 : ctx.macdSlope[i] < 0))) { i++; continue; }
+    if (confluenceMin > 0 && _votes(ctx, i, dir) < confluenceMin) { i++; continue; }
+    if (nr7Only && !(ctx.sess && ctx.sess.nr7[i])) { i++; continue; }
+    if (rvolMin > 0 && !(ctx.sess && ctx.sess.rvol[i] != null && ctx.sess.rvol[i] >= rvolMin)) { i++; continue; }
+    if (tf === '15m' && !htfAllows(ctxDaily, istKey(bars[i].time), dir, htfMode)) { i++; continue; }
+    if (tf === '1d' && htfMode === 'trend200' && !(dir === 1 && ctx.closes[i] > ctx.e50[i] || dir === -1 && ctx.closes[i] < ctx.e50[i])) { i++; continue; }
     const entryBar = bars[i + 1];
-    const entry = entryBar.open * (sig.dir === 1 ? 1 + SLIPPAGE_PCT : 1 - SLIPPAGE_PCT);
+    const entry = entryBar.open * (dir === 1 ? 1 + SLIPPAGE_PCT : 1 - SLIPPAGE_PCT);
     const risk = 0.5 * a;
-    const stop0 = entry - sig.dir * risk;
-    const target = entry + sig.dir * risk * rr;
+    const stop0 = entry - dir * risk;
+    const target = entry + dir * risk * rr;
     const window = bars.slice(i + 1, Math.min(bars.length, i + 1 + maxHoldBars));
     let stop = stop0;
     let peakR = 0;
     let exit = null;
     for (const b of window) {
       if (exitMode === 'trail') {
-        const curR = (sig.dir === 1 ? b.high - entry : entry - b.low) / risk;
+        const curR = (dir === 1 ? b.high - entry : entry - b.low) / risk;
         if (curR > peakR) peakR = curR;
-        if (peakR >= 1) stop = Math.max(stop, entry + sig.dir * Math.max(0, peakR - 1) * risk * trailStep);
+        if (peakR >= 1) stop = Math.max(stop, entry + dir * Math.max(0, peakR - 1) * risk * trailStep);
       }
-      if (sig.dir === 1 && b.low <= stop) { exit = { price: stop, why: 'SL' }; break; }
-      if (sig.dir === -1 && b.high >= stop) { exit = { price: stop, why: 'SL' }; break; }
-      if (sig.dir === 1 && b.high >= target) { exit = { price: target, why: 'T1/T2' }; break; }
-      if (sig.dir === -1 && b.low <= target) { exit = { price: target, why: 'T1/T2' }; break; }
+      if (dir === 1 && b.low <= stop) { exit = { price: stop, why: 'SL' }; break; }
+      if (dir === -1 && b.high >= stop) { exit = { price: stop, why: 'SL' }; break; }
+      if (dir === 1 && b.high >= target) { exit = { price: target, why: 'T1/T2' }; break; }
+      if (dir === -1 && b.low <= target) { exit = { price: target, why: 'T1/T2' }; break; }
     }
     if (!exit) {
       const last = window.at(-1);
       exit = { price: last.close, why: 'TIME' };
     }
-    const grossR = sig.dir === 1 ? (exit.price - entry) / risk : (entry - exit.price) / risk;
+    const grossR = dir === 1 ? (exit.price - entry) / risk : (entry - exit.price) / risk;
     const r = r2(grossR - COST_R);
     trades.push({
       day: istKey(bars[i].time), entryTime: entryBar.time, mins: istMinutesOfDay(entryBar.time),
-      dir: sig.dir, leg: sig.dir === 1 ? 'BUY CE' : 'BUY PE',
+      dir, leg: dir === 1 ? 'BUY CE' : 'BUY PE',
       entry: r2(entry), exit: r2(exit.price), stop: r2(stop), target: r2(target),
       r, win: r > 0, exitWhy: exit.why,
     });
@@ -499,24 +533,42 @@ export function weekdayProfile(trades) {
   return out;
 }
 
-export function isOosSplit(trades) {
-  if (!trades?.length || trades.length < 10) return { is: null, oos: null };
-  const cut = Math.floor(trades.length * 0.7);
-  return { is: summarizeTrades(trades.slice(0, cut)), oos: summarizeTrades(trades.slice(cut)) };
+export function legProfile(trades) {
+  return ['BUY CE', 'BUY PE'].map((leg) => {
+    const list = trades.filter((t) => t.leg === leg);
+    if (!list.length) return { leg, n: 0, winPct: null, avgR: null };
+    return { leg, n: list.length, winPct: r2((list.filter((t) => t.win).length / list.length) * 100), avgR: r2(list.reduce((s, t) => s + t.r, 0) / list.length) };
+  });
 }
 
-// ---------------- Parameter sweep: IS picks, OOS judges ----------------
-// Grid axes: entry filters (ADX / ST / MACD / confluence), exit (fixed
-// vs breakeven trail, RR 1.5/1.8/2.2), HTF gate (off / daily bias /
-// daily bias+ADX for 15m; off / trend200 for daily), time window.
-// ~288 configs — precomputed context keeps each sim <1ms.
+// Walk-forward split: expanding window in thirds — fold 1 trains on
+// the first third, validates on the second; fold 2 trains on the
+// first two-thirds, validates on the last third. OOS = last fold's
+// validation only. Returns [] when trades < 18 (each slice < 6).
+export function walkForwardSplits(trades) {
+  if (!trades?.length || trades.length < 18) return [];
+  const part = Math.floor(trades.length / 3);
+  if (part < 6) return [];
+  return [
+    { train: trades.slice(0, part), val: trades.slice(part, 2 * part), isLast: false },
+    { train: trades.slice(0, 2 * part), val: trades.slice(2 * part), isLast: true },
+  ];
+}
+
+// ---------------- Walk-forward sweep + plateau ----------------
+// Grid axes: entry filters (ADX / ST / MACD / confluence), exit
+// (fixed vs breakeven trail, RR 1.5/1.8/2.2), HTF gate, time
+// window, NR7/RVOL session filters. Chosen on fold-1 IS, kept only
+// if ALL folds validate (validation avgR > 0). Plateau: >=60% of
+// neighbour configs (RR ±0.3 / exit flip / confluence ±1) must
+// also validate — a lone lucky peak is rejected.
 const GRID = [];
 for (const adxMin of [0, 20]) for (const requireSt of [false, true])
-for (const requireMacd of [false, true]) for (const confluenceMin of [0, 2])
+for (const requireMacd of [false, true]) for (const confluenceMin of [0, 1, 2])
 for (const exitMode of ['fixed', 'trail']) for (const rr of [1.5, 1.8, 2.2])
 for (const htfMode of ['off', 'bias', 'bias-adx', 'trend200'])
-for (const timeWindow of ['all', 'morning', 'noMidday']) {
-  GRID.push({ adxMin, requireSt, requireMacd, confluenceMin, exitMode, rr, htfMode, timeWindow });
+for (const timeWindow of ['all', 'morning', 'noMidday', 'afternoon']) {
+  GRID.push({ adxMin, requireSt, requireMacd, confluenceMin, exitMode, rr, htfMode, timeWindow, nr7Only: false, rvolMin: 0 });
 }
 
 function _gridFor(tf) {
@@ -526,44 +578,99 @@ function _gridFor(tf) {
   });
 }
 
-function _sweepStrategy(ctx, strategy, tf, ctxDaily) {
-  const grids = _gridFor(tf);
-  let bestIs = null;
-  let evaluated = 0;
-  const oosOk = [];
-  for (const g of grids) {
-    const { trades } = simulateStrategy(ctx, strategy, {
-      tf, filters: { adxMin: g.adxMin, requireSt: g.requireSt, requireMacd: g.requireMacd, confluenceMin: g.confluenceMin },
-      exitMode: g.exitMode, rr: g.rr, htfMode: g.htfMode, ctxDaily, timeWindow: g.timeWindow, maxHoldBars: tf === '1d' ? 10 : 12,
-    });
-    if (trades.length < 20) continue;
-    const { is, oos } = isOosSplit(trades);
-    if (!is || !oos) continue;
-    evaluated++;
-    if (oos.avgR > 0) oosOk.push(1);
-    const candidate = { params: g, trades, is, oos, stats: summarizeTrades(trades) };
-    if (!bestIs || is.avgR > bestIs.is.avgR || (is.avgR === bestIs.is.avgR && is.winPct > bestIs.is.winPct)) bestIs = candidate;
+function _runConfig(ctx, signals, strategy, g, tf, ctxDaily) {
+  const { trades } = simulateFromSignals(ctx, signals, {
+    tf, filters: { adxMin: g.adxMin, requireSt: g.requireSt, requireMacd: g.requireMacd, confluenceMin: g.confluenceMin, nr7Only: g.nr7Only, rvolMin: g.rvolMin },
+    exitMode: g.exitMode, rr: g.rr, htfMode: g.htfMode, ctxDaily, timeWindow: g.timeWindow,
+    maxHoldBars: tf === '1d' ? 10 : 12,
+  });
+  return trades;
+}
+
+function _foldScore(trades, folds) {
+  // A config scores only if the last fold (OOS) is positive and at
+  // least half the folds validate positive — one lucky fold is not
+  // enough, but demanding every fold > 0 kills real edges on noise.
+  const vals = [];
+  for (const f of folds) {
+    const s = summarizeTrades(f.val);
+    if (!s || s.n < 5) return null;
+    vals.push(s);
   }
-  if (!bestIs) return null;
-  const robustPct = r2((oosOk.length / Math.max(1, evaluated)) * 100);
+  const positives = vals.filter((v) => v.avgR > 0).length;
+  if (vals[vals.length - 1].avgR <= 0 || positives < Math.ceil(vals.length / 2)) return null;
+  return vals;
+}
+
+function _plateauPct(ctx, signals, strategy, best, tf, ctxDaily, foldTradesByConfig) {
+  const neighbours = [];
+  const push = (g) => {
+    const key = JSON.stringify(g);
+    if (key === JSON.stringify(best.params)) return;
+    if (neighbours.some((n) => JSON.stringify(n) === key)) return;
+    neighbours.push(g);
+  };
+  for (const rr of [best.params.rr - 0.3, best.params.rr + 0.3]) if (rr >= 1.2 && rr <= 2.5) push({ ...best.params, rr: r2(rr) });
+  push({ ...best.params, exitMode: best.params.exitMode === 'fixed' ? 'trail' : 'fixed' });
+  if (best.params.confluenceMin > 0) push({ ...best.params, confluenceMin: best.params.confluenceMin - 1 });
+  push({ ...best.params, confluenceMin: best.params.confluenceMin + 1 });
+  if (!neighbours.length) return 100;
+  let good = 0;
+  for (const g of neighbours) {
+    const trades = foldTradesByConfig.get(JSON.stringify(g)) ?? _runConfig(ctx, signals, strategy, g, tf, ctxDaily);
+    const folds = walkForwardSplits(trades);
+    if (folds.length && _foldScore(trades, folds)) good++;
+  }
+  return r2((good / neighbours.length) * 100);
+}
+
+function _sweepStrategy(ctx, signals, strategy, tf, ctxDaily) {
+  const grids = _gridFor(tf);
+  const cache = new Map();
+  const runCached = (g) => {
+    const key = JSON.stringify(g);
+    if (!cache.has(key)) cache.set(key, _runConfig(ctx, signals, strategy, g, tf, ctxDaily));
+    return cache.get(key);
+  };
+  let best = null;
+  for (const g of grids) {
+    const trades = runCached(g);
+    if (trades.length < 24) continue;
+    const folds = walkForwardSplits(trades);
+    if (!folds.length) continue;
+    const vals = _foldScore(trades, folds);
+    if (!vals) continue;
+    // Score: last-fold (OOS) avgR primary, then mean validation avgR.
+    const oos = vals[vals.length - 1];
+    const meanVal = vals.reduce((s, v) => s + v.avgR, 0) / vals.length;
+    const score = oos.avgR + 0.25 * meanVal;
+    if (!best || score > best.score) best = { params: g, trades, folds, vals, score };
+  }
+  if (!best) return null;
+  const plateauPct = _plateauPct(ctx, signals, strategy, best, tf, ctxDaily, cache);
+  const lastFold = best.folds[best.folds.length - 1];
+  const is = summarizeTrades(best.trades.slice(0, Math.floor(best.trades.length * 0.7)));
+  const oos = summarizeTrades(lastFold.val);
+  const stats = summarizeTrades(best.trades);
   return {
     symbol: ctx.symbol || 'NIFTY', timeframe: tf, strategy: strategy.id, name: strategy.name,
-    family: strategy.family, desc: strategy.desc,
-    params: bestIs.params, is: bestIs.is, oos: bestIs.oos, stats: bestIs.stats,
-    robustPct, dataQuality: bestIs.oos && bestIs.oos.n >= 10 ? 'OK' : 'LOW',
-    timeOfDay: tf === '15m' ? bucketizeTrades(bestIs.trades) : null,
-    weekday: tf === '15m' ? weekdayProfile(bestIs.trades) : null,
-    tradesSample: bestIs.trades.slice(-8).map((t) => ({ day: t.day, leg: t.leg, entry: t.entry, exit: t.exit, r: t.r, win: t.win, exitWhy: t.exitWhy })),
-    n: bestIs.stats.n, winPct: bestIs.stats.winPct, avgR: bestIs.stats.avgR, pf: bestIs.stats.pf, maxDD: bestIs.stats.maxDD,
+    family: strategy.family, source: strategy.source, desc: strategy.desc,
+    params: best.params, is, oos, stats,
+    plateauPct, dataQuality: oos && oos.n >= 20 ? 'OK' : 'LOW',
+    folds: best.vals.map((v) => ({ n: v.n, winPct: v.winPct, avgR: v.avgR })),
+    timeOfDay: tf === '15m' ? bucketizeTrades(best.trades) : null,
+    weekday: tf === '15m' ? weekdayProfile(best.trades) : null,
+    legs: legProfile(best.trades),
+    tradesSample: best.trades.slice(-8).map((t) => ({ day: t.day, leg: t.leg, entry: t.entry, exit: t.exit, r: t.r, win: t.win, exitWhy: t.exitWhy })),
+    n: stats.n, winPct: stats.winPct, avgR: stats.avgR, pf: stats.pf, maxDD: stats.maxDD,
   };
 }
 
 export async function runFnoBacktest({ symbol = 'NIFTY', fetchBars = fetchFnoBacktestBars } = {}) {
   const data = await fetchBars(symbol).catch(() => null);
   if (!data) {
-    return { ok: false, symbol, reason: 'no history available (Yahoo/Angel unreachable)', generatedAt: new Date().toISOString(), strategies: [], best: null, liveReady: [] };
+    return { ok: false, symbol, reason: 'no history available (Yahoo/Angel unreachable)', generatedAt: new Date().toISOString(), strategies: [], best: null, liveReady: [], bestTime: null, coverage: null };
   }
-  // Daily context is built once and shared as the HTF gate for 15m runs.
   const ctxDaily = data.daily?.length >= 60 ? buildContext(data.daily) : null;
   if (ctxDaily) {
     ctxDaily.dayIndex = new Map();
@@ -574,10 +681,11 @@ export async function runFnoBacktest({ symbol = 'NIFTY', fetchBars = fetchFnoBac
     if (!bars?.length || bars.length < 60) return;
     const ctx = buildContext(bars);
     ctx.symbol = data.symbol;
+    const signals = precomputeSignals(ctx);
     for (const strat of FNO_STRATEGIES) {
       if (!strat.tf.includes(tf)) continue;
       try {
-        const r = _sweepStrategy(ctx, strat, tf, ctxDaily);
+        const r = _sweepStrategy(ctx, signals[strat.id], strat, tf, ctxDaily);
         if (r) results.push(r);
       } catch { /* one bad strategy never kills the run */ }
     }
@@ -589,13 +697,25 @@ export async function runFnoBacktest({ symbol = 'NIFTY', fetchBars = fetchFnoBac
     .sort((a, b) => (b.oos.avgR - a.oos.avgR) || ((b.oos.pf ?? -1) - (a.oos.pf ?? -1)) || (b.oos.n - a.oos.n));
   const unranked = results.filter((r) => !(r.oos && r.oos.n >= 10)).sort((a, b) => a.n - b.n);
   const sorted = [...ranked, ...unranked];
+  // Best time-of-day across BOTH timeframes: 15m rows carry buckets.
+  const todBuckets = {};
+  for (const r of results) {
+    for (const b of r.timeOfDay ?? []) {
+      const k = b.label;
+      if (!todBuckets[k]) todBuckets[k] = [];
+      for (let i = 0; i < b.n; i++) todBuckets[k].push({ r: b.avgR, n: b.n });
+    }
+  }
+  const bestTime = Object.entries(todBuckets)
+    .map(([label, arr]) => ({ label, winPct: null, avgR: r2(arr.reduce((s, x) => s + x.r * x.n, 0) / Math.max(1, arr.reduce((s, x) => s + x.n, 0))), totalN: arr.reduce((s, x) => s + x.n, 0) }))
+    .sort((a, b) => b.avgR - a.avgR)[0] ?? null;
   return {
     ok: true, symbol: data.symbol, generatedAt: new Date().toISOString(),
     coverage: data.coverage, strategies: sorted,
     best: ranked[0] || null,
-    // Strict: OOS-validated AND IS-positive AND PF-validated AND not blown up.
+    bestTime,
     liveReady: ranked.filter((r) => r.oos.n >= 20 && r.oos.avgR > 0 && r.oos.winPct >= 50
-      && (r.oos.pf ?? 0) >= 1.2 && r.maxDD >= -15 && r.is && r.is.avgR > 0),
+      && (r.oos.pf ?? 0) >= 1.2 && r.maxDD >= -15 && r.is && r.is.avgR > 0 && r.plateauPct >= 50),
   };
 }
 

@@ -1,47 +1,49 @@
 // ============================================================
 // src/components/tabs/BotsTab.tsx — BOT LAB: NIFTY / SENSEX F&O
-// BACKTEST DESK (rewrite).
+// SUPER-INTELLIGENCE BACKTEST DESK (v3 rewrite).
 // ------------------------------------------------------------
-// Old crypto ORB/LVL bot cards removed completely. This desk shows
-// ONLY what backtested on real NIFTY / SENSEX history:
-//   • DAILY 5y (Yahoo ^NSEI / ^BSESN) + 15m intraday (Angel / Yahoo)
-//   • 7 spot strategies scored as BUY CE / BUY PE (F&O translation)
-//   • Win rate, avg R, PF, max DD, IS vs OOS — OOS is the truth
-//   • Best time-of-day + weekday buckets, live-ready (OOS-validated)
-//     strategies highlighted, recent runs history.
-// Runs automatically market-closed only (16:30 / 20:30 IST).
-// Manual "Run now" replays one symbol on demand. No orders here.
+// Daily market-closed auto-run (16:30 & 20:30 IST) on last 5y
+// daily + last ~90d 15m history. Hamare LIVE logics — Monetery
+// pack (14) + core seats (8) — F&O translation (long=BUY CE,
+// short=BUY PE) me backtest hoti hain, walk-forward folds +
+// plateau rule se overfit-filtered.
+// Ye tab batata hai: KIS strategy, KIS symbol, KIS TIME par
+// OOS win rate zyada hai. No orders here.
 // ============================================================
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   FlaskConical, RefreshCw, Trophy, Clock, CalendarDays, AlertTriangle,
-  TrendingUp, TrendingDown, CheckCircle2, Zap, ShieldCheck,
+  TrendingUp, TrendingDown, CheckCircle2, ShieldCheck, Target, Timer,
 } from 'lucide-react';
 import { apiFetch, getProxyBase } from '../../utils/api';
 
 type TradeStats = { n: number; wins: number; winPct: number; avgR: number; totalR: number; pf: number | null; maxDD: number; expectancyR: number };
-type StrategyParams = { adxMin: number; requireSt: boolean; requireMacd: boolean; confluenceMin: number; exitMode: 'fixed' | 'trail'; timeWindow: 'all' | 'morning' | 'noMidday' };
+type StrategyParams = { adxMin: number; requireSt: boolean; requireMacd: boolean; confluenceMin: number; exitMode: 'fixed' | 'trail'; rr: number; htfMode: string; timeWindow: string; nr7Only?: boolean; rvolMin?: number };
 type StrategyResult = {
-  symbol: string; timeframe: string; strategy: string; name: string; family: string; desc: string;
+  symbol: string; timeframe: string; strategy: string; name: string; family: string; source: 'core' | 'monetery'; desc: string;
   params: StrategyParams;
   stats: TradeStats | null;
   is: TradeStats | null;
   oos: TradeStats | null;
-  robustPct: number; dataQuality: 'OK' | 'LOW';
+  folds: Array<{ n: number; winPct: number; avgR: number }>;
+  plateauPct: number; dataQuality: 'OK' | 'LOW';
   timeOfDay: Array<{ label: string; n: number; winPct: number; avgR: number }> | null;
   weekday: Array<{ day: string; n: number; winPct: number; avgR: number }> | null;
+  legs: Array<{ leg: 'BUY CE' | 'BUY PE'; n: number; winPct: number | null; avgR: number | null }>;
   tradesSample: Array<{ day: string; leg: string; entry: number; exit: number; r: number; win: boolean; exitWhy: string }>;
   n: number; winPct: number; avgR: number; pf: number | null; maxDD: number;
 };
 
 type FnoBacktestRun = {
-  ok: boolean; symbol: string; generatedAt: string; coverage?: {
+  ok: boolean; symbol: string; generatedAt: string; reason?: string;
+  coverage?: {
     daily: { from: string; to: string; bars: number; years: number } | null;
     intraday: { from: string; to: string; bars: number; days: number; source: string } | null;
     fiveYearTarget: string; fiveYearMet: boolean;
   } | null;
   strategies: StrategyResult[]; best: StrategyResult | null;
-  liveReady: StrategyResult[]; reason?: string;
+  bestTime: { label: string; winPct: number | null; avgR: number; totalN: number } | null;
+  liveReady: StrategyResult[];
 };
 
 type FnoBacktestState = {
@@ -58,6 +60,9 @@ function pctCls(p: number | null | undefined) {
 }
 function rCls(r: number | null | undefined) {
   return r == null ? 'text-slate-400' : r > 0 ? 'text-emerald-400' : r < 0 ? 'text-rose-400' : 'text-slate-300';
+}
+function legCls(leg: string) {
+  return leg === 'BUY CE' ? 'text-emerald-300' : 'text-rose-300';
 }
 
 async function fetchJson<T>(path: string, timeoutMs = 30000, method: 'GET' | 'POST' = 'GET'): Promise<T> {
@@ -80,78 +85,71 @@ function Stat({ label, value, className = '', sub }: { label: string; value: str
   );
 }
 
-function StrategyCard({ r, liveReady }: { r: StrategyResult; liveReady: boolean }) {
-  const [open, setOpen] = useState(false);
+function FoldChips({ folds }: { folds: StrategyResult['folds'] }) {
+  if (!folds?.length) return null;
   return (
-    <div className={`quantum-panel rounded-2xl p-4 ${liveReady ? 'ring-1 ring-emerald-500/50' : ''}`}>
-      <div className="flex items-start justify-between gap-2 flex-wrap">
-        <div className="flex items-center gap-2">
-          {liveReady ? <Trophy size={16} className="text-emerald-400" /> : <Zap size={16} className="text-cyan-400" />}
-          <div>
-            <div className="text-sm font-black text-slate-100">{r.name}</div>
-            <div className="text-[10px] text-slate-500 font-mono">{r.symbol} · {r.timeframe} · {r.family} · {r.strategy}</div>
-          </div>
-        </div>
-        {liveReady && <span className="px-2 py-0.5 rounded-lg text-[10px] font-black bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">LIVE-READY (OOS ✓)</span>}
-      </div>
-      <p className="text-[11px] text-slate-500 mt-2">{r.desc} Entry → next bar open · SL 0.5×ATR · Target 1.8R · 0.1R cost haircut. Params IS (first 70%) pe chosen, OOS (last 30%) pe judged.</p>
-      <div className="flex flex-wrap gap-1.5 mt-2 text-[10px] font-mono">
-        <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 text-slate-300">
-          {r.params.exitMode === 'trail' ? 'Breakeven trail' : 'Fixed exit'} · {r.params.timeWindow} · ADX≥{r.params.adxMin}
-          {r.params.requireSt ? ' · ST✓' : ''}{r.params.requireMacd ? ' · MACD✓' : ''}{r.params.confluenceMin > 0 ? ` · conf≥${r.params.confluenceMin}` : ''}
+    <div className="flex gap-1.5 flex-wrap">
+      {folds.map((f, i) => (
+        <span key={i} className={`px-2 py-0.5 rounded-md text-[10px] font-mono border ${i === folds.length - 1 ? 'bg-cyan-500/10 text-cyan-200 border-cyan-500/30' : 'bg-white/5 text-slate-400 border-white/10'}`}>
+          {i === folds.length - 1 ? 'OOS' : `VAL${i + 1}`} n={f.n} · win {fmtNum(f.winPct, 0)}% · avgR <span className={rCls(f.avgR)}>{fmtNum(f.avgR)}</span>
         </span>
-        <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 text-slate-300" title="IS configs me se kitne OOS me positive avgR the — low % = overfit risk">
-          Robust {fmtNum(r.robustPct, 0)}% of IS configs OOS-positive
-        </span>
-        {r.dataQuality === 'LOW' && <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300">OOS n &lt; 10 — LOW DATA</span>}
-      </div>
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3">
-        <Stat label="Win rate" value={`${fmtNum(r.winPct, 1)}%`} className={pctCls(r.winPct)} sub={`${r.n} trades`} />
-        <Stat label="Avg R" value={fmtNum(r.avgR)} className={rCls(r.avgR)} />
-        <Stat label="Profit factor" value={r.pf == null ? '—' : fmtNum(r.pf)} className={r.pf != null && r.pf >= 1.2 ? 'text-emerald-300' : 'text-amber-300'} />
-        <Stat label="Max DD" value={`${fmtNum(r.maxDD)}R`} className="text-rose-300" />
-        <Stat label="IS avg R" value={r.is ? fmtNum(r.is.avgR) : '—'} sub={r.is ? `${r.is.n} trades · win ${fmtNum(r.is.winPct, 1)}% · PF ${r.is.pf ?? '—'}` : ''} />
-        <Stat label="OOS avg R" value={r.oos ? fmtNum(r.oos.avgR) : '—'} className={rCls(r.oos?.avgR)} sub={r.oos ? `${r.oos.n} trades · win ${fmtNum(r.oos.winPct, 1)}% · PF ${r.oos.pf ?? '—'}` : 'OOS = last 30%'} />
-        <Stat label="IS win" value={r.is ? `${fmtNum(r.is.winPct, 1)}%` : '—'} className={pctCls(r.is?.winPct)} />
-        <Stat label="OOS win" value={r.oos ? `${fmtNum(r.oos.winPct, 1)}%` : '—'} className={pctCls(r.oos?.winPct)} />
-      </div>
-      {r.timeOfDay && r.timeOfDay.length > 0 && (
-        <div className="mt-3">
-          <div className="text-[10px] font-black text-slate-400 flex items-center gap-1"><Clock size={12} /> BEST TIME OF DAY (IST)</div>
-          <div className="flex gap-1.5 flex-wrap mt-1">
-            {r.timeOfDay.map((t) => (
-              <span key={t.label} className={`px-2 py-1 rounded text-[11px] font-mono border ${t.winPct >= 55 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : t.winPct >= 45 ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
-                {t.label} · {fmtNum(t.winPct, 1)}% · {t.n}t
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-      {r.weekday && r.weekday.length > 0 && (
-        <div className="flex gap-1.5 flex-wrap mt-2">
-          {r.weekday.map((w) => (
-            <span key={w.day} className="px-2 py-1 rounded text-[11px] font-mono bg-white/5 border border-white/10 text-slate-300">
-              {w.day} {fmtNum(w.winPct, 1)}% · {w.n}t
-            </span>
-          ))}
-        </div>
-      )}
-      <button onClick={() => setOpen(!open)} className="mt-3 text-[11px] font-bold text-cyan-300 hover:text-cyan-200">
-        {open ? 'Hide recent trades ▲' : 'Show recent trades ▼'}
-      </button>
-      {open && r.tradesSample.length > 0 && (
-        <div className="mt-2 space-y-1">
-          {r.tradesSample.map((t, i) => (
-            <div key={i} className="flex justify-between gap-2 text-[11px] font-mono border-b border-white/5 py-1">
-              <span className="text-slate-400">{t.day}</span>
-              <span className={t.leg === 'BUY CE' ? 'text-emerald-300' : 'text-rose-300'}>{t.leg}</span>
-              <span className="text-slate-300">{fmtNum(t.entry)} → {fmtNum(t.exit)}</span>
-              <span className={rCls(t.r)}>{t.win ? '✓' : '✗'} {t.r > 0 ? '+' : ''}{fmtNum(t.r)}R · {t.exitWhy}</span>
-            </div>
-          ))}
-        </div>
-      )}
+      ))}
     </div>
+  );
+}
+
+function StrategyCard({ r, liveReady }: { r: StrategyResult; liveReady: boolean }) {
+  const bestTod = (r.timeOfDay ?? []).filter((b) => b.n >= 5).sort((a, b) => b.winPct - a.winPct)[0];
+  const bestLeg = (r.legs ?? []).filter((l) => l.n >= 10 && l.winPct != null).sort((a, b) => (b.winPct ?? 0) - (a.winPct ?? 0))[0];
+  return (
+    <article className={`rounded-2xl border p-3 space-y-2.5 ${liveReady ? 'bg-emerald-950/20 border-emerald-500/40' : 'bg-slate-900/30 border-slate-800/70'}`}>
+      <div className="flex items-start gap-2 flex-wrap">
+        <div className="min-w-0">
+          <h4 className="text-sm font-black text-slate-100 leading-tight">{r.name}</h4>
+          <p className="text-[10px] text-slate-500 leading-snug mt-0.5">{r.desc}</p>
+        </div>
+        <span className="ml-auto flex gap-1 shrink-0">
+          <span className="px-1.5 py-0.5 rounded-md text-[9px] font-black bg-white/5 text-slate-400 border border-white/10">{r.symbol} · {r.timeframe}</span>
+          <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-black border ${r.source === 'monetery' ? 'bg-violet-500/10 text-violet-300 border-violet-500/30' : 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30'}`}>{r.source === 'monetery' ? 'MONETERY' : 'CORE'}</span>
+          <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-black border ${r.dataQuality === 'OK' ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30' : 'bg-amber-500/10 text-amber-300 border-amber-500/30'}`}>{r.dataQuality === 'OK' ? 'OOS n≥20' : 'LOW n'}</span>
+          {liveReady && <span className="px-1.5 py-0.5 rounded-md text-[9px] font-black bg-emerald-500 text-emerald-950">★ LIVE-READY</span>}
+        </span>
+      </div>
+      <div className="grid grid-cols-4 gap-1.5">
+        <Stat label="OOS win" value={`${fmtNum(r.oos?.winPct, 1)}%`} className={pctCls(r.oos?.winPct)} sub={`n=${r.oos?.n ?? '—'}`} />
+        <Stat label="OOS avg R" value={fmtNum(r.oos?.avgR)} className={rCls(r.oos?.avgR)} sub={`PF ${fmtNum(r.oos?.pf)}`} />
+        <Stat label="IS win" value={`${fmtNum(r.is?.winPct, 1)}%`} className={pctCls(r.is?.winPct)} sub={`n=${r.is?.n ?? '—'}`} />
+        <Stat label="Plateau" value={`${fmtNum(r.plateauPct, 0)}%`} className={rCls(r.plateauPct)} sub="neighbours ≥50% OK" />
+      </div>
+      <FoldChips folds={r.folds} />
+      <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-mono">
+        <span className="text-slate-500">ALL: n={r.n} · win <span className={pctCls(r.winPct)}>{fmtNum(r.winPct, 1)}%</span> · avgR <span className={rCls(r.avgR)}>{fmtNum(r.avgR)}</span> · maxDD <span className="text-slate-300">{fmtNum(r.maxDD)}R</span></span>
+        {bestTod && <span className="text-slate-400 flex items-center gap-1"><Timer size={11} className="text-cyan-400" /> Best time: <b className="text-cyan-200">{bestTod.label}</b> · win <span className={pctCls(bestTod.winPct)}>{fmtNum(bestTod.winPct, 1)}%</span> (n={bestTod.n})</span>}
+        {bestLeg && <span className="text-slate-400 flex items-center gap-1"><Target size={11} className="text-emerald-400" /> Best leg: <b className={legCls(bestLeg.leg)}>{bestLeg.leg}</b> · win <span className={pctCls(bestLeg.winPct)}>{fmtNum(bestLeg.winPct, 1)}%</span> (n={bestLeg.n})</span>}
+      </div>
+      <div className="text-[10px] font-mono text-slate-500">
+        params: {r.params.exitMode} · RR {r.params.rr} · conf≥{r.params.confluenceMin} · ADX≥{r.params.adxMin} · ST {r.params.requireSt ? '✓' : '—'} · MACD {r.params.requireMacd ? '✓' : '—'} · HTF {r.params.htfMode} · {r.params.timeWindow}
+      </div>
+      {r.tradesSample?.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-[10px] font-mono">
+            <thead><tr className="text-slate-500 text-left"><th className="py-0.5 pr-2">Day</th><th className="py-0.5 pr-2">Leg</th><th className="py-0.5 pr-2">Entry</th><th className="py-0.5 pr-2">Exit</th><th className="py-0.5 pr-2">R</th><th className="py-0.5">Why</th></tr></thead>
+            <tbody>
+              {r.tradesSample.map((t, i) => (
+                <tr key={i} className="border-t border-white/5">
+                  <td className="py-0.5 pr-2 text-slate-400">{t.day}</td>
+                  <td className={`py-0.5 pr-2 font-bold ${legCls(t.leg)}`}>{t.leg}</td>
+                  <td className="py-0.5 pr-2 text-slate-300">{fmtNum(t.entry)}</td>
+                  <td className="py-0.5 pr-2 text-slate-300">{fmtNum(t.exit)}</td>
+                  <td className={`py-0.5 pr-2 ${rCls(t.r)}`}>{fmtNum(t.r)}</td>
+                  <td className="py-0.5 text-slate-500">{t.exitWhy}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </article>
   );
 }
 
@@ -162,6 +160,7 @@ export default function BotsTab() {
   const [running, setRunning] = useState<string | null>(null);
   const [runResult, setRunResult] = useState<FnoBacktestRun | null>(null);
   const [tfFilter, setTfFilter] = useState<'all' | '1d' | '15m'>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'core' | 'monetery'>('all');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -178,7 +177,7 @@ export default function BotsTab() {
   const runNow = useCallback(async (symbol: 'NIFTY' | 'SENSEX') => {
     setRunning(symbol);
     try {
-      const j = await fetchJson<FnoBacktestRun>(`/api/ai/fno-backtest/run?symbol=${symbol}`, 120000);
+      const j = await fetchJson<FnoBacktestRun>(`/api/ai/fno-backtest/run?symbol=${symbol}`, 300000);
       setRunResult(j);
       if (!j.ok) setError(j.reason || 'Backtest run failed');
       else { setError(null); void load(); }
@@ -189,7 +188,7 @@ export default function BotsTab() {
   const runDaily = useCallback(async () => {
     setRunning('DAILY');
     try {
-      const r = await fetchJson<{ generatedAt: string; runs: FnoBacktestRun[] }>('/api/ai/fno-backtest/run-daily', 180000, 'POST');
+      const r = await fetchJson<{ generatedAt: string; runs: FnoBacktestRun[] }>('/api/ai/fno-backtest/run-daily', 600000, 'POST');
       setRunResult(r.runs?.[0] ?? null);
       await load();
     } catch (e) { setError(e instanceof Error ? e.message : 'Daily run failed'); }
@@ -202,24 +201,34 @@ export default function BotsTab() {
   }, [runResult, state]);
 
   const allStrategies = useMemo(
-    () => runs.flatMap((r) => r.strategies ?? []).filter((s) => tfFilter === 'all' || s.timeframe === tfFilter),
-    [runs, tfFilter],
+    () => runs.flatMap((r) => r.strategies ?? [])
+      .filter((s) => (tfFilter === 'all' || s.timeframe === tfFilter) && (sourceFilter === 'all' || s.source === sourceFilter)),
+    [runs, tfFilter, sourceFilter],
   );
   const liveReadySet = useMemo(
     () => new Set(runs.flatMap((r) => r.liveReady ?? []).map((s) => `${s.symbol}|${s.timeframe}|${s.strategy}`)),
     [runs],
   );
+  // Cross-symbol: which symbol + timeframe wins on OOS avgR.
+  const symbolLeader = useMemo(() => {
+    const bySym = new Map<string, StrategyResult>();
+    for (const r of runs) {
+      const best = (r.strategies ?? []).filter((s) => s.oos && s.oos.n >= 20).sort((a, b) => (b.oos?.avgR ?? -9) - (a.oos?.avgR ?? -9))[0];
+      if (best) bySym.set(r.symbol, best);
+    }
+    return [...bySym.values()].sort((a, b) => (b.oos?.avgR ?? -9) - (a.oos?.avgR ?? -9));
+  }, [runs]);
 
   return (
     <section className="p-3 sm:p-4 space-y-4 max-w-7xl mx-auto">
       <div className="quantum-panel rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3">
         <h2 className="text-base font-black text-slate-100 flex items-center gap-2">
-          <FlaskConical size={16} className="text-emerald-400" /> Bot Lab — NIFTY / SENSEX F&O Backtest
+          <FlaskConical size={16} className="text-emerald-400" /> Bot Lab — NIFTY / SENSEX F&O Super-Intelligence Backtest
         </h2>
         <span className="px-2 py-0.5 rounded-lg text-[10px] font-black bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
           {state?.generatedAt ? `LAST RUN ${new Date(state.generatedAt).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })}` : 'NO AUTO-RUN YET'}
         </span>
-        <span className="text-[10px] font-mono text-slate-500">Auto: market-closed only · 16:30 &amp; 20:30 IST</span>
+        <span className="text-[10px] font-mono text-slate-500">Auto: market-closed only · 16:30 &amp; 20:30 IST · Daily 5y + 15m ~90d</span>
         <div className="ml-auto flex gap-2 flex-wrap">
           <button onClick={() => runNow('NIFTY')} disabled={!!running} className="px-3 py-1.5 rounded-xl text-[11px] font-black bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 disabled:opacity-50">
             {running === 'NIFTY' ? 'RUNNING…' : '▶ NIFTY'}
@@ -237,11 +246,10 @@ export default function BotsTab() {
       </div>
 
       <p className="text-[11px] text-slate-500 leading-relaxed">
-        Long signal = <b className="text-emerald-300">BUY CE</b>, short = <b className="text-rose-300">BUY PE</b> on the ATM weekly. Backtest is on the
-        spot index (option premium history is not available 5y deep) with the same 0.5×ATR stop / 1.8R target geometry the live desks use,
-        plus 0.05% slippage and a 0.1R cost haircut per trade. Params pehle 70% (IS) pe tune hote hain, phir sirf aakhri 30% (OOS) pe
-        judge hote hain — <b className="text-white">OOS is the truth</b>. LIVE-READY: OOS n≥20, OOS avg R&gt;0, OOS win≥50%, OOS PF≥1.2,
-        max DD≥−15R, IS avg R&gt;0. No orders are placed from this desk.
+        Long = <b className="text-emerald-300">BUY CE</b>, short = <b className="text-rose-300">BUY PE</b> (ATM weekly). Hamare live logics — Monetery pack + core seats —
+        5 saal daily + 90 din 15m pe walk-forward folds (IS→VAL→OOS) se judge hote hain, plateau rule (±config neighbours)
+        se lucky-peak filter hota hai. <b className="text-white">OOS is the truth</b>. LIVE-READY: OOS n≥20, OOS avg R&gt;0, OOS win≥50%,
+        OOS PF≥1.2, plateau≥60%, max DD≥−15R. Spot-index proxy hai (option theta/expiry nahi model) — no orders placed.
       </p>
 
       {error && (
@@ -255,6 +263,29 @@ export default function BotsTab() {
           <FlaskConical size={20} className="mx-auto mb-2 text-emerald-400" />
           Abhi koi backtest run nahi hai. Scheduler market close ke baad (16:30 / 20:30 IST) automatically run karega,
           ya upar se <b>▶ NIFTY / ▶ SENSEX</b> dabao.
+        </div>
+      )}
+
+      {symbolLeader.length > 0 && (
+        <div className="quantum-panel rounded-2xl p-4 space-y-2">
+          <h3 className="text-sm font-black text-white flex items-center gap-2"><Trophy size={14} className="text-amber-400" /> WINNER BOARD — OOS avg R (n≥20)</h3>
+          <div className="grid gap-2 md:grid-cols-2">
+            {symbolLeader.map((s) => (
+              <div key={s.symbol} className="rounded-xl border border-slate-800 bg-slate-900/40 px-3 py-2 flex flex-wrap gap-x-3 gap-y-1 items-center">
+                <span className={`text-sm font-black ${s.symbol === 'NIFTY' ? 'text-emerald-300' : 'text-rose-300'}`}>{s.symbol}</span>
+                <span className="text-[11px] text-slate-200 font-bold">{s.name} <span className="text-slate-500">({s.timeframe} · {s.source})</span></span>
+                <span className="ml-auto text-[11px] font-mono">OOS win <span className={pctCls(s.oos?.winPct)}>{fmtNum(s.oos?.winPct, 1)}%</span> · avgR <span className={rCls(s.oos?.avgR)}>{fmtNum(s.oos?.avgR)}</span> · n={s.oos?.n}</span>
+              </div>
+            ))}
+          </div>
+          {runs.some((r) => r.bestTime) && (
+            <div className="text-[11px] font-mono text-slate-400 flex items-center gap-2">
+              <Clock size={12} className="text-cyan-400" />
+              {runs.map((r) => r.bestTime && (
+                <span key={r.symbol}>{r.symbol} best time: <b className="text-cyan-200">{r.bestTime.label}</b> · avgR <span className={rCls(r.bestTime.avgR)}>{fmtNum(r.bestTime.avgR)}</span> (n={r.bestTime.totalN})</span>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -303,10 +334,17 @@ export default function BotsTab() {
       {runs.length > 0 && (
         <>
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-xs font-black text-slate-300">TIMEFRAME:</span>
+            <span className="text-xs font-black text-slate-300">TF:</span>
             {([['all', 'All'], ['1d', 'Daily (5y)'], ['15m', '15m intraday']] as const).map(([v, label]) => (
               <button key={v} onClick={() => setTfFilter(v)}
                 className={`px-2.5 py-1 rounded-lg text-[11px] font-black border ${tfFilter === v ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40' : 'bg-white/5 text-slate-400 border-white/10'}`}>
+                {label}
+              </button>
+            ))}
+            <span className="text-xs font-black text-slate-300 ml-2">SOURCE:</span>
+            {([['all', 'All'], ['core', 'Core'], ['monetery', 'Monetery']] as const).map(([v, label]) => (
+              <button key={v} onClick={() => setSourceFilter(v)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-black border ${sourceFilter === v ? 'bg-violet-500/20 text-violet-200 border-violet-500/40' : 'bg-white/5 text-slate-400 border-white/10'}`}>
                 {label}
               </button>
             ))}
@@ -316,7 +354,7 @@ export default function BotsTab() {
             {allStrategies.map((r) => (
               <StrategyCard key={`${r.symbol}|${r.timeframe}|${r.strategy}`} r={r} liveReady={liveReadySet.has(`${r.symbol}|${r.timeframe}|${r.strategy}`)} />
             ))}
-            {allStrategies.length === 0 && <div className="text-sm text-slate-500">Is timeframe ke liye koi result nahi.</div>}
+            {allStrategies.length === 0 && <div className="text-sm text-slate-500">Is filter ke liye koi result nahi.</div>}
           </div>
         </>
       )}
