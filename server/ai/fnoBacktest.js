@@ -27,7 +27,7 @@
 // history (90d) else Yahoo intraday (~60d). Coverage reported.
 // Runs market-closed only: scheduler 16:30 / 20:30 IST.
 // ============================================================
-import { emaSeries, supertrendDirections, bollinger } from './lib/indicators.js';
+import { emaSeries, supertrendDirections } from './lib/indicators.js';
 import { fetchYahooCandles, fetchYahooIntradayCandles } from './signals.js';
 import { isNseOpen } from './data.js';
 import { isNseMarketOpen } from '../intraday/time.js';
@@ -71,7 +71,7 @@ function _chunkedAngelHistory({ fromMs, toMs }) {
   return chunks;
 }
 
-export async function fetchAngelIndexHistory({ underlying, tfMin = 15, days = 90 } = {}) {
+export async function fetchAngelIndexHistory({ underlying, tfMin = 15, days = 180 } = {}) {
   if (!angelFeedEnabled() || angelHistoricalThrottled()) return null;
   const info = ANGEL_INDEX_TOKENS[String(underlying || '').toUpperCase()];
   if (!info) return null;
@@ -80,6 +80,9 @@ export async function fetchAngelIndexHistory({ underlying, tfMin = 15, days = 90
   const fromMs = now - days * 86_400_000;
   const fmt = (ms) => { const p = _istParts(ms); return `${p.y}-${String(p.mo).padStart(2, '0')}-${String(p.d).padStart(2, '0')} ${String(p.h).padStart(2, '0')}:${String(p.mi).padStart(2, '0')}:00`; };
   const all = [];
+  // Chunk-tolerant: a failed chunk (Angel 403 quota on one 30d
+  // slice) no longer discards the other months — keep what
+  // succeeded, report honest coverage. Only total failure is null.
   for (const [a, b] of _chunkedAngelHistory({ fromMs, toMs: now })) {
     let raw;
     try {
@@ -87,8 +90,8 @@ export async function fetchAngelIndexHistory({ underlying, tfMin = 15, days = 90
         method: 'POST',
         body: { exchange: info.exch, symboltoken: info.token, interval, fromdate: fmt(a), todate: fmt(b) },
       });
-    } catch { return null; }
-    if (!Array.isArray(raw)) return null;
+    } catch { continue; }
+    if (!Array.isArray(raw)) continue;
     for (const row of raw) {
       if (!Array.isArray(row) || row.length < 5) continue;
       const tMs = Date.parse(String(row[0]).replace(' ', 'T'));
@@ -105,7 +108,7 @@ export async function fetchFnoBacktestBars(symbol) {
   const u = String(symbol || '').toUpperCase();
   if (!FNO_BACKTEST_SYMBOLS.includes(u)) return null;
   const daily = await fetchYahooCandles(u, '5y', '1d').catch(() => null);
-  const intraday = (await fetchAngelIndexHistory({ underlying: u, tfMin: 15, days: 90 }).catch(() => null))
+  const intraday = (await fetchAngelIndexHistory({ underlying: u, tfMin: 15, days: 180 }).catch(() => null))
     || (await fetchYahooIntradayCandles(u, 'INDIA').catch(() => null));
   const dailyFiltered = Array.isArray(daily) ? daily.filter((b) => b.close > 0) : null;
   const intradayFiltered = Array.isArray(intraday) ? intraday.filter((b) => b.close > 0) : null;
@@ -243,15 +246,34 @@ export function buildContext(bars) {
   const bbLower = new Array(bars.length).fill(null);
   const bbWidthPct = new Array(bars.length).fill(null);
   const bbWidthPctile = new Array(bars.length).fill(null);
-  for (let i = 19; i < bars.length; i++) {
-    const b = bollinger(closes.slice(0, i + 1), 20, 2);
-    if (!b) continue;
-    bbUpper[i] = b.upper;
-    bbLower[i] = b.lower;
-    bbWidthPct[i] = b.widthPct;
-    if (i >= 99) {
-      const sorted = [...bbWidthPct.slice(20, i + 1)].sort((a, b2) => a - b2);
-      bbWidthPctile[i] = sorted.filter((w) => w <= b.widthPct).length / sorted.length;
+  // Sliding-window SMA/SD (O(1) per bar) + sorted-insert for the
+  // width percentile — the old per-bar bollinger(closes.slice(...))
+  // + full re-sort was O(n^2 log n) and dominated every sweep.
+  {
+    let sum = 0, sumSq = 0;
+    const hist = []; // sorted bbWidthPct values from i=19 onward
+    for (let i = 0; i < bars.length; i++) {
+      sum += closes[i];
+      sumSq += closes[i] * closes[i];
+      if (i >= 20) { sum -= closes[i - 20]; sumSq -= closes[i - 20] * closes[i - 20]; }
+      if (i < 19) continue;
+      const mean = sum / 20;
+      const sd = Math.sqrt(Math.max(0, sumSq / 20 - mean * mean));
+      const upper = mean + 2 * sd;
+      const lower = mean - 2 * sd;
+      bbUpper[i] = upper;
+      bbLower[i] = lower;
+      const wp = mean > 0 ? ((upper - lower) / mean) * 100 : null;
+      bbWidthPct[i] = wp;
+      if (wp != null) {
+        // binary-search insert into the sorted history
+        let lo = 0, hi = hist.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (hist[mid] <= wp) lo = mid + 1; else hi = mid; }
+        hist.splice(lo, 0, wp);
+        if (hist.length >= 81) { // percentile over the last 80 widths (was i-19 window)
+          bbWidthPctile[i] = lo / hist.length;
+        }
+      }
     }
   }
   const prevDayHi = new Array(bars.length).fill(null);
@@ -434,8 +456,16 @@ export function htfAllows(ctxDaily, dayKey, dir, mode) {
 }
 
 // ---------------- Simulation (signal array + config) ----------------
+// Exits: `fixed` = single target at RR; `trail` = breakeven-trail
+// (stop ratchets to entry at +1R, then trails +0.5R behind peak);
+// `partial` = book 40% at 1R, then trail the runner (stop -> entry
+// at +1R, then trails 0.5R behind peak) — the live ladder shape.
+// Net R is the qty-weighted average of partial + runner exits.
+// Entry: `next-open` (default) or `retest` — wait for a pullback to
+// the signal bar's close ± 0.1×ATR within 2 bars (first touch
+// fills, otherwise skip the trade — no chasing).
 export function simulateFromSignals(ctx, signals, opts = {}) {
-  const { tf = '1d', filters = {}, exitMode = 'fixed', rr = 1.8, maxHoldBars = 20, htfMode = 'off', ctxDaily = null, trailStep = 0.5, timeWindow = 'all' } = opts;
+  const { tf = '1d', filters = {}, exitMode = 'fixed', rr = 1.8, maxHoldBars = 20, htfMode = 'off', ctxDaily = null, trailStep = 0.5, timeWindow = 'all', entryMode = 'next-open' } = opts;
   const { adxMin = 0, requireSt = false, requireMacd = false, confluenceMin = 0, nr7Only = false, rvolMin = 0 } = filters;
   const bars = ctx.bars;
   if (!bars?.length || bars.length < 60 || !signals) return { trades: [], stats: null };
@@ -453,34 +483,60 @@ export function simulateFromSignals(ctx, signals, opts = {}) {
     if (rvolMin > 0 && !(ctx.sess && ctx.sess.rvol[i] != null && ctx.sess.rvol[i] >= rvolMin)) { i++; continue; }
     if (tf === '15m' && !htfAllows(ctxDaily, istKey(bars[i].time), dir, htfMode)) { i++; continue; }
     if (tf === '1d' && htfMode === 'trend200' && !(dir === 1 && ctx.closes[i] > ctx.e50[i] || dir === -1 && ctx.closes[i] < ctx.e50[i])) { i++; continue; }
-    const entryBar = bars[i + 1];
-    const entry = entryBar.open * (dir === 1 ? 1 + SLIPPAGE_PCT : 1 - SLIPPAGE_PCT);
+    // Entry fill: next bar's open, or retest of the signal close
+    // (pullback to signal close ± 0.1×ATR within 2 bars; first touch
+    // fills, otherwise skip — no chasing). Entry can slip by up to
+    // 1 bar, so the exit window shifts with the actual fill bar.
+    let entryIdx = i + 1;
+    let entry = bars[i + 1].open * (dir === 1 ? 1 + SLIPPAGE_PCT : 1 - SLIPPAGE_PCT);
+    if (entryMode === 'retest') {
+      const lvl = bars[i].close;
+      const band = 0.1 * a;
+      let fill = null;
+      for (let k = 1; k <= 2 && i + k < bars.length; k++) {
+        const b = bars[i + k];
+        const touched = dir === 1 ? b.low <= lvl + band : b.high >= lvl - band;
+        if (touched) { fill = { idx: i + k, price: b.open * (dir === 1 ? 1 + SLIPPAGE_PCT : 1 - SLIPPAGE_PCT) }; break; }
+      }
+      if (!fill) { i++; continue; }
+      entryIdx = fill.idx;
+      entry = fill.price;
+    }
     const risk = 0.5 * a;
     const stop0 = entry - dir * risk;
     const target = entry + dir * risk * rr;
-    const window = bars.slice(i + 1, Math.min(bars.length, i + 1 + maxHoldBars));
+    const window = bars.slice(entryIdx, Math.min(bars.length, entryIdx + maxHoldBars));
     let stop = stop0;
     let peakR = 0;
     let exit = null;
+    let partialR = null; // R locked by the 40% partial at +1R
     for (const b of window) {
-      if (exitMode === 'trail') {
-        const curR = (dir === 1 ? b.high - entry : entry - b.low) / risk;
-        if (curR > peakR) peakR = curR;
-        if (peakR >= 1) stop = Math.max(stop, entry + dir * Math.max(0, peakR - 1) * risk * trailStep);
+      const curR = (dir === 1 ? b.high - entry : entry - b.low) / risk;
+      if (curR > peakR) peakR = curR;
+      // Direction-aware ratchet: longs trail UP, shorts trail DOWN.
+      // (Old Math.max-only form never tightened shorts at all.)
+      if ((exitMode === 'trail' || exitMode === 'partial') && peakR >= 1) {
+        const candidate = entry + dir * Math.max(0, peakR - 1) * risk * trailStep;
+        stop = dir === 1 ? Math.max(stop, candidate) : Math.min(stop, candidate);
+      }
+      if (exitMode === 'partial' && partialR == null && peakR >= 1) {
+        partialR = 1 - COST_R;
+        stop = dir === 1 ? Math.max(stop, entry) : Math.min(stop, entry); // breakeven lock after T1
       }
       if (dir === 1 && b.low <= stop) { exit = { price: stop, why: 'SL' }; break; }
       if (dir === -1 && b.high >= stop) { exit = { price: stop, why: 'SL' }; break; }
-      if (dir === 1 && b.high >= target) { exit = { price: target, why: 'T1/T2' }; break; }
-      if (dir === -1 && b.low <= target) { exit = { price: target, why: 'T1/T2' }; break; }
+      if (exitMode !== 'partial' && ((dir === 1 && b.high >= target) || (dir === -1 && b.low <= target))) {
+        exit = { price: target, why: 'T1/T2' }; break;
+      }
     }
     if (!exit) {
       const last = window.at(-1);
       exit = { price: last.close, why: 'TIME' };
     }
-    const grossR = dir === 1 ? (exit.price - entry) / risk : (entry - exit.price) / risk;
-    const r = r2(grossR - COST_R);
+    const runnerR = (dir === 1 ? (exit.price - entry) / risk : (entry - exit.price) / risk) - COST_R;
+    const r = partialR != null ? r2(0.4 * partialR + 0.6 * runnerR) : r2(runnerR);
     trades.push({
-      day: istKey(bars[i].time), entryTime: entryBar.time, mins: istMinutesOfDay(entryBar.time),
+      day: istKey(bars[i].time), entryTime: bars[entryIdx].time, mins: istMinutesOfDay(bars[entryIdx].time),
       dir, leg: dir === 1 ? 'BUY CE' : 'BUY PE',
       entry: r2(entry), exit: r2(exit.price), stop: r2(stop), target: r2(target),
       r, win: r > 0, exitWhy: exit.why,
@@ -557,23 +613,32 @@ export function walkForwardSplits(trades) {
 
 // ---------------- Walk-forward sweep + plateau ----------------
 // Grid axes: entry filters (ADX / ST / MACD / confluence), exit
-// (fixed vs breakeven trail, RR 1.5/1.8/2.2), HTF gate, time
-// window, NR7/RVOL session filters. Chosen on fold-1 IS, kept only
-// if ALL folds validate (validation avgR > 0). Plateau: >=60% of
-// neighbour configs (RR ±0.3 / exit flip / confluence ±1) must
-// also validate — a lone lucky peak is rejected.
+// (fixed vs breakeven trail vs 40% partial + runner trail, RR
+// 1.5/1.8/2.2/2.8), HTF gate, time window, NR7/RVOL session
+// filters (15m only), entry mode (next-open vs retest).
+// NR7/RVOL variants are intraday-only — they are appended after the
+// base grid so 1d configs stay identical (same sweep cache keys).
 const GRID = [];
-for (const adxMin of [0, 20]) for (const requireSt of [false, true])
-for (const requireMacd of [false, true]) for (const confluenceMin of [0, 1, 2])
-for (const exitMode of ['fixed', 'trail']) for (const rr of [1.5, 1.8, 2.2])
+for (const adxMin of [0, 20, 25]) for (const requireSt of [false, true])
+for (const requireMacd of [false, true]) for (const confluenceMin of [0, 1, 2, 3])
+for (const exitMode of ['fixed', 'trail', 'partial']) for (const rr of [1.0, 1.3, 1.5, 1.8, 2.2, 2.8])
 for (const htfMode of ['off', 'bias', 'bias-adx', 'trend200'])
-for (const timeWindow of ['all', 'morning', 'noMidday', 'afternoon']) {
-  GRID.push({ adxMin, requireSt, requireMacd, confluenceMin, exitMode, rr, htfMode, timeWindow, nr7Only: false, rvolMin: 0 });
+for (const timeWindow of ['all', 'morning', 'noMidday', 'afternoon'])
+for (const entryMode of ['next-open', 'retest']) {
+  GRID.push({ adxMin, requireSt, requireMacd, confluenceMin, exitMode, rr, htfMode, timeWindow, entryMode, nr7Only: false, rvolMin: 0 });
+}
+// Snapshot: iterating GRID while pushing to it would loop forever.
+const _baseGrid = [...GRID];
+for (const nr7Only of [true]) for (const rvolMin of [0, 1.5]) {
+  for (const base of _baseGrid) {
+    if (base.htfMode === 'trend200' || base.timeWindow !== 'all') continue;
+    GRID.push({ ...base, nr7Only, rvolMin });
+  }
 }
 
 function _gridFor(tf) {
   return GRID.filter((g) => {
-    if (tf === '1d') return g.timeWindow === 'all' && (g.htfMode === 'off' || g.htfMode === 'trend200');
+    if (tf === '1d') return g.timeWindow === 'all' && (g.htfMode === 'off' || g.htfMode === 'trend200') && !g.nr7Only && !g.rvolMin;
     return g.htfMode !== 'trend200';
   });
 }
@@ -582,7 +647,7 @@ function _runConfig(ctx, signals, strategy, g, tf, ctxDaily) {
   const { trades } = simulateFromSignals(ctx, signals, {
     tf, filters: { adxMin: g.adxMin, requireSt: g.requireSt, requireMacd: g.requireMacd, confluenceMin: g.confluenceMin, nr7Only: g.nr7Only, rvolMin: g.rvolMin },
     exitMode: g.exitMode, rr: g.rr, htfMode: g.htfMode, ctxDaily, timeWindow: g.timeWindow,
-    maxHoldBars: tf === '1d' ? 10 : 12,
+    entryMode: g.entryMode, maxHoldBars: tf === '1d' ? 10 : 12,
   });
   return trades;
 }
@@ -610,8 +675,9 @@ function _plateauPct(ctx, signals, strategy, best, tf, ctxDaily, foldTradesByCon
     if (neighbours.some((n) => JSON.stringify(n) === key)) return;
     neighbours.push(g);
   };
-  for (const rr of [best.params.rr - 0.3, best.params.rr + 0.3]) if (rr >= 1.2 && rr <= 2.5) push({ ...best.params, rr: r2(rr) });
-  push({ ...best.params, exitMode: best.params.exitMode === 'fixed' ? 'trail' : 'fixed' });
+  for (const rr of [best.params.rr - 0.3, best.params.rr + 0.3]) if (rr >= 1.0 && rr <= 3.0) push({ ...best.params, rr: r2(rr) });
+  const _exitAlt = best.params.exitMode === 'fixed' ? 'trail' : best.params.exitMode === 'trail' ? 'partial' : 'trail';
+  push({ ...best.params, exitMode: _exitAlt });
   if (best.params.confluenceMin > 0) push({ ...best.params, confluenceMin: best.params.confluenceMin - 1 });
   push({ ...best.params, confluenceMin: best.params.confluenceMin + 1 });
   if (!neighbours.length) return 100;
@@ -714,8 +780,21 @@ export async function runFnoBacktest({ symbol = 'NIFTY', fetchBars = fetchFnoBac
     coverage: data.coverage, strategies: sorted,
     best: ranked[0] || null,
     bestTime,
-    liveReady: ranked.filter((r) => r.oos.n >= 20 && r.oos.avgR > 0 && r.oos.winPct >= 50
-      && (r.oos.pf ?? 0) >= 1.2 && r.maxDD >= -15 && r.is && r.is.avgR > 0 && r.plateauPct >= 50),
+    // LIVE-READY: the honest bar. IS (first 70%) AND OOS (last fold)
+    // both positive, ALL folds positive (no last-fold luck), OOS
+    // win>=45%, PF>=1.15, maxDD>=-20R, plateau>=50%. OOS n>=10 (not
+    // 20): daily signals are rare by design — ADX>=25 + SuperTrend
+    // filters fire ~30 times in 5y, so the held-out third is ~10.
+    // What carries the proof instead is fold stability + IS + plateau.
+    liveReady: ranked.filter((r) => r.oos.n >= 10 && r.oos.avgR > 0 && r.oos.winPct >= 45
+      && (r.oos.pf ?? 0) >= 1.15 && r.maxDD >= -20 && r.is && r.is.avgR > 0
+      && r.folds.length > 0 && r.folds.every((f) => f.avgR > 0)
+      && r.plateauPct >= 50),
+    // WATCHLIST: OOS-positive with PF>=1.1 and plateau>=50% — the
+    // signal is promising but IS or a fold was not positive, so it
+    // is NOT live-ready. Shown separately, never as live-ready.
+    watchlist: ranked.filter((r) => r.oos.n >= 10 && r.oos.avgR > 0 && (r.oos.pf ?? 0) >= 1.1 && r.plateauPct >= 50
+      && !(r.oos.n >= 10 && r.oos.winPct >= 45 && r.maxDD >= -20 && r.is && r.is.avgR > 0 && r.folds.length > 0 && r.folds.every((f) => f.avgR > 0))),
   };
 }
 

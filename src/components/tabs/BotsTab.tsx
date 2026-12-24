@@ -18,7 +18,7 @@ import {
 import { apiFetch, getProxyBase } from '../../utils/api';
 
 type TradeStats = { n: number; wins: number; winPct: number; avgR: number; totalR: number; pf: number | null; maxDD: number; expectancyR: number };
-type StrategyParams = { adxMin: number; requireSt: boolean; requireMacd: boolean; confluenceMin: number; exitMode: 'fixed' | 'trail'; rr: number; htfMode: string; timeWindow: string; nr7Only?: boolean; rvolMin?: number };
+type StrategyParams = { adxMin: number; requireSt: boolean; requireMacd: boolean; confluenceMin: number; exitMode: 'fixed' | 'trail' | 'partial'; rr: number; htfMode: string; timeWindow: string; entryMode?: string; nr7Only?: boolean; rvolMin?: number };
 type StrategyResult = {
   symbol: string; timeframe: string; strategy: string; name: string; family: string; source: 'core' | 'monetery'; desc: string;
   params: StrategyParams;
@@ -44,6 +44,7 @@ type FnoBacktestRun = {
   strategies: StrategyResult[]; best: StrategyResult | null;
   bestTime: { label: string; winPct: number | null; avgR: number; totalN: number } | null;
   liveReady: StrategyResult[];
+  watchlist?: StrategyResult[];
 };
 
 type FnoBacktestState = {
@@ -128,7 +129,7 @@ function StrategyCard({ r, liveReady }: { r: StrategyResult; liveReady: boolean 
         {bestLeg && <span className="text-slate-400 flex items-center gap-1"><Target size={11} className="text-emerald-400" /> Best leg: <b className={legCls(bestLeg.leg)}>{bestLeg.leg}</b> · win <span className={pctCls(bestLeg.winPct)}>{fmtNum(bestLeg.winPct, 1)}%</span> (n={bestLeg.n})</span>}
       </div>
       <div className="text-[10px] font-mono text-slate-500">
-        params: {r.params.exitMode} · RR {r.params.rr} · conf≥{r.params.confluenceMin} · ADX≥{r.params.adxMin} · ST {r.params.requireSt ? '✓' : '—'} · MACD {r.params.requireMacd ? '✓' : '—'} · HTF {r.params.htfMode} · {r.params.timeWindow}
+        params: {r.params.exitMode} · RR {r.params.rr} · entry {r.params.entryMode ?? 'next-open'} · conf≥{r.params.confluenceMin} · ADX≥{r.params.adxMin} · ST {r.params.requireSt ? '✓' : '—'} · MACD {r.params.requireMacd ? '✓' : '—'} · HTF {r.params.htfMode} · {r.params.timeWindow}{r.params.nr7Only ? ' · NR7-only' : ''}{r.params.rvolMin ? ` · RVOL≥${r.params.rvolMin}` : ''}
       </div>
       {r.tradesSample?.length > 0 && (
         <div className="overflow-x-auto">
@@ -248,8 +249,8 @@ export default function BotsTab() {
       <p className="text-[11px] text-slate-500 leading-relaxed">
         Long = <b className="text-emerald-300">BUY CE</b>, short = <b className="text-rose-300">BUY PE</b> (ATM weekly). Hamare live logics — Monetery pack + core seats —
         5 saal daily + 90 din 15m pe walk-forward folds (IS→VAL→OOS) se judge hote hain, plateau rule (±config neighbours)
-        se lucky-peak filter hota hai. <b className="text-white">OOS is the truth</b>. LIVE-READY: OOS n≥20, OOS avg R&gt;0, OOS win≥50%,
-        OOS PF≥1.2, plateau≥60%, max DD≥−15R. Spot-index proxy hai (option theta/expiry nahi model) — no orders placed.
+        se lucky-peak filter hota hai. <b className="text-white">OOS is the truth</b>. LIVE-READY: IS <b className="text-slate-200">aur</b> OOS dono positive, har fold positive,
+        OOS n≥10, OOS win≥45%, PF≥1.15, plateau≥50%, max DD≥−20R. Spot-index proxy hai (option theta/expiry nahi model) — no orders placed.
       </p>
 
       {error && (
@@ -326,6 +327,16 @@ export default function BotsTab() {
           {run.liveReady?.length === 0 && run.ok && (
             <div className="text-[11px] font-mono text-amber-300 flex items-center gap-1.5">
               <ShieldCheck size={13} /> Koi strategy OOS-validated nahi — IS-only winners pe trade mat lo.
+            </div>
+          )}
+          {(run.watchlist?.length ?? 0) > 0 && (
+            <div className="flex gap-2 flex-wrap items-center">
+              <span className="text-[11px] font-black text-slate-400">👀 WATCHLIST (OOS-positive, not yet proven):</span>
+              {(run.watchlist ?? []).map((s) => (
+                <span key={`${s.timeframe}-${s.strategy}`} className="px-2 py-1 rounded-lg text-[11px] font-mono bg-cyan-500/10 border border-cyan-500/30 text-cyan-300">
+                  {s.name} ({s.timeframe}) — OOS win {fmtNum(s.oos?.winPct, 1)}% · avgR {fmtNum(s.oos?.avgR)} · n={s.oos?.n}
+                </span>
+              ))}
             </div>
           )}
         </div>

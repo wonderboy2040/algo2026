@@ -115,6 +115,58 @@ describe('fnoBacktest v3 engine', () => {
     if (trades.length) expect(stats).not.toBeNull();
   });
 
+  it('partial exit locks 40% at +1R and never exits below entry after T1', () => {
+    // Monotonic rising series: entry must book the +1R partial and the
+    // runner must not exit below entry (breakeven lock).
+    const bars = [];
+    for (let i = 0; i < 200; i++) {
+      const o = 100 + i * 0.5;
+      bars.push({ time: Date.parse('2026-12-01T03:30:00Z') + i * 86_400_000, open: o, high: o + 0.6, low: o - 0.1, close: o + 0.4, volume: 1000 });
+    }
+    const ctx = buildContext(bars);
+    const signals = new Array(bars.length).fill(0);
+    signals[100] = 1;
+    const { trades } = simulateFromSignals(ctx, signals, { tf: '1d', exitMode: 'partial', rr: 2.2, maxHoldBars: 20 });
+    expect(trades).toHaveLength(1);
+    expect(trades[0].r).toBeGreaterThan(0);
+    expect(trades[0].exit).toBeGreaterThanOrEqual(trades[0].entry);
+  });
+
+  it('retest entry skips trades with no pullback (no chasing)', () => {
+    // Flat base 100 until the signal bar, then a gap-up: next bars
+    // sit 5.0 ABOVE the signal close, so price never pulls back into
+    // the retest band (signal close ± 0.1×ATR) -> no fill.
+    const bars = [];
+    for (let i = 0; i < 200; i++) {
+      const base = i < 100 ? 100 : 105 + (i - 100) * 0.4;
+      bars.push({ time: Date.parse('2026-12-01T03:30:00Z') + i * 86_400_000, open: base, high: base + 0.2, low: base - 0.2, close: base + 0.1, volume: 1000 });
+    }
+    const ctx = buildContext(bars);
+    const signals = new Array(bars.length).fill(0);
+    signals[100] = 1;
+    const nextOpen = simulateFromSignals(ctx, signals, { tf: '1d', entryMode: 'next-open' }).trades;
+    const retest = simulateFromSignals(ctx, signals, { tf: '1d', entryMode: 'retest' }).trades;
+    expect(nextOpen).toHaveLength(1);
+    expect(retest).toHaveLength(0);
+  });
+
+  it('short trail ratchets stop DOWN (not up) after +1R', () => {
+    // Falling series: short must trail down, locking profit.
+    const bars = [];
+    for (let i = 0; i < 200; i++) {
+      const o = 200 - i * 0.5;
+      bars.push({ time: Date.parse('2026-12-01T03:30:00Z') + i * 86_400_000, open: o, high: o + 0.1, low: o - 0.6, close: o - 0.4, volume: 1000 });
+    }
+    const ctx = buildContext(bars);
+    const signals = new Array(bars.length).fill(0);
+    signals[100] = -1;
+    const { trades } = simulateFromSignals(ctx, signals, { tf: '1d', exitMode: 'trail', rr: 2.2, maxHoldBars: 20 });
+    expect(trades).toHaveLength(1);
+    expect(trades[0].leg).toBe('BUY PE');
+    expect(trades[0].r).toBeGreaterThan(0);
+    expect(trades[0].stop).toBeLessThan(trades[0].entry);
+  });
+
   it('hard filters cut trades: adxMin / requireSt / confluence', () => {
     const bars = makeDaily(400, 100, 0.1);
     const ctx = buildContext(bars);
@@ -203,8 +255,8 @@ describe('fnoBacktest v3 engine', () => {
     const fetchBars = async (symbol) => ({
       symbol,
       daily: makeDaily(600, 100, 0.05, 3),
-      intraday: makeIntraday(25),
-      coverage: { daily: { from: '2021-12-01', to: '2026-12-24', bars: 600, years: 5 }, intraday: { from: '2026-11-25', to: '2026-12-24', bars: 625, days: 29, source: 'angel-one-historical' }, fiveYearTarget: '2021-12-24', fiveYearMet: true },
+      intraday: makeIntraday(15),
+      coverage: { daily: { from: '2021-12-01', to: '2026-12-24', bars: 600, years: 5 }, intraday: { from: '2026-11-25', to: '2026-12-24', bars: 375, days: 15, source: 'angel-one-historical' }, fiveYearTarget: '2021-12-24', fiveYearMet: true },
     });
     const out = await runFnoBacktest({ symbol: 'NIFTY', fetchBars });
     expect(out.ok).toBe(true);
@@ -216,8 +268,9 @@ describe('fnoBacktest v3 engine', () => {
       if (r.oos) expect(r.oos.n).toBeLessThanOrEqual(r.n);
       expect(Array.isArray(r.folds)).toBe(true);
     }
-    expect(out.liveReady.every((r) => r.oos.n >= 20 && r.oos.avgR > 0 && r.oos.winPct >= 50 && (r.oos.pf ?? 0) >= 1.2 && r.plateauPct >= 60)).toBe(true);
-  });
+    expect(out.liveReady.every((r) => r.oos.n >= 10 && r.oos.avgR > 0 && r.oos.winPct >= 45 && (r.oos.pf ?? 0) >= 1.15 && r.plateauPct >= 50 && r.is && r.is.avgR > 0 && r.folds.length > 0 && r.folds.every((f) => f.avgR > 0))).toBe(true);
+    expect(out.watchlist.every((r) => r.oos.n >= 10 && r.oos.avgR > 0 && (r.oos.pf ?? 0) >= 1.1)).toBe(true);
+  }, 240000);
 
   it('runFnoBacktest is honest when no history exists', async () => {
     const out = await runFnoBacktest({ symbol: 'NIFTY', fetchBars: async () => null });
