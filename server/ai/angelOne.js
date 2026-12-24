@@ -221,6 +221,76 @@ export async function angelLogin(credsOverride = null) {
 
 let _loginInFlight = null;
 
+// --- Historical-API rate-limit guard (403 "exceeding access rate") ---
+// SmartAPI historical (getCandleData / getOIData / optionGreek) quota is
+// small and shared by every desk (premium board, premium candles, warmup).
+// Serialise historical calls through one queue and trip a cooldown on
+// 403/429 so concurrent callers fail fast instead of hammering the API
+// and digging the throttle deeper. Callers that already catch return
+// null/honest-unavailable — they never need to know the guard exists.
+let _histQueue = Promise.resolve();
+let _histCooldownUntil = 0;
+const _HIST_COOLDOWN_MS = 60_000;
+export function __clearAngelHistoricalGuardForTests() {
+  _histQueue = Promise.resolve();
+  _histCooldownUntil = 0;
+}
+/** True while a historical 403/429 cooldown is active. */
+export function angelHistoricalThrottled() {
+  return Date.now() < _histCooldownUntil;
+}
+/** Seconds left on the historical cooldown (0 when not throttled). */
+export function angelHistoricalCooldownSecs() {
+  return Math.max(0, Math.ceil((_histCooldownUntil - Date.now()) / 1000));
+}
+function _isHistoricalRateLimit(err) {
+  return err?.status === 403 || err?.status === 429
+    || /exceeding access rate|rate.?limit|too many requests|throttl/i.test(String(err?.message || ''));
+}
+function _tripHistoricalCooldown() {
+  _histCooldownUntil = Date.now() + _HIST_COOLDOWN_MS;
+}
+function _enqueueHistorical(fn) {
+  const run = _histQueue.then(() => {
+    if (Date.now() < _histCooldownUntil) {
+      throw Object.assign(new Error(`Angel One historical API throttled — retry in ${angelHistoricalCooldownSecs()}s`), { status: 429 });
+    }
+    return fn();
+  });
+  _histQueue = run.catch(() => null);
+  return run;
+}
+/**
+ * Serialised, cooldown-aware historical fetch. MUST be used for every
+ * getCandleData / getOIData / optionGreek call instead of angelPrivate
+ * directly — the guard is shared across all callers in this process.
+ */
+export async function angelHistorical(apiPath, { method = 'POST', body } = {}) {
+  return _enqueueHistorical(async () => {
+    try {
+      return await angelPrivate(apiPath, { method, body });
+    } catch (err) {
+      if (_isHistoricalRateLimit(err)) _tripHistoricalCooldown();
+      throw err;
+    }
+  });
+}
+// Dedupe identical in-flight historical requests (same path+body) so a
+// parallel board build + a user click on the same contract = ONE call.
+// Non-async on purpose: returning an async wrapper would break promise
+// identity and every caller would re-enter the queue.
+const _histSingleFlight = new Map();
+export function angelHistoricalSingleFlight(apiPath, opts = {}) {
+  const key = `${apiPath}|${JSON.stringify(opts.body ?? null)}|${opts.method || 'POST'}`;
+  const existing = _histSingleFlight.get(key);
+  if (existing) return existing;
+  const p = angelHistorical(apiPath, opts).finally(() => {
+    if (_histSingleFlight.get(key) === p) _histSingleFlight.delete(key);
+  });
+  _histSingleFlight.set(key, p);
+  return p;
+}
+
 async function ensureAngelSession(forceRefresh = false) {
   const today = istDayKey();
   if (!forceRefresh && _session?.jwtToken && _session?.feedToken && _session.dayIST === today) {
@@ -264,8 +334,13 @@ export async function angelPrivate(apiPath, { method = 'POST', body, retryOn401 
     return angelPrivate(apiPath, { method, body, retryOn401: false });
   }
 
-  if (!r.ok || (json && json.status === false)) {
-    const msg = json?.message || json?.errorcode || txt || `Angel HTTP ${r.status}`;
+  // SmartAPI returns HTTP 200 even for business failures, with
+  // success:false + errorCode (e.g. AG7002 unregistered IP, AG1031
+  // insufficient margin) — and some endpoints use status:false instead.
+  // Treating those envelopes as success used to return data:'' which
+  // downstream read as "no order id" instead of the broker's real error.
+  if (!r.ok || (json && (json.status === false || json.success === false))) {
+    const msg = json?.message || json?.errorcode || json?.errorCode || txt || `Angel HTTP ${r.status}`;
     throw Object.assign(new Error(String(msg).slice(0, 200)), { status: r.status || 400 });
   }
   return json?.data !== undefined ? json.data : json;
@@ -730,10 +805,15 @@ export async function angelPlaceFnoOrder({
     productType,
   });
   const resp = await angelPrivate('/rest/secure/angelbroking/order/v1/placeOrder', { method: 'POST', body });
+  // SmartAPI placeOrder replies with snake_case ids in `data`; accept
+  // camelCase variants too so a future API reshape never silently
+  // nulls orderId (which downstream turns into a phantom UNKNOWN row
+  // that blocks every later live entry).
+  const ids = normalizeAngelOrderIds(resp);
   return {
     ok: true,
-    orderId: resp?.orderid || null,
-    uniqueOrderId: resp?.uniqueorderid || null,
+    orderId: ids.orderId,
+    uniqueOrderId: ids.uniqueOrderId,
     orderStatus: 'SUBMITTED',
     token: meta.token,
     tradingSymbol: meta.tradingSymbol,
@@ -776,10 +856,11 @@ export async function angelPlaceOrder({ symbol, side, quantity, kind = 'ENTRY', 
     quantity: String(qty),
   };
   const resp = await angelPrivate('/rest/secure/angelbroking/order/v1/placeOrder', { method: 'POST', body });
+  const ids = normalizeAngelOrderIds(resp);
   return {
     ok: true,
-    orderId: resp?.orderid || null,
-    uniqueOrderId: resp?.uniqueorderid || null,
+    orderId: ids.orderId,
+    uniqueOrderId: ids.uniqueOrderId,
     orderStatus: 'SUBMITTED',
     securityId: meta.token,
     tradingSymbol: meta.tradingSymbol,
@@ -788,11 +869,27 @@ export async function angelPlaceOrder({ symbol, side, quantity, kind = 'ENTRY', 
   };
 }
 
+export function normalizeAngelOrderIds(resp) {
+  if (!resp || typeof resp !== 'object') return { orderId: null, uniqueOrderId: null };
+  const pick = (...vals) => {
+    for (const v of vals) if (v != null && String(v).trim() !== '') return String(v);
+    return null;
+  };
+  return {
+    orderId: pick(resp.orderid, resp.orderId, resp.order_id, resp.id),
+    uniqueOrderId: pick(resp.uniqueorderid, resp.uniqueOrderId, resp.unique_order_id, resp.uniqueId),
+  };
+}
+
 export async function angelOrderStatus(orderId) {
   if (!orderId) return null;
   const book = await angelPrivate('/rest/secure/angelbroking/order/v1/getOrderBook', { method: 'GET' });
   const arr = Array.isArray(book) ? book : [];
-  const row = arr.find(o => String(o?.orderid || '') === String(orderId) || String(o?.uniqueorderid || '') === String(orderId));
+  const idStr = String(orderId);
+  const row = arr.find(o => {
+    const ids = normalizeAngelOrderIds(o);
+    return ids.orderId === idStr || ids.uniqueOrderId === idStr;
+  });
   if (!row) return { orderStatus: 'PENDING', averageTradedPrice: null };
   const rawSt = String(row.orderstatus || row.status || '').toLowerCase();
   let normStatus = rawSt.toUpperCase();
@@ -1765,7 +1862,7 @@ export async function warmupAngelIndexCandles(symbols = ['NIFTY', 'SENSEX']) {
       const info = ANGEL_INDEX_TOKENS[s];
       _histWarmupAt.set(s, Date.now());
       try {
-        const res = await angelPrivate('/rest/secure/angelbroking/historical/v1/getCandleData', {
+        const res = await angelHistorical('/rest/secure/angelbroking/historical/v1/getCandleData', {
           method: 'POST',
           body: {
             exchange: info.exch,

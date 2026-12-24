@@ -21,7 +21,7 @@ it('normalizes NSE timestamp seconds alongside ISO dates',()=>{
  const rows=normalizeCandles({candles:[{...prices,date:new Date(bar(1).time).toISOString()},{...prices,timestamp:time/1000}]},'5m');
  expect(rows.map(c=>c.time)).toEqual([time,bar(1).time]);
 });
-for(const tf of ['5m','15m','1h','1d'] as const) it(`retains intrabar wick for ${tf}`,()=>{
+for(const tf of ['1m','5m','15m','1h','4h','1d'] as const) it(`retains intrabar wick for ${tf}`,()=>{
  const first=mergeLiveTick([bar(0)],103,tf,base+100);
  expect(mergeLiveTick(first,99,tf,base+500)?.at(-1)).toMatchObject({open:100,high:103,low:99,close:99});
 });
@@ -33,6 +33,15 @@ it('NSE routes to index history and clears old bars on interval change',async()=
  fireEvent.click(screen.getByText('1h'));
  expect(screen.queryByRole('img')).toBeNull();
  expect(vi.mocked(apiFetch).mock.calls[1][0]).toContain('tf=1h');
+});
+
+it('v21.56 chart offers 4h and requests it from the shared candle route',async()=>{
+ const rows=Array.from({length:30},(_,i)=>({...bar(i),time:base+i*14_400_000}));
+ vi.mocked(apiFetch).mockResolvedValueOnce(new Response(JSON.stringify({ok:true,candles:rows,tfMs:14_400_000}))).mockImplementation(()=>new Promise(()=>{}));
+ render(<CandleChart symbol="BTC" market="FUTURES" defaultTf="4h"/>);
+ await screen.findByRole('img',{name:/BTC 4h/});
+ expect(screen.getByText('4h')).toBeTruthy();
+ expect(vi.mocked(apiFetch).mock.calls[0][0]).toContain('tf=4h');
 });
 
 it('USDT board aliases share a single base for REST and WS',async()=>{

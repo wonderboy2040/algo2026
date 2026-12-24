@@ -21,10 +21,12 @@ import { getOptionsDesk } from './optionsDesk.js';
 import { fetchYahooQuotes, isNseOpen } from './data.js';
 import { fetchYahoo5mCandles, fetchYahooIntradayCandles } from './signals.js';
 import {
-  angelPrivate, angelConnected, angelFeedEnabled,
-  resolveAngelOptionContract, getAngelContractTick,
+  angelHistoricalSingleFlight, angelHistoricalThrottled, angelHistoricalCooldownSecs,
+  angelConnected, angelFeedEnabled,
+  resolveAngelOptionContract, getAngelContractTick, watchAngelOptionContracts,
 } from './angelOne.js';
 import { INDIA_FULL_FALLBACK_SEED } from './indiaUniverse.js';
+import { scorePremiumCandles, premiumTradePlan } from './premiumCandleEngine.js';
 import {
   fetchDayOpenOi, mergeDayOpenOi, fetchOptionGreeks, mergeGreeks, __clearOiOpenCacheForTests, __clearGreeksCacheForTests,
 } from './premiumUpgrades.js';
@@ -348,31 +350,104 @@ export async function getOiSpurts(symbol = 'NIFTY', expiry = '') {
 }
 
 // ------------------------------------------------------------ premium candles (any contract)
-const PC_INTERVALS = { '1': 'ONE_MINUTE', '5': 'FIVE_MINUTE', '15': 'FIFTEEN_MINUTE', '60': 'SIXTY_MINUTE', '1d': 'ONE_DAY' };
+// Angel One historical interval names — '60' must be ONE_HOUR (SIXTY_MINUTE
+// is rejected by the API with a 400, seen live on the Premium tab 1h button).
+const PC_INTERVALS = { '1': 'ONE_MINUTE', '5': 'FIVE_MINUTE', '15': 'FIFTEEN_MINUTE', '60': 'ONE_HOUR', '1d': 'ONE_DAY' };
 export async function getPremiumCandles({ symbol, expiry, strike, side, interval = '5' }) {
   const u = normUnderlying(symbol);
   const iv = PC_INTERVALS[String(interval)] || 'FIVE_MINUTE';
-  return cached(`pc:${u}:${expiry}:${strike}:${side}:${interval}`, 60_000, async () => {
+  // Historical bars are cached 60s (Angel rate-limit), but the live WS
+  // tick overlay runs on EVERY request so the forming candle moves
+  // with the market instead of waiting for the cache to expire.
+  const base = await cached(`pc:${u}:${expiry}:${strike}:${side}:${interval}`, 60_000, async () => {
     if (!angelConnected() || !angelFeedEnabled()) {
       throw Object.assign(new Error('Premium candles need Angel One connected — connect in the Angel One panel (NSE F&O desk)'), { status: 503 });
     }
     const contract = await resolveAngelOptionContract({ underlying: u, expiry, strike, optType: String(side || 'CE').toUpperCase() });
     if (!contract?.token) throw Object.assign(new Error(`No Angel One contract for ${u} ${expiry} ${strike} ${side}`), { status: 404 });
+    if (angelHistoricalThrottled()) {
+      throw Object.assign(new Error(`Angel One historical API rate-limited — retry in ${angelHistoricalCooldownSecs()}s`), { status: 429 });
+    }
     const now = new Date();
     const from = new Date(now - (iv === 'ONE_DAY' ? 180 : 7) * 86_400_000);
     const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-    const data = await angelPrivate('/rest/secure/angelbroking/historical/v1/getCandleData', {
+    const data = await angelHistoricalSingleFlight('/rest/secure/angelbroking/historical/v1/getCandleData', {
       method: 'POST',
       body: { exchange: contract.exchange, symboltoken: contract.token, interval: iv, fromdate: fmt(from), todate: fmt(now) },
     });
     const candles = (Array.isArray(data) ? data : []).filter((c) => Array.isArray(c) && c.length >= 5 && Number(c[4]) > 0)
-      .map((c) => ({ time: Math.floor(Date.parse(String(c[0]).replace(' ', 'T')) / 1000), open: Number(c[1]), high: Number(c[2]), low: Number(c[3]), close: Number(c[4]), volume: Number(c[5] || 0) }));
+      .map((c) => ({ time: Math.floor(Date.parse(String(c[0]).replace(' ', 'T')) / 1000) * 1000, open: Number(c[1]), high: Number(c[2]), low: Number(c[3]), close: Number(c[4]), volume: Number(c[5] || 0) }));
     if (!candles.length) throw Object.assign(new Error('Angel One returned no candles for this contract'), { status: 502 });
     return {
       ok: true, symbol: u, expiry: contract.expiry, strike: contract.strike, side: contract.optType,
-      tradingSymbol: contract.tradingSymbol, interval, candles, count: candles.length, source: 'angel-one-historical',
+      tradingSymbol: contract.tradingSymbol, interval, candles, count: candles.length,
+      source: 'angel-one-historical', live: null, signal: null, _contract: contract,
     };
   });
+  // Live overlay OUTSIDE the 60s cache: subscribe + fresh tick on every
+  // call, patch the forming candle. No tick => closed bars, unchanged.
+  try {
+    const contract = base._contract;
+    watchAngelOptionContracts([{
+      token: contract.token,
+      exchange: contract.exchange,
+      exchangeType: contract.exchangeType,
+      underlying: contract.underlying,
+      expiry: contract.expiry,
+      strike: contract.strike,
+      optType: contract.optType,
+      tradingSymbol: contract.tradingSymbol,
+    }]);
+    const tick = getAngelContractTick({
+      underlying: contract.underlying, expiry: contract.expiry,
+      strike: contract.strike, optType: contract.optType,
+      tradingSymbol: contract.tradingSymbol,
+    }, 15_000);
+    if (tick && Number(tick.ltp) > 0) {
+      const tfMin = interval === '1' ? 1 : interval === '5' ? 5 : interval === '15' ? 15 : interval === '60' ? 60 : 1440;
+      const bucketMs = tfMin * 60_000;
+      const tickMs = Number(tick.exchangeTime) || Number(tick.receivedAt) || Date.now();
+      const bucketStart = Math.floor(tickMs / bucketMs) * bucketMs;
+      const last = base.candles.at(-1);
+      const inBucket = last && Math.abs(last.time - bucketStart) < bucketMs;
+      const formed = {
+        ...(inBucket ? last : {}),
+        time: inBucket ? last.time : bucketStart,
+        open: inBucket ? last.open : (tick.open > 0 ? tick.open : tick.ltp),
+        high: Math.max(inBucket ? last.high : (tick.high || tick.open || tick.ltp), tick.ltp),
+        low: Math.min(inBucket ? last.low : (tick.low || tick.open || tick.ltp), tick.ltp),
+        close: tick.ltp,
+        volume: tick.volume || (inBucket ? last.volume : 0) || 0,
+        live: true,
+      };
+      base.candles = inBucket ? [...base.candles.slice(0, -1), formed] : [...base.candles, formed];
+      base.count = base.candles.length;
+      base.source = 'angel-one-historical+ws-live';
+      base.live = { ltp: tick.ltp, tickAgeMs: Date.now() - (tick.receivedAt || Date.now()), asOf: tick.receivedAt || Date.now() };
+    }
+  } catch { /* live overlay is best-effort; closed bars are still valid */ }
+  // Score the (live-patched) premium series for this contract so the UI
+  // shows score + Entry/SL/T1/T2 under the chart without a second round
+  // trip. Pure scoring — same engine as the ATM board.
+  try {
+    const dir = String(base.side || 'CE').toUpperCase() === 'CE' ? 1 : -1;
+    const scored = scorePremiumCandles(base.candles, { dir, optType: base.side });
+    if (scored.ok) {
+      const plan = premiumTradePlan(base.candles, scored);
+      base.signal = {
+        direction: scored.direction, leg: base.side === 'CE' ? 'BUY CE' : 'BUY PE',
+        score: scored.score, grade: scored.grade, signalState: scored.signalState,
+        ptsToStrong: scored.ptsToStrong, missing: scored.missing, layers: scored.layers,
+        indicators: scored.indicators,
+        entry: plan?.entry ?? null, sl: plan?.sl ?? null, t1: plan?.t1 ?? null, t2: plan?.t2 ?? null,
+        rr: plan?.rr ?? null, atr: plan?.atr ?? null,
+        liveLtp: base.live?.ltp ?? base.candles.at(-1)?.close ?? null,
+        asOf: base.live?.asOf ?? Date.now(), interval: base.interval,
+      };
+    }
+  } catch { /* signal is additive; candles stay usable without it */ }
+  const { _contract, ...rest } = base;
+  return rest;
 }
 
 // ------------------------------------------------------------ heatmap

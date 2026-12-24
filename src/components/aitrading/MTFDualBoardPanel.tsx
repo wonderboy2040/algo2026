@@ -86,10 +86,10 @@ const readStoredAutoView = (): { mode: TradePlanModeId; holdMin: number; minScor
     return {
       mode,
       holdMin: hold > 0 ? hold : (MODES.find(x => x.id === mode)?.hold ?? 45),
-      minScore: ms >= 65 && ms <= 95 ? ms : 75,
+      minScore: ms >= 65 && ms <= 95 ? ms : 80,
     };
   } catch {
-    return { mode: 'INTRADAY', holdMin: 45, minScore: 75 };
+    return { mode: 'INTRADAY', holdMin: 45, minScore: 80 };
   }
 };
 const STORED_AUTO_VIEW = readStoredAutoView();
@@ -409,7 +409,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     setBusy(false);
     if (res.ok) {
       applyAutoStatus(res.status);
-      notify(true, enabled ? 'MTF AUTO-LINK ARMED — 75+ confirmed Deep-Trend rows auto-execute honge' : 'MTF AUTO-LINK DISARMED — naye entries band');
+      notify(true, enabled ? 'MTF AUTO-LINK ARMED — STRONG (80+) / ELITE confirmed Deep-Trend rows auto-execute honge (auto policy: STRONG/ELITE only)' : 'MTF AUTO-LINK DISARMED — naye entries band');
     } else {
       notify(false, `toggle fail — ${res.error}`);
     }
@@ -1325,8 +1325,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
               {walletDeployPct}% wallet ₹{deployed95WalletINR.toLocaleString('en-IN')} / ₹{Math.round(effectiveWalletINR).toLocaleString('en-IN')}{liveFutWalletINR > 0 ? ` (${liveFutMarginCcy})` : ''} → {activeLeverage}x lev
             </span>
             {counts && (
-              <span className="text-[9px] font-mono text-slate-400" title="rows · 75+ over bar · auto-eligible · STRONG/ELITE · trigger fired">
-                {counts.rows} rows · <span className="text-emerald-300">{counts.overBar}≥75</span> · <span className="text-cyan-300">{counts.eligible} auto-ready</span> · <span className="text-amber-300">{counts.strong} elite/strong</span> · <span className="text-rose-300">{counts.fired} fired</span>{market !== 'INDIA' && <> · <span className="text-amber-300">{metalsRows.length} XAU/XAG</span> · <span className="text-sky-300">{equitySimRows.length} equity sim</span></>}
+              <span className="text-[9px] font-mono text-slate-400" title={`rows · board score bar ≥${minScore} · auto policy: STRONG/ELITE (80+) only + gate-pass · trigger fired`}>
+                {counts.rows} rows · <span className="text-emerald-300">{counts.overBar}≥{minScore}</span> · <span className="text-cyan-300">{counts.eligible} auto-policy ready</span> · <span className="text-amber-300">{counts.strong} elite/strong</span> · <span className="text-rose-300">{counts.fired} fired</span>{market !== 'INDIA' && <> · <span className="text-amber-300">{metalsRows.length} XAU/XAG</span> · <span className="text-sky-300">{equitySimRows.length} equity sim</span></>}
               </span>
             )}
           </div>
@@ -1405,7 +1405,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             className="w-14 bg-slate-900/60 border border-slate-500/30 rounded px-1.5 py-0.5 text-[10px] font-mono text-slate-200" title="Hold window (minutes) — TF-fit verdict isi par banta hai" />
           <span className="text-[9px] text-slate-500">SCORE BAR</span>
           <input type="range" min={65} max={90} step={5} value={minScore} onChange={e => setMinScore(Number(e.target.value))}
-            className="w-24 accent-violet-400" title="Board ka 75+ bar" />
+            className="w-24 accent-violet-400" title="Board score bar (display filter) — auto entry policy: STRONG/ELITE 80+ only" />
           <span className={`text-[10px] font-black font-mono ${minScore >= 75 ? 'text-emerald-300' : 'text-amber-300'}`}>{minScore}+</span>
           <span className="text-slate-600 mx-0.5">|</span>
           {(['ALL', 'LONG', 'SHORT'] as const).map(sf => (

@@ -79,3 +79,6 @@ desktop.ini
 # --- Python bytecode ---
 __pycache__/
 *.pyc
+
+# --- Unwired Python research scratch (Smart Money / SMC experiments) ---
+/_mt-research/

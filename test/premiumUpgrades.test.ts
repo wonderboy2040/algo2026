@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../server/ai/angelOne.js', () => ({
-  angelPrivate: vi.fn(async () => []),
+  angelHistorical: vi.fn(async () => []),
   angelConnected: () => false,
   angelFeedEnabled: () => false,
   resolveAngelOptionContract: vi.fn(async () => null),

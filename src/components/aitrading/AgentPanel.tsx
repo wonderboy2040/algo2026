@@ -225,7 +225,7 @@ function TradeSlots({ used, total, pnlINR, lossCapINR }: { used: number; total: 
 type CfgKey = 'maxTradesPerDay' | 'minAiScore' | 'minConfidence' | 'riskPerTradePct' | 'maxLeverage' | 'maxHoldMin' | 'cooldownMin' | 'dailyLossCapPct' | 'quorumPenalty' | 'nearMissScoreGap' | 'nearMissMinConfidence' | 'nearMissMaxPerDay';
 const CFG_FIELDS: { key: CfgKey; label: string; min: number; max: number; step: number; suffix: string; hint: string }[] = [
   { key: 'maxTradesPerDay', label: 'Trades/day', min: 1, max: 10, step: 1, suffix: '', hint: 'user spec: 3' },
-  { key: 'minAiScore', label: 'Min AI score', min: 55, max: 95, step: 1, suffix: '', hint: '75+ = auto entry (user spec)' },
+  { key: 'minAiScore', label: 'Min AI score', min: 55, max: 95, step: 1, suffix: '', hint: 'candidate floor (thin committee me +quorumPenalty) — entry fresh deep re-check ke baad' },
   { key: 'minConfidence', label: 'Min confidence', min: 55, max: 95, step: 1, suffix: '%', hint: 'legacy STRONG bar' },
   { key: 'quorumPenalty', label: 'Quorum Penalty', min: 0, max: 15, step: 1, suffix: '', hint: 'thin committee (<5 voters) AI score bump' },
   { key: 'riskPerTradePct', label: 'Risk/trade', min: 0.25, max: 10, step: 0.25, suffix: '%', hint: '% of wallet equity' },
@@ -340,7 +340,7 @@ function AgentConfigEditor({ cfg, onSaved }: { cfg: AgentView['config']; onSaved
         </button>
         {dirty && <span className="text-[9px] text-amber-400/80 font-mono">unsaved changes</span>}
         <span className="ml-auto text-[9px] font-mono text-slate-500">
-          auto bar: AI score ≥ {Number(cfg.minAiScore ?? 75)} YA STRONG {Number(cfg.minConfidence)}% + {Math.round(Number(cfg.minAgreement) * 100)}% agreement
+          scan: AI score ≥ {Number(cfg.minAiScore ?? 75)} (thin committee +{Number(cfg.quorumPenalty ?? 5)}) YA STRONG grade {Number(cfg.minConfidence)}% + {Math.round(Number(cfg.minAgreement) * 100)}% agreement · entry fresh deep re-check + quality gates ke baad
           {cfg.nearMissAutoTrade !== false ? ` · near-miss gap ${Number(cfg.nearMissScoreGap ?? 10)}pt conf≥${Number(cfg.nearMissMinConfidence ?? 70)}%` : ''}
         </span>
       </div>
@@ -464,7 +464,7 @@ function PickStrip({ title, picks, accent }: { title: string; picks: AgentPick[]
               <span className={`px-1.5 py-0.5 rounded text-[9px] font-black ${pick.side === 'LONG' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-red-500/15 text-red-300'}`}>{pick.side}</span>
               <span className="text-[11px] text-slate-100 font-black font-mono">{pick.symbol}</span>
               {pick.aiScore != null && (
-                <span className="text-[9px] font-black text-violet-300/90 bg-violet-500/10 border border-violet-500/25 rounded px-1.5 py-0.5" title="superintelligence AI score — 75+ par agent auto-entry karta hai">🧠 {pick.aiScore}</span>
+                <span className="text-[9px] font-black text-violet-300/90 bg-violet-500/10 border border-violet-500/25 rounded px-1.5 py-0.5" title="superintelligence AI score — candidate floor 75+ (thin committee me higher), final entry fresh deep signal + quality gates pass karne par hi">🧠 {pick.aiScore}</span>
               )}
               {pick.voters != null && (
                 <span

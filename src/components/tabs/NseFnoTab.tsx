@@ -203,6 +203,20 @@ const IndexStructureCard = memo(function IndexStructureCard({
           <div className="flex items-center gap-2">
             <Gauge className="w-4 h-4 text-cyan-400" />
             <span className="text-[11px] font-black tracking-wide text-slate-200 uppercase">REALTIME TREND FOLLOW</span>
+            {ml?.htf?.available && (
+              <span
+                title={ml.htf.reason || 'Higher-timeframe 4h/1d trend filter'}
+                className={`px-2 py-0.5 rounded text-[9px] font-mono font-black border ${
+                  ml.htf.dir > 0
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : ml.htf.dir < 0
+                      ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                      : 'bg-slate-700/40 text-slate-300 border-white/10'
+                }`}
+              >
+                HTF 4h {ml.htf.parts?.['4h']?.label || 'n/a'} / 1d {ml.htf.parts?.['1d']?.label || 'n/a'} -&gt; {ml.htf.label}
+              </span>
+            )}
             {tf?.regimeLabel && (
               <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-black border ${
                 tf.isChop
@@ -498,6 +512,15 @@ const StrongTradeCard = memo(function StrongTradeCard({
         <GatePill ok={card.gates.chainFresh || isWsLive} label={(isWsLive || card.tickSource === 'angel-ws' || card.tickSource === 'angel-ltp') ? 'Angel WS Live' : card.gates.chainFresh ? 'Live Chain Fresh' : `Model/Stale (${card.source})`} />
         <GatePill ok={card.gates.dualTrendAligned !== false && card.gates.smcNotOpposed} label={card.trendVerdict || card.marketLabTrigger || '5m/15m Trend'} detail={(card.marketLabReasons || []).join(' · ')} />
         <GatePill ok={card.gates.nonChopRegime !== false} label={card.gates.nonChopRegime !== false ? 'Trending Regime' : 'Choppy Filter'} />
+        <GatePill
+          ok={card.gates.htfNotOpposed !== false}
+          label={card.gates.htfNotOpposed === false
+            ? `HTF Contra (${card.htfTrend?.label || 'Against'})`
+            : card.htfTrend?.available
+              ? `HTF ${card.htfTrend.label}`
+              : 'HTF N/A'}
+          detail={card.htfTrend?.reason || (card.marketLabReasons || []).find(x => String(x).startsWith('HTF ')) || 'Higher-timeframe 4h/1d trend filter'}
+        />
         <GatePill ok={card.gates.strategyAligned !== false} label={card.gates.strategyAligned !== false ? '25-Strat Fit' : 'Strat Diverge'} />
         <GatePill ok={card.gates.chainFlowOk} label={`Chain OI (${card.chainConfluence?.direction || 'FLAT'})`} />
         <GatePill
@@ -598,9 +621,10 @@ export function NseFnoTab() {
         apiFetch(`${getProxyBase()}/api/ai/nse-fno/auto/status`, { signal: AbortSignal.timeout(15000) }),
         apiFetch(`${getProxyBase()}/api/ai/angel/status`, { signal: AbortSignal.timeout(10000) }),
       ]);
+      let boardOk = false;
       if (bRes.ok) {
         const bJson = await bRes.json() as NseFnoBoardPayload;
-        if (bJson?.ok) setBoard(bJson);
+        if (bJson?.ok) { setBoard(bJson); boardOk = true; }
       }
       if (sRes.ok) {
         const sJson = await sRes.json() as NseFnoAutoStatus;
@@ -616,13 +640,19 @@ export function NseFnoTab() {
         const aJson = await aRes.json() as AngelOneStatus;
         if (aJson?.ok) setAngelStatus(aJson);
       }
-    } catch {
-      /* retain previous state */
+      if (!boardOk) {
+        // Board is the tab's core feed — a silent "keep stale data" masked
+        // outages (401/500/timeout) as a live board. Keep last good data,
+        // but tell the user it is stale instead of pretending freshness.
+        flash(false, `NSE F&O board load fail (HTTP ${bRes.status}) — dikh raha data purana hai, Refresh dabao`);
+      }
+    } catch (e) {
+      flash(false, `NSE F&O board load fail: ${e instanceof Error ? e.message : 'network error'} — dikh raha data purana hai`);
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [flash]);
 
   const loadChain = useCallback(async (sym: 'NIFTY' | 'SENSEX') => {
     try {

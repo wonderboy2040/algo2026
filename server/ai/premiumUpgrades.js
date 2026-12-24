@@ -17,7 +17,7 @@
 //      entries, 15:15 square-off, IS/OOS split. BUY-premium only
 //      (CE long when premium rises, PE long when premium falls).
 // ============================================================
-import { angelPrivate, angelFeedEnabled } from './angelOne.js';
+import { angelHistorical, angelFeedEnabled } from './angelOne.js';
 import { fetchYahooDailyCloses } from './data.js';
 import { efficiencyRatio } from './lib/indicators.js';
 
@@ -53,7 +53,7 @@ export async function fetchDayOpenOi(contract, { nowMs = Date.now(), ttlMs = 30 
   const day = key.split('|')[1];
   let val = null;
   try {
-    const data = await angelPrivate('/rest/secure/angelbroking/historical/v1/getOIData', {
+    const data = await angelHistorical('/rest/secure/angelbroking/historical/v1/getOIData', {
       method: 'POST',
       body: { exchange: contract.exchange || 'NFO', symboltoken: String(contract.token), interval: 'FIVE_MINUTE', fromdate: `${day} 09:15`, todate: `${day} 15:30` },
     });
@@ -102,7 +102,7 @@ export async function fetchOptionGreeks(name, expiry) {
   if (hit && Date.now() - hit.at < 60_000) return hit.data;
   let data = null;
   try {
-    data = await angelPrivate('/rest/secure/angelbroking/marketData/v1/optionGreek', {
+    data = await angelHistorical('/rest/secure/angelbroking/marketData/v1/optionGreek', {
       method: 'POST', body: { name: u, expirydate: exp },
     });
   } catch { data = null; }

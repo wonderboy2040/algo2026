@@ -136,6 +136,11 @@ import {
   getPremiumFlow, getOiSpurts, getPremiumCandles, getFnoHeatmap, getScalperV3,
 } from './premiumFlow.js';
 import { getPremiumBacktest, getPreSessionRegime } from './premiumUpgrades.js';
+// Bot Lab (rewrite): NIFTY/SENSEX F&O 5y backtest — market-closed only.
+import {
+  runFnoBacktest, runFnoBacktestDaily, loadFnoBacktestState, scheduleFnoBacktestDaily,
+} from './fnoBacktest.js';
+import { saveJSON } from '../lib/store.js';
 import {
   nseFnoStatus,
   toggleNseFnoAuto,
@@ -2781,6 +2786,38 @@ export function registerAITradingRoutes(app, deps) {
     res.json(st);
   });
 
+  // ---------------- Bot Lab: NIFTY / SENSEX F&O backtest ----------------
+  // Latest auto-run (market-closed scheduler) — read-only, no recompute.
+  app.get('/api/ai/fno-backtest', (_req, res) => {
+    const { latest, history } = loadFnoBacktestState();
+    if (!latest) {
+      return res.json({ ok: false, reason: 'no run yet — scheduler runs 16:30 / 20:30 IST when market is closed, or POST /api/ai/fno-backtest/run', generatedAt: null, runs: [], history });
+    }
+    res.json({ ...latest, ok: true, history });
+  });
+  // On-demand single-symbol run (manual, market-closed preferred but
+  // allowed on demand — data fetch only, never trades). Persisted so
+  // the Bot Lab tab shows the last manual run instead of "no run yet".
+  app.get('/api/ai/fno-backtest/run', async (req, res) => {
+    try {
+      const symbol = String(req.query.symbol || 'NIFTY').toUpperCase();
+      const out = await runFnoBacktest({ symbol });
+      if (out.ok) {
+        const prev = loadFnoBacktestState().latest;
+        const runs = (prev?.runs || []).filter((r) => r.symbol !== symbol);
+        runs.push(out);
+        saveJSON('fno-backtest-latest.json', { generatedAt: new Date().toISOString(), runs });
+      }
+      res.json(out);
+    } catch (e) { jsonError(res, 500, 'fno backtest failed', e); }
+  });
+  // Force a full daily run now (both symbols). Scheduler also runs this
+  // automatically at 16:30 / 20:30 IST, market-closed only.
+  app.post('/api/ai/fno-backtest/run-daily', async (_req, res) => {
+    try {
+      res.json(await runFnoBacktestDaily({ force: true }));
+    } catch (e) { jsonError(res, 500, 'fno backtest daily failed', e); }
+  });
   // ---------------- Premium Candle Desk (Angel One premium candles) ----------------
   app.get('/api/ai/premium/board', async (req, res) => {
     try {
@@ -2809,7 +2846,7 @@ export function registerAITradingRoutes(app, deps) {
         side: String(req.query.side || 'CE').toUpperCase(),
         interval: String(req.query.interval || '5'),
       }));
-    } catch (e) { jsonError(res, e.status || 500, 'premium candles failed', e); }
+    } catch (e) { jsonError(res, e.status || 500, e.message || 'premium candles failed', e); }
   });
   app.get('/api/ai/premium/heatmap', async (req, res) => {
     try {
@@ -2830,7 +2867,7 @@ export function registerAITradingRoutes(app, deps) {
         side: String(req.query.side || 'CE').toUpperCase(),
         interval: String(req.query.interval || '5'),
       }));
-    } catch (e) { jsonError(res, e.status || 500, 'premium backtest failed', e); }
+    } catch (e) { jsonError(res, e.status || 500, e.message || 'premium backtest failed', e); }
   });
   app.get('/api/ai/premium/regime', async (_req, res) => {
     try {
@@ -5453,4 +5490,8 @@ export function registerAITradingRoutes(app, deps) {
   }
 
   console.log('[ai] Superintelligence Ensemble v6.13 — ORDER TICKET + SIMPLE VIEW (options trade guide: session/expiry/limit/exit · 4-step signal order guide · simple/pro desk view · v6.12 pro-trader brain: quorum caps · MTF · session phases · extension veto · swing-structure SL · trust/perf/correlation/sector desks) · v21.12 MASTER ACCURACY SWITCH: 13 core seats + tape-MTF confluence (w1.6) + V2 seats SentimentPulse/InstFlow/FundaCheck + 4 mesh shadow seats (weight 0, ledger-seeded promotion) = 16 voting + 4 shadow — AI_ACCURACY_SUITE (default ON) ke ON hone par per-flag env IGNORED; rollback sirf AI_ACCURACY_SUITE=false se · topFive ranking · Dhan + CoinDCX + GLOBAL FUTURES gauntlets · SUPERINTELLIGENCE AUTO-AGENT');
+
+  // Bot Lab scheduler: NIFTY/SENSEX F&O backtest, market-closed only,
+  // ~16:30 and ~20:30 IST (daily max 2 runs, guarded inside).
+  try { scheduleFnoBacktestDaily(); } catch { /* scheduler is non-fatal */ }
 }

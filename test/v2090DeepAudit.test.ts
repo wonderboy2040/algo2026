@@ -589,13 +589,11 @@ describe('J. accountStats winRate denominator (L3)', () => {
 describe('K. source contracts', () => {
   const read = (p) => fs.readFileSync(path.join(process.cwd(), p), 'utf8');
 
-  it('L2: useBots.ts uses explicit /stop/ and /start/ literals', () => {
-    const src = read('src/components/bots/useBots.ts')
-      .replace(/\/\*[\s\S]*?\*\//g, '') // strip comments — v20.9.0 fix note quotes the OLD pattern
-      .replace(/^\s*\/\/.*$/gm, '');
-    expect(src).toContain('`/api/bots/stop/${bot}`');
-    expect(src).toContain('`/api/bots/start/${bot}`');
-    expect(src).not.toMatch(/apiFetch\(`\/api\/bots\/\$\{on/); // ternary-in-template gone from CODE
+  it('L2: backend bots routes use explicit /stop/:bot and /start/:bot literals (useBots hook removed v21.51 — BotsTab rewrite; ternary-in-template guard no longer applies)', () => {
+    const src = read('server/bots/routes.js');
+    expect(src).toContain("app.post('/api/bots/stop/:bot'");
+    expect(src).toContain("app.post('/api/bots/start/:bot'");
+    expect(src).not.toMatch(/apiFetch\(`\/api\/bots\/\$\{on/);
   });
 
   it('A3: botRunner wires eventGuard into preCheck AND hard check', () => {

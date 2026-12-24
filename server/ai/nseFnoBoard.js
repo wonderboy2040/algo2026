@@ -1409,13 +1409,19 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   const monPack = marketLab?.moneteryPack || null;
   const cprAligned = Boolean(monPack?.cpr && ((sideSign === 1 && spotAboveCpr(monPack, marketLab)) || (sideSign === -1 && spotBelowCpr(monPack, marketLab))));
 
-  // v21.56 [HTF 4H/1D FILTER]: counter-HTF option setups are penalised and
-  // blocked from Strong Board qualification. Missing/neutral HTF data never
+  // v21.56 [HTF 4H/1D FILTER]: counter-HTF option setups are penalised.
+  // HARD block only when the NEARER horizon (4h) is clearly opposed —
+  // a daily-only read (4h NEUTRAL, 1d BULL) must not veto a strong
+  // 5m/15m counter-trend setup: options are intraday instruments and
+  // the daily stack lags the live tape. Missing/neutral HTF data never
   // blocks (honest degrade, mirrors `strategyAligned || !mlAvailable`).
   const htf = marketLab?.htf?.available ? marketLab.htf : null;
   const htfDir = Number(htf?.dir) || 0;
+  const htf4hDir = Number(htf?.parts?.['4h']?.dir) || 0;
   const htfAligned = !!htf && htfDir === sideSign;
-  const htfOpposed = !!htf && htfDir === -sideSign;
+  const htfOpposed = !!htf && htf4hDir === -sideSign;
+  // Daily-only opposition (4h neutral, 1d against) = soft penalty only.
+  const htfDailyOpposed = !!htf && !htfOpposed && htfDir === -sideSign;
 
   const cost = computeOptionCostEstimate({
     venue: card?.venue || (card?.symbol === 'SENSEX' ? 'BSE' : 'NSE'),
@@ -1471,6 +1477,7 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     }
     if (htfAligned) d += 3;
     else if (htfOpposed) d -= 6;
+    else if (htfDailyOpposed) d -= 3;
     return d;
   })();
   const extension = computeFnoExtensionRisk(marketLab, sideSign);
@@ -1488,9 +1495,13 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   }
   if (!cost.costOk) fusedScore = Math.min(fusedScore, 76);
   if (tf?.isChop) fusedScore = Math.min(fusedScore, 74);
-  // Severe extension cannot be ELITE/STRONG: cap below the 80 threshold.
-  if (extension.severe) fusedScore = Math.min(fusedScore, 79);
-  // Counter-HTF setups cannot qualify as ELITE/STRONG (cap below 80 too).
+  // Severe extension is priced by the penalty above (max -15 pts) — no
+  // extra hard cap. The old 79 cap double-punished stretched tapes and
+  // zeroed the whole board (live 2026-12-24: penalty 13.8, aiScore 89,
+  // fused pinned at 79 ACTION for all 6 cards). A 79+ penalty already
+  // keeps non-extreme setups below STRONG on its own.
+  // Only a clear 4h counter-trend caps below STRONG; daily-only opposition
+  // (4h neutral) is already priced by the -3 penalty above.
   if (htfOpposed) fusedScore = Math.min(fusedScore, 78);
 
   let tier = 'WATCH';
@@ -1499,7 +1510,12 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   else if (fusedScore >= 65) tier = 'ACTION';
 
   const popNum = Number(card?.pop);
-  const popOk = Number.isFinite(popNum) ? popNum >= 40 : true;
+  // POP hard floor = lottery-ticket screen only (25). ATM strikes — the
+  // only strikes this board generates — naturally sit at POP 29-40%, so a
+  // 40 floor vetoed every ATM setup (live 2026-12-24: all cards 89/86/82
+  // ELITE/STRONG with popOk=false). POP still tilts fusedScore ±6 around
+  // 45, so low-POP cards rank lower without a blanket veto.
+  const popOk = Number.isFinite(popNum) ? popNum >= 25 : true;
 
   const gates = {
     chainFresh: !!(card?.liveChain && card?.chainFresh),
@@ -1515,6 +1531,7 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
       extensionOk: !extension.severe,
       popOk,
       htfNotOpposed: !htfOpposed,
+      htfDailyOpposed,
       diAligned,
       moneteryAligned: monAligned,
       entryWindowOpen,
@@ -1533,12 +1550,23 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     gates.aiConfirmOk &&
     gates.costOk &&
     gates.rrOk &&
-    gates.extensionOk &&
     gates.popOk &&
     gates.htfNotOpposed &&
-    !diOpposed &&
-    !monOpposed
+    // Extension risk is soft for setups that already cleared the
+    // 80+ STRONG/ELITE bar (penalty already priced into fusedScore).
+    (tier === 'ELITE' || tier === 'STRONG' || gates.extensionOk)
   );
+  // NOTE: diOpposed / monOpposed are SOFT penalties (-5 / -3 in mlDeltaBase)
+  // only. A daily-stack DI veto would block every intraday counter-trend
+  // setup (daily stack lags the live tape), and a 14-voter Monetery pack
+  // with dir 0 on both TFs is abstention, not opposition — hard vetoes on
+  // either zeroed the whole board (live 2026-12-24: Sensex 82/80 STRONG
+  // blocked solely by "Monetery pack opposed").
+  // Extension risk is likewise soft for setups that already cleared the
+  // 80+ STRONG/ELITE bar (the -penalty is already priced into fusedScore
+  // and the 79 cap only binds below STRONG). A hard extensionOk veto
+  // zeroed every card in a stretched tape (live 2026-12-24: RSI 21,
+  // VWAP 3.6 ATR away — all 6 cards capped at 79 ACTION).
 
   const marketLabReasons = [];
   if (tf?.verdict) marketLabReasons.push(`Trend: ${tf.verdict} (${tf.bullishPct}%B / ${tf.bearishPct}%S)`);
@@ -1551,6 +1579,10 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     const h4L = htf?.parts?.['4h']?.label || 'n/a';
     const d1L = htf?.parts?.['1d']?.label || 'n/a';
     marketLabReasons.push(`HTF ${htf.label} (4h ${h4L} / 1d ${d1L}) against ${sideSign === 1 ? 'CE' : 'PE'}: -6pts, Strong Board blocked`);
+  } else if (htfDailyOpposed) {
+    const h4L = htf?.parts?.['4h']?.label || 'n/a';
+    const d1L = htf?.parts?.['1d']?.label || 'n/a';
+    marketLabReasons.push(`HTF ${htf.label} (4h ${h4L} / 1d ${d1L}) daily-only against ${sideSign === 1 ? 'CE' : 'PE'}: -3pts (4h neutral — soft, not blocked)`);
   } else if (htfAligned) {
     const h4L = htf?.parts?.['4h']?.label || 'n/a';
     const d1L = htf?.parts?.['1d']?.label || 'n/a';
@@ -1601,11 +1633,12 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     } : { available: false, dir: 0, label: 'NO DATA', parts: null, reason: 'HTF 4h/1d data unavailable (filter neutral)' },
     htfAligned,
     htfOpposed,
+    htfDailyOpposed,
     marketLabReasons,
     costEstimate: cost,
     gates,
     extensionRisk: extension,
-    popGate: { value: Number.isFinite(popNum) ? popNum : null, min: 40, ok: popOk },
+    popGate: { value: Number.isFinite(popNum) ? popNum : null, min: 25, ok: popOk },
     scoreMeaning: 'trend-confluence setup rank (not a calibrated win probability)',
     tierLabel: tier === 'ELITE' ? 'ELITE SETUP' : tier === 'STRONG' ? 'STRONG SETUP' : tier,
     liveEligibleNow: strongBoardQualified && entryWindowOpen,
@@ -1882,14 +1915,16 @@ export async function buildNseFnoBoard(deps, opts = {}) {
         const ml = marketLabMap[sym];
         const sp = sym === 'NIFTY' ? nSpotLive : sSpotLive;
         const tfDir = ml?.trendFollow?.dir || 0;
-        const wantType = tfDir === 1 ? 'CE' : tfDir === -1 ? 'PE' : null;
-        const hasAligned = wantType ? baseCards.some(c => c.symbol === sym && c.type === wantType) : baseCards.some(c => c.symbol === sym);
-        if (!hasAligned) {
-          if (tfDir !== 0) {
-            synthCards.push(...synthesizeTrendOptionCards(sym, d, ml, sp));
-          } else if (d?.ok && Number(sp) > 0) {
-            synthCards.push(...synthesizeTrendOptionCards(sym, d, ml, sp, { allowNeutralWatch: true }));
-          }
+        // ALWAYS synthesize the live 5m/15m trend cards and let the
+        // byContractKey dedupe below keep the higher aiScore per contract.
+        // The old `hasAligned` gate skipped synthesis whenever the slow
+        // macro consensus had ANY card of the same side — even a weak
+        // aiScore-61 consensus card suppressed the live aiScore-90 trend
+        // card (live 2026-12-24: every NIFTY PE card stayed WATCH 61).
+        if (tfDir !== 0) {
+          synthCards.push(...synthesizeTrendOptionCards(sym, d, ml, sp));
+        } else if (d?.ok && Number(sp) > 0 && !baseCards.some(c => c.symbol === sym)) {
+          synthCards.push(...synthesizeTrendOptionCards(sym, d, ml, sp, { allowNeutralWatch: true }));
         }
       }
 

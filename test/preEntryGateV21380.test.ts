@@ -152,7 +152,9 @@ describe('v21.38.0 — pure preEntryRecheck', () => {
 
   it('blocks a structure break after the trigger level is lost (wick buffer respected)', () => {
     const r = row({ triggerFired: true, plan: { entry: 100, stopLoss: 90, t1: 110, t2: 120, triggerLevel: 99.8 }, context: { atrPct: 1 } });
-    const broke = preEntryRecheck({ row: r, side: 'LONG', livePrice: 99.7, now: NOW });
+    // v21.57.0: buffer is now 0.5×ATR (atr=1.0) — a 0.1 dip is a wick, a
+    // 0.6 dip below the trigger level is a genuine structure loss.
+    const broke = preEntryRecheck({ row: r, side: 'LONG', livePrice: 99.2, now: NOW });
     expect(broke.ok).toBe(false);
     expect(broke.state).toBe('STRUCTURE_BREAK');
     expect(broke.blockers.join(' ')).toMatch(/lost trigger level/i);
@@ -475,7 +477,9 @@ describe('v21.38.0 — signal recheck real ATR + structure', () => {
   });
 
   it('emits STRUCTURE_BREAK when the fired trigger level is lost', () => {
-    const r = recheckRow(chk({ triggerFired: true, triggerLevel: 99.8, atrPct: 1 }), 99.7);
+    // v21.57.0: buffer is now 0.5×ATR — 0.6 below the level is a loss,
+    // 0.03 below is a wick inside the buffer.
+    const r = recheckRow(chk({ triggerFired: true, triggerLevel: 99.8, atrPct: 1 }), 99.2);
     expect(r.state).toBe('STRUCTURE_BREAK');
     expect(r.reason).toMatch(/trigger level 99.8 lost/i);
     // Inside the wick buffer → no structure event.

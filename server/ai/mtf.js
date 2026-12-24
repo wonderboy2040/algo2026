@@ -878,7 +878,7 @@ export function mtfWire6Payload(snap) {
 }
 
 /** Test hook — clear caches between hermetic suite cases. */
-export function __clearMtfCaches() { _snapCache.clear(); _htfSnapCache.clear(); _indiaCache.clear(); _mtfFailBySym.clear(); _mtfSkipBySym.clear(); _mtfSkipUntil = 0; }
+export function __clearMtfCaches() { _snapCache.clear(); _htfSnapCache.clear(); _indiaCache.clear(); _mtfFailBySym.clear(); _mtfSkipBySym.clear(); _mtfSkipUntil = 0; _chartCache.clear(); }
 /** Test hook — run the per-TF vote on a candle set directly. */
 export function __tfVote(candles, tf) { return _tfVote(candles, tf); }
 
@@ -898,7 +898,12 @@ export function __tfVote(candles, tf) { return _tfVote(candles, tf); }
 // only the chart gate rejected it. 1m gets its own shorter cache so a
 // 60s-old anchor is never served as "live" — the per-read WS overlay
 // (tradeBar grids include 60_000) still moves the forming bar.
-const CHART_TFS = new Set(['1m', '5m', '15m', '1h', '1d']);
+// v21.56 [4H CHART]: 4h is the crypto swing/position read — the upstream
+// chain already serves it (FUT_TF_RES['4h']='240', Binance/Bybit 4h,
+// CoinDCX legacy leg / fallback resample) and MTF-6 already votes on 4h;
+// only the chart gate rejected it. 4h gets a 30s anchor TTL (a 4h bar
+// barely moves; the per-read WS overlay still keeps the forming bar live).
+const CHART_TFS = new Set(['1m', '5m', '15m', '1h', '4h', '1d']);
 const _chartCache = new Map();
 // v21.37.2 [LIVE-ANCHOR]: 60s → 15s. The chart response rides the SAME
 // futures-candle cache as the board (12s TTL for 1m/5m/15m), so a 15s
@@ -908,12 +913,13 @@ const _chartCache = new Map();
 // forming bar's close still rides the CoinDCX WS overlay per READ.
 const CHART_TTL_MS = 15_000;
 const CHART_TTL_1M_MS = 8_000;
+const CHART_TTL_4H_MS = 30_000;
 const CHART_CACHE_MAX = 64;
 
 export async function chartCandles(symbol, market, tf, opts = {}) {
   const mkt = String(market || 'INDIA').toUpperCase();
   const t = String(tf || '15m').toLowerCase();
-  if (!CHART_TFS.has(t)) return { ok: false, error: 'tf must be one of 1m/5m/15m/1h/1d' };
+  if (!CHART_TFS.has(t)) return { ok: false, error: 'tf must be one of 1m/5m/15m/1h/4h/1d' };
   const sym = String(symbol || '').toUpperCase().trim();
   if (!sym || sym.length > 16) return { ok: false, error: 'bad symbol' };
   const ltp = Number(opts.ltp);
@@ -925,7 +931,7 @@ export async function chartCandles(symbol, market, tf, opts = {}) {
   // v21.55.3: 1m anchors expire faster — a 15s-old 1m series can be
   // two full bars behind the tape; the WS overlay cannot fix a
   // missed roll beyond one bar.
-  let base = hit && now - hit.at < (t === '1m' ? CHART_TTL_1M_MS : CHART_TTL_MS) ? hit.payload : null;
+  let base = hit && now - hit.at < (t === '1m' ? CHART_TTL_1M_MS : t === '4h' ? CHART_TTL_4H_MS : CHART_TTL_MS) ? hit.payload : null;
   // v21.23.9 [F2]: cache-hit fetchedAt honesty — pehle har read `now`
   // bolta tha jabki forming bar `hit.at` ka freeze tha.
   const dataAt = base && hit ? hit.at : now;
@@ -977,7 +983,7 @@ export async function chartCandles(symbol, market, tf, opts = {}) {
   return {
     ok: true, symbol: sym, market: mkt, tf: t, bars: candles.length,
     candles, scaled: scale, fetchedAt: dataAt,
-    tfMs: t === '1m' ? 60_000 : t === '5m' ? 300_000 : t === '15m' ? 900_000 : t === '1h' ? 3_600_000 : 86_400_000,
+    tfMs: t === '1m' ? 60_000 : t === '5m' ? 300_000 : t === '15m' ? 900_000 : t === '1h' ? 3_600_000 : t === '4h' ? 14_400_000 : 86_400_000,
   };
 }
 

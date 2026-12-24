@@ -2752,10 +2752,23 @@ export interface OiSpurtsPayload {
   spurts: OiSpurt[]; asOf: number; note: string;
 }
 export interface PremiumCandleRow { time: number; open: number; high: number; low: number; close: number; volume: number }
+export interface PremiumCandleSignal {
+  direction: 'BULLISH' | 'BEARISH'; leg: 'BUY CE' | 'BUY PE';
+  score: number; grade: string; signalState: 'STRONG' | 'NEAR' | 'NO';
+  ptsToStrong: number;
+  missing: Array<{ id: string; label: string; lostPts: number; maxPts: number }>;
+  layers: Array<{ id: string; ok: boolean; pts: number; maxPts: number; label: string }>;
+  indicators: Record<string, number | string | null>;
+  entry: number | null; sl: number | null; t1: number | null; t2: number | null;
+  rr: number | null; atr: number | null;
+  liveLtp: number | null; asOf: number; interval: string;
+}
 export interface PremiumCandlesPayload {
   ok: boolean; symbol: string; expiry: string; strike: number;
   side: 'CE' | 'PE'; tradingSymbol: string; interval: string;
   candles: PremiumCandleRow[]; count: number; source: string;
+  live: { ltp: number; tickAgeMs: number; asOf: number } | null;
+  signal: PremiumCandleSignal | null;
 }
 export interface HeatmapPayload {
   ok: boolean; asOf: number; marketOpen: boolean;

@@ -127,12 +127,25 @@ describe('v21.26.0 B) futures-domain candles — no silent spot fallback', () =>
     expect(ucv).toContain('return await fetchBinanceFutKlines(base, tf)');
   });
 
-  it('v21.26.5: main FUTURES board candle chain falls back to USDT-M futures (never an empty board on a CoinDCX candle WAF blip)', () => {
+  it('v21.51.1: board + deep FUTURES share the USDT-M candle fallback chain (never an empty board/deep run on a CoinDCX candle WAF blip)', () => {
     const signals = read('server/ai/signals.js');
-    const leg1 = signals.indexOf("fetchFuturesCandles(futuresPairFor(b), '60')");
-    const leg2 = signals.indexOf("fetchBinanceFutKlines(b, '60')");
+    const helperStart = signals.indexOf('async function fetchFuturesCandleChain');
+    const helperEnd = signals.indexOf('const r2 = ', helperStart);
+    const helper = signals.slice(helperStart, helperEnd);
+    // chain order inside the shared helper: CoinDCX perp -> Binance/Bybit USDT-M -> metals -> Yahoo
+    const leg1 = helper.indexOf('fetchFuturesCandles(futuresPairFor(base), resolution, limit)');
+    const leg2 = helper.indexOf('fetchBinanceFutKlines(base, resolution, limit)');
     expect(leg1).toBeGreaterThan(-1);
-    expect(leg2).toBeGreaterThan(leg1); // fallback sits AFTER the CoinDCX perp leg
+    expect(leg2).toBeGreaterThan(leg1);
+    // BOTH the board scan and the deep/exec path call the shared chain (deep used
+    // to call fetchFuturesCandles alone -> daily TV ind -> NEUTRAL on fresh exec).
+    expect(signals).toContain("return fetchFuturesCandleChain(b, ltp, tv?.[b] || null, '60', 300);");
+    expect(signals).toContain("const candles = await fetchFuturesCandleChain(sym, _ltpDeep, tv?.[sym] || null, '60', 300, candles0);");
+    // board-vs-deep pass-1 LTF revival parity (smc/structure/pattern/sr/volume/volatility)
+    const deepStart = signals.indexOf('async function _computeDeepSignal');
+    const deep = signals.slice(deepStart);
+    expect(deep).toContain('DEEP == BOARD PASS-1 PARITY');
+    expect(deep).toContain('if (ctx) attachSuperCtx(ctx, tv?.[sym] || null, candles);');
   });
 
   it('v21.26.5: an empty scan cannot overwrite a last-GOOD board cache (auto-lane poison guard)', () => {

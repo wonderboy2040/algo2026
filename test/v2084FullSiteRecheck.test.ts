@@ -416,11 +416,12 @@ describe('v20.8.4 F. source contracts (deploy/bat/frontend/bot.mjs)', () => {
     expect(idx).not.toContain("'llama-3.3-70b-versatile'");
     expect(idx).toContain('saveDelta'); // delta persistence contract
   });
-  it('useBots: token-expiry probe + reconnect backfill present', () => {
-    const u = read('app/src/components/bots/useBots.ts');
-    expect(u).toContain("apiFetch('/api/bots/status')");
-    expect(u).toContain("apiFetch('/api/bots/events?limit=500')");
-    expect(u).toContain('coerceStatus');
+  it('bots routes: status/events endpoints + stop/start literals present (useBots hook removed v21.51: BotsTab is F&O backtest desk; backend /api/bots/* stays for botlabDualArms)', () => {
+    const r = read('app/server/bots/routes.js');
+    expect(r).toContain("app.get('/api/bots/status'");
+    expect(r).toContain("app.get('/api/bots/events'");
+    expect(r).toContain("app.post('/api/bots/stop/:bot'");
+    expect(r).toContain("app.post('/api/bots/start/:bot'");
   });
   it('supervisor: POSIX npm tree-kill + node gate present', () => {
     const s = read('app/server/supervisor.js');

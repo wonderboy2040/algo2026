@@ -179,13 +179,15 @@ export function recheckRow(row, liveLtp) {
   // 3) structure break — the trigger level the entry broke is lost again.
   //    Only meaningful for rows that actually fired (triggerFired) and carry
   //    a level; old board rows without the field stay on the legacy path.
-  //    v21.38.0: a 0.05×ATR buffer keeps a wick from stamping the state.
+  //    v21.57.0: 0.5×ATR buffer — a 0.05×ATR buffer stamped STRUCTURE_BREAK
+  //    on routine wicks inside the trigger bar's own range (same fix as
+  //    preEntryGate); a genuine loss of the level needs half an ATR.
   const atr = resolveRowAtr(row);
   const entry = _num(row.entry);
   const triggerLevel = _num(row.triggerLevel);
   if (row?.triggerFired === true && triggerLevel != null && triggerLevel > 0
     && atr != null && atr > 0) {
-    const buffer = atr * 0.05;
+    const buffer = atr * 0.5;
     const broke = long ? px < triggerLevel - buffer : px > triggerLevel + buffer;
     if (broke) {
       return {

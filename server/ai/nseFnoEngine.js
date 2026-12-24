@@ -530,12 +530,12 @@ function _stampExitCooldown(state, mode, underlying, optType, reason) {
     sl,
     reason: String(reason || '').slice(0, 120),
   };
-  // v21.54 [FRESH-SETUP RESET]: an SL exit invalidates any earlier reset —
-  // re-entry now needs a new setup to appear AFTER this exit.
-  if (sl) {
-    if (!state.setupResets || typeof state.setupResets !== 'object') state.setupResets = {};
-    delete state.setupResets[key];
-  }
+  // v21.54 [FRESH-SETUP RESET]: ANY exit invalidates any earlier reset —
+  // re-entry now needs a new setup to appear AFTER this exit. (Manual
+  // closes used to leave a stale reset stamp, so the reset gate passed
+  // on the very same card seconds after the user closed it.)
+  if (!state.setupResets || typeof state.setupResets !== 'object') state.setupResets = {};
+  delete state.setupResets[key];
 }
 
 // ============================================================
@@ -633,6 +633,7 @@ function _fnoCooldownDecision(state, cfg, symbol, optType, nowMs = Date.now()) {
   const postSlMs = Math.max(0, postSlMin) * 60_000;
   let blockedUntil = 0;
   const slExitTimes = [];
+  const exitTimes = [];
 
   const entryStamp = Number(state.cooldowns?.[key]) || 0;
   if (entryStamp > 0) blockedUntil = Math.max(blockedUntil, entryStamp + cooldownMs);
@@ -642,6 +643,7 @@ function _fnoCooldownDecision(state, cfg, symbol, optType, nowMs = Date.now()) {
     const sl = stamped.sl === true || _isSlLikeCloseReason(stamped.reason);
     const wait = sl ? Math.max(cooldownMs, postSlMs) : cooldownMs;
     blockedUntil = Math.max(blockedUntil, Number(stamped.at) + wait);
+    exitTimes.push(Number(stamped.at));
     if (sl) slExitTimes.push(Number(stamped.at));
   }
 
@@ -651,6 +653,7 @@ function _fnoCooldownDecision(state, cfg, symbol, optType, nowMs = Date.now()) {
     const sl = _isSlLikeCloseReason(reason);
     const wait = sl ? Math.max(cooldownMs, postSlMs) : cooldownMs;
     blockedUntil = Math.max(blockedUntil, closedAt + wait);
+    exitTimes.push(closedAt);
     if (sl) slExitTimes.push(closedAt);
   };
 
@@ -673,8 +676,14 @@ function _fnoCooldownDecision(state, cfg, symbol, optType, nowMs = Date.now()) {
     }
   }
   const latestSlExitAt = slExitTimes.length ? Math.max(...slExitTimes) : 0;
+  const latestExitAt = exitTimes.length ? Math.max(...exitTimes) : 0;
   const resetAt = Number(state.setupResets?.[key]) || 0;
-  const needsReset = latestSlExitAt > 0 && !(resetAt >= latestSlExitAt);
+  // Reset gate applies to ANY exit (SL or manual), not only SL exits:
+  // a manual close of the same setup must also require a fresh setup
+  // before re-entry, else the board re-fires the identical card seconds
+  // after the user closed it. (Live 2026-12-24: manual closes never
+  // stamped setupResets, so the reset gate never evaluated.)
+  const needsReset = latestExitAt > 0 && !(resetAt >= latestExitAt);
   const timeBlocked = blockedUntil > nowMs;
   const resetBlocked = !timeBlocked && needsReset;
   return {
@@ -841,6 +850,60 @@ async function _checkAngelSlAlreadyFilled(slOrderId) {
     }
   } catch { /* ignore status lookup error */ }
   return null;
+}
+
+/**
+ * Reconcile UNKNOWN live rows against the broker. A placeOrder response
+ * with no parseable order id used to mint an UNKNOWN row with
+ * entryOrderId=null (live 2026-12-24: broker order book was empty, yet
+ * the row counted as an open position forever — blocking every later
+ * live entry on per-underlying / bucket / combined-risk caps). No-id
+ * rows were never confirmed at the broker, so they close locally here;
+ * id-bearing rows are settled against the broker position book
+ * (held → OPEN, not held → CLOSED). Broker fetch failure leaves rows
+ * untouched — never guess on a live book.
+ */
+async function _reconcileUnknownLivePositions(state) {
+  const unknowns = (state.livePositions || []).filter(p => p.status === 'UNKNOWN');
+  if (!unknowns.length || !angelConnected()) return false;
+  let brokerPos = null; // null = position book unreadable → leave rows alone
+  try {
+    const arr = await angelPositions();
+    brokerPos = new Map((Array.isArray(arr) ? arr : []).map(x => [String(x?.symboltoken || x?.tradingsymbol || ''), Number(x?.netqty ?? x?.qty ?? 0)]));
+  } catch { brokerPos = null; }
+  let dirty = false;
+  for (const p of unknowns) {
+    if (!p.entryOrderId) {
+      p.status = 'CLOSED';
+      p.closedAt = Date.now();
+      p.closePrice = Number(p.peakPrice) || Number(p.entryPrice) || 0;
+      p.pnlINR = 0;
+      p.netPnlINR = 0;
+      p.closeReason = 'PHANTOM_UNKNOWN_NO_ORDER_ID — Angel One returned no order id; no broker order confirmed';
+      pushEvent(state, { kind: 'LIVE_CLOSE', symbol: p.underlying, contract: p.tradingSymbol, pnlINR: 0, reason: p.closeReason });
+      dirty = true;
+      continue;
+    }
+    if (!brokerPos) continue;
+    const held = brokerPos.get(String(p.token || '')) ?? brokerPos.get(String(p.tradingSymbol || ''));
+    if (held && Math.abs(held) >= Math.max(1, Math.floor((p.qty || 0) * 0.5))) {
+      p.status = 'OPEN';
+      p.note = `Reconciled OPEN from Angel One position book (${held} units held)`;
+      pushEvent(state, { kind: 'LIVE_RECONCILED', symbol: p.underlying, contract: p.tradingSymbol, reason: p.note });
+      dirty = true;
+    } else {
+      p.status = 'CLOSED';
+      p.closedAt = Date.now();
+      p.closePrice = Number(p.peakPrice) || Number(p.entryPrice) || 0;
+      p.pnlINR = 0;
+      p.netPnlINR = 0;
+      p.closeReason = 'UNKNOWN_RECONCILED_NO_BROKER_POSITION — entry order not held at Angel One';
+      pushEvent(state, { kind: 'LIVE_CLOSE', symbol: p.underlying, contract: p.tradingSymbol, pnlINR: 0, reason: p.closeReason });
+      dirty = true;
+    }
+  }
+  if (dirty) saveNseFnoState(state);
+  return dirty;
 }
 
 async function _openPaperOption(candidate, liveLtp, lots, sourceLabel) {
@@ -1052,7 +1115,16 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
     return { ok: false, error: `Angel One F&O order rejected: ${e?.message || e}` };
   }
 
-  const verify = await _angelVerifyOptionFill(entryResp?.orderId || entryResp?.uniqueOrderId, contract.tradingSymbol);
+  const entryOrderId = entryResp?.orderId || entryResp?.uniqueOrderId || null;
+  if (!entryOrderId) {
+    // placeOrder acked but carried NO order id — fill is unconfirmable.
+    // Do NOT mint a phantom UNKNOWN row that blocks every later entry;
+    // fail loudly (broker order book was empty in the 2026-12-24 case).
+    pushEvent(state, { kind: 'LIVE_FAILED', symbol: candidate.symbol, contract: contract.tradingSymbol, reason: 'Angel One placeOrder returned no order id — fill unconfirmed, no position recorded' });
+    saveNseFnoState(state);
+    return { ok: false, error: `Angel One placeOrder returned no order id for ${contract.tradingSymbol} — fill unconfirmed; check Angel One app before retrying` };
+  }
+  const verify = await _angelVerifyOptionFill(entryOrderId, contract.tradingSymbol);
   if (!verify.verified) {
     if (verify.status === 'REJECTED' || verify.status === 'CANCELLED') {
       pushEvent(state, { kind: 'LIVE_REJECTED', symbol: candidate.symbol, contract: contract.tradingSymbol, reason: verify.rejectReason || verify.status });
@@ -1418,6 +1490,10 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
   return _withLock(async () => {
     const cfg = loadNseFnoConfig();
     const state = loadNseFnoState();
+    // Heal phantom UNKNOWN rows first — they must not block new live
+    // entries (see _reconcileUnknownLivePositions). Runs every watcher
+    // tick (3s) so a stray row self-clears within seconds.
+    await _reconcileUnknownLivePositions(state).catch(() => {});
     const open = (state.livePositions || []).filter(p => p.status === 'OPEN');
     const paperList = _paperFn('getOpenPaperTradesFast')?.('INDIA') ?? getPaperSummary()?.open ?? [];
     const paperOpen = paperList.filter(t => t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
@@ -1937,21 +2013,34 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
     const trades = Array.isArray(board?.trades) ? board.trades : [];
     // v21.54: after an SL-like exit, observe when the stale setup disappears
     // so only a genuinely fresh setup can re-qualify after the lockout.
-    _observeFnoSetupResets(state, cfg, trades, Date.now());
+    // MUST persist: the reset stamp is what clears needsReset on later ticks;
+    // without the save, setupResets stayed {} forever and the reset gate
+    // could never open (live 2026-12-24).
+    if (_observeFnoSetupResets(state, cfg, trades, Date.now())) saveNseFnoState(state);
 
     const paperOpen = _paperFn('getOpenPaperTradesFast')?.('INDIA') ?? getPaperSummary()?.open ?? [];
     const fnoPaperOpen = paperOpen.filter(t => t.assetKind === 'OPTION' && (t.underlying === 'NIFTY' || t.underlying === 'SENSEX'));
+    await _reconcileUnknownLivePositions(state).catch(() => {});
     const liveOpen = (state.livePositions || []).filter(p => p.status === 'OPEN' || p.status === 'UNKNOWN');
-    const modeOpen = cfg.mode === 'live' ? liveOpen : fnoPaperOpen;
+    // AUTO slot cap counts ONLY auto-opened trades. Manual paper trades
+    // (source 'nse-fno-paper') are deliberate user risk — they must not
+    // starve the auto engine: live 2026-12-24 had 4 manual opens vs cap 2,
+    // so every auto tick reported "slots full (4/2)" and never scanned.
+    // Manual opens still count via the combined-risk budget below (not
+    // the slot check, bucket cap, or dup-strike guard).
+    const isAutoPaper = (t) => String(t?.source || '').startsWith('nse-fno-auto-paper');
+    const autoModeOpen = cfg.mode === 'live' ? liveOpen : fnoPaperOpen.filter(isAutoPaper);
 
-    if (modeOpen.length >= cfg.maxOpenPositions) {
-      state.lastDecision = { at: Date.now(), action: 'IDLE', reason: `Max open ${cfg.mode} F&O slots full (${modeOpen.length}/${cfg.maxOpenPositions})` };
+    if (autoModeOpen.length >= cfg.maxOpenPositions) {
+      state.lastDecision = { at: Date.now(), action: 'IDLE', reason: `Max open ${cfg.mode} F&O auto slots full (${autoModeOpen.length}/${cfg.maxOpenPositions})` };
       saveNseFnoState(state);
-      return { ok: true, idle: 'max-open-positions', openCount: modeOpen.length };
+      return { ok: true, idle: 'max-open-positions', openCount: autoModeOpen.length };
     }
 
     const minScore = cfg.mode === 'live' ? Math.max(80, cfg.minAiScore) : cfg.minAiScore;
     const pickCaps = computeFnoRiskCaps(cfg);
+    // Risk budget still sees ALL open F&O positions (manual included).
+    const modeOpen = cfg.mode === 'live' ? liveOpen : fnoPaperOpen;
     const modeOpenRiskINR = computeFnoOpenRiskINR(modeOpen, cfg.mode === 'live' ? 'live' : 'paper');
 
     // v21.54: risk caps are enforced while PICKING too, so an oversized first
@@ -1986,10 +2075,18 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       if (!freshEntriesAllowedFor('INDIA', { isOption: true, isExpiryDay: c.dte === 0 })) return false;
 
       // v21.54 [CORRELATED BUCKET]: NIFTY + SENSEX share one exposure bucket.
+      // Bucket cap applies to AUTO opens only — a manual trade on one
+      // index must not permanently veto the other index's auto setups.
+      // The cap is the GLOBAL maxOpenPositions (2), not maxPerUnderlying
+      // (1): with maxPerUnderlying=1 a single open auto trade blocked the
+      // other index forever (live 2026-12-24: NIFTY25350 open, every
+      // Sensex card rejected by sameBucket>=1). The slot check above
+      // already enforces the global cap; the bucket cap only needs to
+      // prevent one index from taking both slots.
       const bucket = fnoCorrelatedBucket(c.symbol);
-      const sameBucket = modeOpen.filter(p => fnoCorrelatedBucket(p.underlying || p.symbol) === bucket).length;
-      if (sameBucket >= cfg.maxPerUnderlying) return false;
-      const dupSym = modeOpen.some(
+      const sameBucket = autoModeOpen.filter(p => fnoCorrelatedBucket(p.underlying || p.symbol) === bucket).length;
+      if (sameBucket >= Math.max(cfg.maxOpenPositions, cfg.maxPerUnderlying)) return false;
+      const dupSym = autoModeOpen.some(
         p => p.underlying === c.symbol && p.optType === c.type && Math.round(p.strike) === Math.round(c.strike),
       );
       if (dupSym) return false;
@@ -2511,8 +2608,10 @@ export function ensureNseFnoSniperArmed(deps, sendTelegram = null) {
       // 2. Auto-trade SNIPER entry check when armed & open slot free
       if (!cfg.enabled) return;
       if (now - _sniperLastEntryAt < 2_500) return;
-      const modeOpen = cfg.mode === 'live' ? liveOpen : paperOpen;
-      if (modeOpen.length >= cfg.maxOpenPositions) return;
+      // Same rule as the tick: manual paper opens never block the sniper.
+      const sniperModeOpen = cfg.mode === 'live' ? liveOpen
+        : paperOpen.filter(t => String(t?.source || '').startsWith('nse-fno-auto-paper'));
+      if (sniperModeOpen.length >= cfg.maxOpenPositions) return;
       const boardSnap = _liveBoardForGuards(25_000);
       if (!boardSnap?.trades?.length) return;
       const hitCand = boardSnap.trades.find(c => {

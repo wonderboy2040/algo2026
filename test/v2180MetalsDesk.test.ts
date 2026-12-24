@@ -308,7 +308,10 @@ describe('v21.8.0 [F] source wiring contracts', () => {
     expect(s).toMatch(/if \(mkt === 'METALS'\) \{\s*\n\s*for \(const s of signals\) s\.market = 'FUTURES';/); // domain stamp
     expect(s).toMatch(/raw === 'FUTURES' \|\| raw === 'METALS' \? 'FUTURES'/);      // deep mapper
     expect(s).toMatch(/mkt === 'GLOBALFUTURES' \|\| mkt === 'METALS'/);             // 15m tape branch
-    expect(s).toMatch(/isMetalsBase\(b\)/);                                        // fapi candle fallback
+    // v21.51.1: the board candle branch now routes through the SHARED
+    // fetchFuturesCandleChain helper, whose metals leg is isMetalsBase(base).
+    expect(s).toMatch(/isMetalsBase\(base\)/);                                      // fapi candle fallback
+    expect(s).toMatch(/fetchFuturesCandleChain\(b, ltp/);                            // shared board chain
     expect(s).toMatch(/fetchMetalsPrices\(\)/);                                    // metals price fallback
     expect(s).toMatch(/metals-fixed/);                                              // universeMode honesty
   });

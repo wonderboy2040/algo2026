@@ -249,6 +249,32 @@ async function fetchMetalsCandleChain(base, resolution, ltp, limit = 300) {
   return rescaleCandlesToLtp(y, ltp, 1) || y;
 }
 
+// v21.51.1 [DEEP/BACKTEST PARITY]: ONE futures 1h/15m candle chain shared by
+// the board scan AND the single-symbol deep run (the execution gauntlet's
+// signal source). Pehle deep path sirf CoinDCX pcode=f leg padhta tha; CoinDCX
+// 429/WAF hote hi ctx.ind TV DAILY indicators par gir jata tha (EMA20/50 daily,
+// RSI daily) aur fresh committee board ke ACTION pick ko NEUTRAL/WATCH bana
+// deta tha -> har agent entry "grade NEUTRAL" pe reject. Ab dono ek hi chain
+// chalate hain: CoinDCX -> Binance fapi/Bybit -> metals fapi/Yahoo COMEX ->
+// Yahoo 1h rescaled.
+async function fetchFuturesCandleChain(base, ltp, tvRow, resolution = '60', limit = 300, first = null) {
+  const good = (x) => Array.isArray(x) && x.length >= 30;
+  let c = first;
+  if (!good(c)) c = await fetchFuturesCandles(futuresPairFor(base), resolution, limit).catch(() => null);
+  if (good(c)) return c;
+  const bf = await fetchBinanceFutKlines(base, resolution, limit).catch(() => null);
+  if (good(bf)) return bf;
+  if (isMetalsBase(base)) {
+    const m = await fetchMetalsCandleChain(base, resolution, ltp, limit).catch(() => null);
+    if (good(m)) return m;
+    return null;
+  }
+  const y = await fetchYahooIntradayCandles(base, 'FUTURES').catch(() => null);
+  if (!good(y)) return null;
+  const usd = tvRow?.usdPrice;
+  return rescaleCandlesToLtp(y, ltp, usd > 0 && ltp > 0 ? ltp / usd : 1) || y;
+}
+
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 
 // ---------------- caches ----------------
@@ -1779,27 +1805,7 @@ async function _computeBoard(mkt, deps, opts = {}) {
     const candleMap = await loadCandlesBounded(universe, (b) => (async () => {
       const ltp = futMap.get(b)?.last;
       if (!(ltp > 0)) return null;
-      const c = await fetchFuturesCandles(futuresPairFor(b), '60').catch(() => null);
-      if (Array.isArray(c) && c.length >= 30) return c;
-      // v21.26.5 [FUTURES BOARD CANDLE FALLBACK]: CoinDCX candle legs
-      // (WAF / endpoint drift) dark hone par main AI-BOARD dead nahi hota —
-      // Binance USDT-M fapi -> Bybit linear perp, SAME USDT futures domain
-      // (spot fallback nahi). Isi absence me board har kuch second me
-      // "No futures data" empty payload cache kar deta tha aur MTF auto
-      // lane ko "main AI-BOARD grade UNKNOWN" dikhta tha.
-      const bf = await fetchBinanceFutKlines(b, '60').catch(() => null);
-      if (Array.isArray(bf) && bf.length >= 30) return bf;
-      if (isMetalsBase(b)) {
-        // v21.9.0: fapi (FIXED interval mapping) → Yahoo COMEX rescaled —
-        // chaar-leg candle chain, Binance geo-block ke against bhi zinda.
-        const m = await fetchMetalsCandleChain(b, '60', ltp).catch(() => null);
-        if (Array.isArray(m) && m.length >= 30) return m;
-        return null; // metals: Yahoo intraday map me XAU/XAG nahi — chain last leg Yahoo COMEX hai
-      }
-      const y = await fetchYahooIntradayCandles(b, 'FUTURES').catch(() => null);
-      // USDT ≈ USD: expected scale ≈ ltp / tv.usdPrice (≈ 1)
-      const usd = tv?.[b]?.usdPrice;
-      return rescaleCandlesToLtp(y, ltp, usd > 0 ? ltp / usd : 1);
+      return fetchFuturesCandleChain(b, ltp, tv?.[b] || null, '60', 300);
     })());
     // v10.6 WICK GUARD (Pro Upgrade #3): perp LTPs validated against
     // Binance perps (1:1 USDT domain) before any card may be built.
@@ -3122,11 +3128,13 @@ async function _computeDeepSignal(sym, mkt, deps, opts, cacheKey) {
     const row = (Array.isArray(futRows) ? futRows : []).find(x => x.base === sym);
     // metals price fallback (CoinDCX RT down → fapi ticker → gold-api → Yahoo)
     const row2 = row?.last > 0 ? row : (isMetalsBase(sym) ? (await fetchMetalsPrices().catch(() => null) || []).find(x => x.base === sym) : null);
-    let candles = candles0;
-    if ((!Array.isArray(candles) || candles.length < 30) && isMetalsBase(sym)) {
-      // v21.9.0: full chain (fapi FIXED → Yahoo COMEX rescaled onto ltp)
-      candles = await fetchMetalsCandleChain(sym, '60', row2?.last || 0).catch(() => null);
-    }
+    // v21.51.1 [DEEP/BACKTEST PARITY]: board jaisi poori candle chain —
+    // CoinDCX candle leg dark (429/WAF) ho to bhi deep committee 1h candles
+    // par vote karti hai, TV daily indicators par nahi. Pehle yahan sirf
+    // fetchFuturesCandles tha -> null -> ctx.ind daily -> board ACTION pick
+    // fresh run me NEUTRAL/WATCH ban jata tha aur agent entry reject hoti thi.
+    const _ltpDeep = row2?.last > 0 ? row2.last : (Number(tv?.[sym]?.usdPrice) > 0 ? Number(tv[sym].usdPrice) : 0);
+    const candles = await fetchFuturesCandleChain(sym, _ltpDeep, tv?.[sym] || null, '60', 300, candles0);
     ctx = buildFuturesCtxSync(sym, tv[sym], row2, candles, regime);
     // v12.7 (recheck R1-#2): attach the raw TV row on the FUTURES deep
     // ctx too — the 15m tape fetch below reads ctx.__tv for its
@@ -3136,6 +3144,7 @@ async function _computeDeepSignal(sym, mkt, deps, opts, cacheKey) {
     // unusable hone par null return karta hai) — India branch guard karta
     // tha, ye nahi karta tha → TypeError → /api/ai/deep 500.
     if (ctx && tv?.[sym]) ctx.__tv = tv[sym];
+    if (ctx) attachSuperCtx(ctx, tv?.[sym] || null, candles);
   } else if (mkt === 'GLOBALFUTURES') {
     // v10.4: the deep dive on a global name — quotes + candles from the
     // desk's own feed (Yahoo for the real names, synthetic for SPACEX).
@@ -3145,6 +3154,7 @@ async function _computeDeepSignal(sym, mkt, deps, opts, cacheKey) {
       gf.fetchGlobalCandles(sym).catch(() => null),
     ]);
     ctx = gf.buildGlobalCtxSync(sym, quotes?.get(sym) || null, candles, regime);
+    if (ctx) attachSuperCtx(ctx, { ltp: ctx.ltp, usdPrice: ctx.ltp }, candles);
   } else if (mkt === 'CRYPTO') {
     const { fetchCoinDcxTickers } = await import('../cryptoStream.js');
     // v11.2: tv + INR price first, THEN the candle chain — the rescale
@@ -3184,6 +3194,7 @@ async function _computeDeepSignal(sym, mkt, deps, opts, cacheKey) {
     // galat". The board card and the deep card now vote identically.
     // v21.4.1 [A4]: ctx null guard (bharosa India branch jaisa hi).
     if (ctx && tv?.[sym]) ctx.__tv = tv[sym];
+    if (ctx) attachSuperCtx(ctx, tv?.[sym] || null, candles);
   } else {
     const tv = await fetchTVIndiaBatch([sym]).catch(() => ({}));
     if (tv[sym]) {
@@ -3283,6 +3294,59 @@ async function _computeDeepSignal(sym, mkt, deps, opts, cacheKey) {
       ),
     ),
   );
+  // v21.51.1 [DEEP == BOARD PASS-1 PARITY]: board scan apne har ctx par
+  // LTF candles se SMC / structure / pattern / SR / volume / volatility
+  // ke abstained seats revive karta hai (signals.js _computeBoard pass-1).
+  // Deep path me ye block KABHI nahi tha -> wahi 1h candles hone par bhi
+  // pattern/sr/volume/volatility/classic abstain reh jaate the aur fresh
+  // execution consensus board se kam/neutral aata tha. Ab exact same
+  // revival + weights (regime tilt included) deep me bhi lagta hai.
+  {
+    const adP1 = adaptiveMultipliers(_ledgerModelStats());
+    const regimeLblP1 = regimeWeightsEnabled() ? classifyRegimeFor(regime, mkt) : null;
+    // v21.51.1: GLOBALFUTURES ctx me candle array 1d/1h mix ho sakti hai —
+    // pass-1 revival sirf LTF candle-bearing ctx pe (board jaisi rule).
+    if (ctx?.candles && Array.isArray(ctx.candles) && ctx.candles.length >= 30 && ctx.__ltfInd) {
+      const li = ctx.__ltfInd;
+      const smcV = smcVote(ctx.candles);
+      if (smcV && smcV.dir !== 0 && (smcV.conf || 0) > 0) {
+        const reg = MODELS.find(m => m.id === 'smc');
+        const idx = votes.findIndex(v => v.id === 'smc');
+        if (idx >= 0) votes.splice(idx, 1);
+        votes.push({ id: 'smc', name: reg.name, role: reg.role, weight: reg.weight * (adP1?.smc?.mul ?? 1) * regimeMulFor(regimeLblP1, 'smc'), ...smcV });
+        ctx.__smc = { dir: smcV.dir, conf: smcV.conf };
+      }
+      if (Array.isArray(ctx.candles) && ctx.candles.length >= 60) {
+        const structV = structurePro({ ...ctx, ind: { ...li } });
+        if (structV && structV.dir !== 0 && (structV.conf || 0) > 0) {
+          const reg2 = MODELS.find(m => m.id === 'structure');
+          const idx2 = votes.findIndex(v => v.id === 'structure');
+          if (idx2 >= 0) votes.splice(idx2, 1);
+          votes.push({ id: 'structure', name: reg2.name, role: reg2.role, weight: reg2.weight * (adP1?.structure?.mul ?? 1) * regimeMulFor(regimeLblP1, 'structure'), ...structV });
+          ctx.__structure = { dir: structV.dir, conf: structV.conf };
+        }
+      }
+      const relVol = li.avgVolume20 > 0 ? (li.volume || 0) / li.avgVolume20 : null;
+      const ltfCtxP1 = {
+        ...ctx,
+        ltp: Number.isFinite(li.ltp) && li.ltp > 0 ? li.ltp : ctx.ltp,
+        ind: { ...li, relVolume: relVol },
+        candles: ctx.candles,
+      };
+      for (const mid of ['pattern', 'sr', 'volume', 'volatility']) {
+        const m = MODELS.find(x => x.id === mid);
+        if (!m || typeof m.fn !== 'function') continue;
+        const pIdx = votes.findIndex(v => v.id === mid);
+        const pAbstained = pIdx >= 0 && votes[pIdx].dir === 0;
+        if (pIdx >= 0 && !pAbstained) continue;
+        const v2 = m.fn(ltfCtxP1);
+        if (v2 && v2.dir !== 0 && (v2.conf || 0) > 0) {
+          if (pIdx >= 0) votes.splice(pIdx, 1);
+          votes.push({ id: mid, name: m.name, role: m.role, weight: m.weight * (adP1?.[mid]?.mul ?? 1) * regimeMulFor(regimeLblP1, mid), ...v2, revived: true });
+        }
+      }
+    }
+  }
   // ---------------- v6.12 pass-2 deep enrichment ----------------
   // LTF candles: 15m (India) / 1h (crypto) — SMC + MTF + structure
   // stop + edge stats. Tries the ctx candles first (crypto deep path

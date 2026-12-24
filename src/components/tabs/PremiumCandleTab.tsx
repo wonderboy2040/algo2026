@@ -24,10 +24,10 @@ import {
 import { apiFetch, getProxyBase } from '../../utils/api';
 import type {
   NseFnoBoardCandidate, PremiumFlowPayload, OiSpurtsPayload,
-  PremiumCandlesPayload, HeatmapPayload, ScalperV3Payload,
+  PremiumCandlesPayload, PremiumCandleSignal, HeatmapPayload, ScalperV3Payload,
 } from '../aitrading/types';
 
-type Layer = { id: string; ok: boolean; label: string };
+type Layer = { id: string; ok: boolean; pts?: number; maxPts?: number; label: string };
 type Leg = {
   optType: 'CE' | 'PE';
   available?: boolean;
@@ -42,10 +42,16 @@ type Leg = {
   sl?: number | null;
   t1?: number | null;
   t2?: number | null;
-  lastBar?: { time: number; open: number; high: number; low: number; close: number; volume: number } | null;
+  lastBar?: { time: number; open: number; high: number; low: number; close: number; volume: number; live?: boolean } | null;
   layers?: Layer[];
   indicators?: Record<string, number | string | null>;
-  bars?: Array<{ time: number; open: number; high: number; low: number; close: number; volume: number }>;
+  bars?: Array<{ time: number; open: number; high: number; low: number; close: number; volume: number; live?: boolean }>;
+  missing?: Array<{ id: string; label: string; lostPts: number; maxPts: number }>;
+  ptsToStrong?: number;
+  signalState?: 'STRONG' | 'NEAR' | 'NO';
+  blockedBy?: string[];
+  live?: boolean;
+  liveAt?: number | null;
 };
 
 type Signal = {
@@ -66,6 +72,9 @@ type Signal = {
   reasons: string[];
   regimeBlocked?: boolean;
   regime?: string;
+  indicators?: Record<string, number | string | null>;
+  atr?: number | null;
+  lastBar?: { time: number; open: number; high: number; low: number; close: number; volume: number } | null;
 };
 
 type DeskRow = {
@@ -85,6 +94,8 @@ type PremiumBoard = {
   source: string;
   angelFeed: boolean;
   marketOpen: boolean;
+  historicalThrottled?: boolean;
+  historicalCooldownSecs?: number;
   generatedAt: string;
   desks: DeskRow[];
   signals: Signal[];
@@ -117,8 +128,32 @@ function heatColor(p: number): string {
 async function fetchJson<T>(path: string, timeoutMs = 20000): Promise<T> {
   const r = await apiFetch(`${getProxyBase()}${path}`, { signal: AbortSignal.timeout(timeoutMs) });
   const j = await r.json().catch(() => ({} as T));
-  if (!r.ok) throw new Error((j as { error?: string })?.error || `HTTP ${r.status}`);
+  if (!r.ok) {
+    // Server errors are { error: { message, correlationId } } — unwrap it so
+    // the UI shows the real reason (e.g. rate-limit) instead of "[object Object]".
+    const e = (j as { error?: { message?: string } | string })?.error;
+    throw new Error(typeof e === 'string' ? e : e?.message || `HTTP ${r.status}`);
+  }
   return j as T;
+}
+
+/** Minutes until the next bar close for a given TF (IST market time). */
+function barCountdown(tf: string): string {
+  const mins = tf === '1' ? 1 : tf === '5' ? 5 : tf === '15' ? 15 : tf === '60' ? 60 : tf === '1d' ? 1440 : 5;
+  const now = new Date();
+  const remain = mins - (now.getMinutes() % mins) - (now.getSeconds() > 0 ? 1 : 0);
+  const mm = Math.max(0, remain - 1);
+  const ss = Math.max(0, 60 - now.getSeconds());
+  return `next bar: ${mm}m ${String(ss).padStart(2, '0')}s`;
+}
+
+function LiveBadge({ live, liveAt }: { live?: boolean; liveAt?: number | null }) {
+  if (!live) return <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-500/15 text-slate-400 border border-slate-500/30">LAST CLOSED BAR</span>;
+  return (
+    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 flex items-center gap-1">
+      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> LIVE {liveAt ? fmtTime(liveAt) : ''}
+    </span>
+  );
 }
 
 function fmtTime(ms: number | null | undefined): string {
@@ -128,7 +163,9 @@ function fmtTime(ms: number | null | undefined): string {
   } catch { return '—'; }
 }
 
-function PremiumChart({ bars, plan }: { bars: Array<{ time: number; open: number; high: number; low: number; close: number; volume: number }>; plan: Leg }) {
+type CandleBar = { time: number; open: number; high: number; low: number; close: number; volume: number; live?: boolean };
+
+function PremiumChart({ bars, plan }: { bars: CandleBar[]; plan: Leg }) {
   const ref = useRef<HTMLDivElement>(null);
   const [svg, setSvg] = useState<string>('');
   useEffect(() => {
@@ -147,14 +184,19 @@ function PremiumChart({ bars, plan }: { bars: Array<{ time: number; open: number
       const x = PAD + i * step;
       const up = b.close >= b.open;
       const col = up ? '#22c55e' : '#ef4444';
+      const isLive = b.live === true;
       parts += `<line x1="${x}" y1="${y(b.high)}" x2="${x}" y2="${y(b.low)}" stroke="${col}" stroke-width="1"/>`;
-      parts += `<rect x="${x - w / 2}" y="${y(Math.max(b.open, b.close))}" width="${w}" height="${Math.max(1, Math.abs(y(b.open) - y(b.close)))}" fill="${col}"/>`;
+      parts += isLive
+        ? `<rect x="${x - w / 2}" y="${y(Math.max(b.open, b.close))}" width="${w}" height="${Math.max(1, Math.abs(y(b.open) - y(b.close)))}" fill="none" stroke="${col}" stroke-width="1.5" stroke-dasharray="2 2"/>`
+        : `<rect x="${x - w / 2}" y="${y(Math.max(b.open, b.close))}" width="${w}" height="${Math.max(1, Math.abs(y(b.open) - y(b.close)))}" fill="${col}"/>`;
     }
     const hline = (v: number | null | undefined, col: string, label: string) => {
       if (v == null || !Number.isFinite(v)) return '';
       return `<line x1="${PAD}" y1="${y(v)}" x2="${W - PAD}" y2="${y(v)}" stroke="${col}" stroke-width="1" stroke-dasharray="4 3"/><text x="${W - PAD - 2}" y="${y(v) - 3}" fill="${col}" font-size="10" text-anchor="end">${label} ${fmtNum(v)}</text>`;
     };
-    setSvg(`<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Premium candles">${parts}${hline(plan.t2, '#f59e0b', 'T2')}${hline(plan.t1, '#22c55e', 'T1')}${hline(plan.sl, '#ef4444', 'SL')}</svg>`);
+    const liveTag = bars.length > 0 && bars[bars.length - 1].live === true
+      ? `<text x="${W - PAD - 2}" y="${PAD + 10}" fill="#22c55e" font-size="10" text-anchor="end">● LIVE FORMING</text>` : '';
+    setSvg(`<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Premium candles">${parts}${hline(plan.t2, '#f59e0b', 'T2')}${hline(plan.t1, '#22c55e', 'T1')}${hline(plan.sl, '#ef4444', 'SL')}${liveTag}</svg>`);
   }, [bars, plan]);
   return <div ref={ref} dangerouslySetInnerHTML={{ __html: svg }} />;
 }
@@ -164,24 +206,31 @@ function LegCard({ leg, symbol }: { leg: Leg; symbol: string }) {
   const gradeColor = leg.grade === 'STRONG' ? 'text-emerald-400 border-emerald-500/40 bg-emerald-500/10'
     : leg.grade === 'WATCH' ? 'text-amber-400 border-amber-500/40 bg-amber-500/10'
     : 'text-slate-400 border-slate-500/30 bg-slate-500/10';
+  const stateBadge = leg.signalState === 'STRONG' ? <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">STRONG ✓</span>
+    : leg.signalState === 'NEAR' ? <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">NEAR — {leg.ptsToStrong} PTS</span>
+    : <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-slate-500/15 text-slate-400 border border-slate-500/30">NO SIGNAL</span>;
   return (
     <div className="quantum-panel p-4 flex flex-col gap-3 min-w-0">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <span className={`text-sm font-bold ${isBull ? 'text-emerald-400' : 'text-rose-400'}`}>
             {isBull ? <TrendingUp size={16} className="inline" /> : <TrendingDown size={16} className="inline" />}
             {isBull ? 'BULLISH' : 'BEARISH'} — BUY {leg.optType}
           </span>
           <span className={`text-[11px] font-bold px-2 py-0.5 rounded border ${gradeColor}`}>
-            {leg.grade ?? '—'} {leg.score ?? ''} / 100
+            {leg.grade ?? '—'} {leg.score ?? ''} / 110
           </span>
+          {stateBadge}
         </div>
-        <span className="text-xs text-slate-500">{symbol} {leg.strike ?? '—'} {leg.expiry ?? ''} · 5m premium</span>
+        <span className="flex items-center gap-2 text-xs text-slate-500">
+          <LiveBadge live={leg.live} liveAt={leg.liveAt} />
+          {symbol} {leg.strike ?? '—'} {leg.expiry ?? ''} · {leg.tfMin ?? 5}m premium · {barCountdown(String(leg.tfMin ?? 5))}
+        </span>
       </div>
       {leg.available ? (
         <>
           <div className="grid grid-cols-4 gap-2 text-center">
-            <div><div className="text-[10px] text-slate-500">ENTRY</div><div className="font-mono font-bold">{fmtNum(leg.entry)}</div></div>
+            <div><div className="text-[10px] text-slate-500">ENTRY {leg.live ? '(LIVE LTP)' : ''}</div><div className="font-mono font-bold">{fmtNum(leg.entry)}</div></div>
             <div><div className="text-[10px] text-rose-400">SL</div><div className="font-mono font-bold text-rose-400">{fmtNum(leg.sl)}</div></div>
             <div><div className="text-[10px] text-emerald-400">T1</div><div className="font-mono font-bold text-emerald-400">{fmtNum(leg.t1)}</div></div>
             <div><div className="text-[10px] text-amber-400">T2</div><div className="font-mono font-bold text-amber-400">{fmtNum(leg.t2)}</div></div>
@@ -191,12 +240,20 @@ function LegCard({ leg, symbol }: { leg: Leg; symbol: string }) {
             {typeof leg.indicators?.rsi === 'number' ? ` · RSI ${fmtNum(leg.indicators.rsi, 0)}` : ''}
             {typeof leg.indicators?.adx === 'number' ? ` · ADX ${fmtNum(leg.indicators.adx, 0)}` : ''}
             {typeof leg.indicators?.supertrend === 'number' ? ` · ST ${leg.indicators.supertrend > 0 ? '↑' : '↓'}` : ''}
+            {typeof leg.indicators?.atr === 'number' ? ` · ATR ${fmtNum(leg.indicators.atr)}` : ''}
+            {typeof leg.indicators?.vwap === 'number' ? ` · VWAP ${fmtNum(leg.indicators.vwap)}` : ''}
           </div>
+          {(leg.blockedBy?.length ?? 0) > 0 && leg.signalState !== 'STRONG' && (
+            <div className="text-[11px] font-mono px-2 py-1.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-200">
+              ⛔ BLOCKED: {leg.blockedBy!.join(' · ')}
+            </div>
+          )}
           <div className="space-y-1">
             {(leg.layers ?? []).map((l) => (
               <div key={l.id} className={`flex items-start gap-2 text-xs ${l.ok ? 'text-emerald-300/90' : 'text-slate-500'}`}>
                 {l.ok ? <CheckCircle2 size={14} className="mt-0.5 shrink-0" /> : <XCircle size={14} className="mt-0.5 shrink-0 text-slate-600" />}
-                <span>{l.label}</span>
+                <span className="flex-1">{l.label}</span>
+                {l.maxPts != null && <span className="font-mono text-[10px] shrink-0">{l.pts ?? 0}/{l.maxPts}</span>}
               </div>
             ))}
           </div>
@@ -251,7 +308,7 @@ export default function PremiumCandleTab() {
     if (s.status === 'fulfilled') setSpurts(s.value);
     if (h.status === 'fulfilled') setHeat(h.value);
     if (sc.status === 'fulfilled') setScalper(sc.value);
-    if (b.status === 'fulfilled') setFnoBoard(b.value.strongTrades.length ? b.value.strongTrades : b.value.trades);
+    if (b.status === 'fulfilled') setFnoBoard(b.value.strongTrades?.length ? b.value.strongTrades : (b.value.trades ?? []));
   }, [symbol, selStrike]);
 
   useEffect(() => {
@@ -283,6 +340,8 @@ export default function PremiumCandleTab() {
     finally { setExecBusy(null); }
   }, []);
 
+  const [lastUpdated, setLastUpdated] = useState<number | null>(null);
+  const [nowTick, setNowTick] = useState(Date.now());
   const load = useCallback(async (fresh = false) => {
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -293,6 +352,7 @@ export default function PremiumCandleTab() {
       const j = await r.json();
       setBoard(j);
       setError(null);
+      setLastUpdated(Date.now());
     } catch (e: any) {
       if (e?.name !== 'AbortError') setError(e?.message || 'Premium board load failed');
     } finally {
@@ -301,12 +361,33 @@ export default function PremiumCandleTab() {
     void loadExtras();
   }, [loadExtras]);
 
+  // Ultra-fast polling: 8s while the market is open (server board TTL is
+  // 15s open / 60s closed, and the WS live overlay moves the forming bar
+  // underneath), 45s when closed. The any-contract premium refetches
+  // every 5s so its live LTP / forming candle stays current.
   useEffect(() => {
     aliveRef.current = true;
     load(false);
-    const t = setInterval(() => { if (!document.hidden) load(false); }, 45_000);
-    return () => { aliveRef.current = false; clearInterval(t); abortRef.current?.abort(); };
-  }, [load]);
+    const clock = setInterval(() => setNowTick(Date.now()), 1000);
+    let t: number | undefined;
+    const restart = () => {
+      clearInterval(t);
+      t = setInterval(() => { if (!document.hidden) load(false); }, board?.marketOpen ? 8_000 : 45_000) as unknown as number;
+    };
+    restart();
+    return () => { aliveRef.current = false; clearInterval(clock); clearInterval(t); abortRef.current?.abort(); };
+  }, [load, board?.marketOpen]);
+
+  useEffect(() => {
+    if (!flow || strike == null || pcTf === '1d') return;
+    const id = setInterval(() => {
+      if (document.hidden || premLoading) return;
+      fetchJson<PremiumCandlesPayload>(`/api/ai/premium/candles?symbol=${symbol}&expiry=${encodeURIComponent(flow.expiry)}&strike=${strike}&side=${selSide}&interval=${pcTf}`, 20000)
+        .then((p) => { if (aliveRef.current) setPrem(p); })
+        .catch(() => { /* keep last good candles on a transient blip */ });
+    }, 5_000);
+    return () => clearInterval(id);
+  }, [symbol, flow?.expiry, strike, selSide, pcTf, premLoading, flow]);
 
   return (
     <div className="space-y-4">
@@ -325,6 +406,11 @@ export default function PremiumCandleTab() {
             <span className={`text-xs flex items-center gap-1.5 ${board.angelFeed ? 'text-emerald-400' : 'text-amber-400'}`}>
               {board.angelFeed ? <Wifi size={14} /> : <WifiOff size={14} />}
               {board.angelFeed ? 'Angel One live' : 'Angel One OFF'} · {board.marketOpen ? 'Market open' : 'Market closed'}
+            </span>
+          )}
+          {lastUpdated && (
+            <span className="text-[11px] font-mono text-slate-500">
+              Updated {Math.max(0, Math.round((nowTick - lastUpdated) / 1000))}s ago · next in {board?.marketOpen ? '8s' : '45s'}
             </span>
           )}
           <button onClick={() => load(true)} disabled={loading} className="flex items-center gap-2 px-3 py-1.5 rounded bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 text-sm disabled:opacity-50">
@@ -364,21 +450,30 @@ export default function PremiumCandleTab() {
                   {s.direction === 'BULLISH' ? '🟢' : '🔴'} {s.leg} — {s.strike} {s.expiry} · Score {s.score}
                 </span>
                 <span className="text-xs text-slate-400">Spot bias: {s.spotBias} · Spot {fmtNum(s.spot)}</span>
-                {s.regimeBlocked && <span className="text-[11px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/40">REGIME BLOCKED ({s.regime})</span>}
-              </div>
-              <div className="grid grid-cols-4 gap-2 mt-3 text-center">
-                <div><div className="text-[10px] text-slate-500">ENTRY</div><div className="font-mono font-bold">{fmtNum(s.entry)}</div></div>
-                <div><div className="text-[10px] text-rose-400">SL</div><div className="font-mono font-bold text-rose-400">{fmtNum(s.sl)}</div></div>
-                <div><div className="text-[10px] text-emerald-400">T1</div><div className="font-mono font-bold text-emerald-400">{fmtNum(s.t1)}</div></div>
-                <div><div className="text-[10px] text-amber-400">T2</div><div className="font-mono font-bold text-amber-400">{fmtNum(s.t2)}</div></div>
-              </div>
-              <div className="flex flex-wrap gap-2 mt-3">
-                {s.reasons.map((r) => <span key={r} className="text-[11px] px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">{r}</span>)}
-              </div>
+            {s.regimeBlocked && <span className="text-[11px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/40">REGIME BLOCKED ({s.regime})</span>}
+          </div>
+          <div className="grid grid-cols-4 gap-2 mt-3 text-center">
+            <div><div className="text-[10px] text-slate-500">ENTRY</div><div className="font-mono font-bold">{fmtNum(s.entry)}</div></div>
+            <div><div className="text-[10px] text-rose-400">SL</div><div className="font-mono font-bold text-rose-400">{fmtNum(s.sl)}</div></div>
+            <div><div className="text-[10px] text-emerald-400">T1</div><div className="font-mono font-bold text-emerald-400">{fmtNum(s.t1)}</div></div>
+            <div><div className="text-[10px] text-amber-400">T2</div><div className="font-mono font-bold text-amber-400">{fmtNum(s.t2)}</div></div>
+          </div>
+          <div className="flex flex-wrap gap-2 mt-3">
+            {s.reasons.map((r) => <span key={r} className="text-[11px] px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">{r}</span>)}
+          </div>
+          {s.lastBar && (
+            <div className="text-[11px] text-slate-500 mt-2">
+              Premium bar {fmtTime(s.lastBar.time)} · close {fmtNum(s.lastBar.close)} · {barCountdown('5')}
+              {typeof s.indicators?.rsi === 'number' ? ` · RSI ${fmtNum(s.indicators.rsi, 0)}` : ''}
+              {typeof s.indicators?.adx === 'number' ? ` · ADX ${fmtNum(s.indicators.adx, 0)}` : ''}
+              {typeof s.indicators?.atr === 'number' ? ` · ATR ${fmtNum(s.indicators.atr)}` : ''}
+              {s.atr != null ? ` · SL = 0.5×ATR · T1 = 1×ATR · T2 = 1.8×ATR` : ''}
             </div>
-          ))}
+          )}
         </div>
-      )}
+      ))}
+    </div>
+  )}
 
       {board && board.signals.length === 0 && !loading && (
         <div className="quantum-panel p-3 text-sm text-slate-400 flex items-center gap-2">
@@ -407,6 +502,11 @@ export default function PremiumCandleTab() {
         ))}
       </div>
 
+      {board?.historicalThrottled && (
+        <div className="quantum-panel p-3 flex items-center gap-2 text-amber-300 text-sm border-amber-500/40">
+          <AlertTriangle size={16} /> Angel One historical API rate-limited hai — premium candles {board.historicalCooldownSecs ? `${board.historicalCooldownSecs}s` : 'thodi der'} ke baad retry honge. Live WS ticks aur chain data chal rahe hain.
+        </div>
+      )}
       {board && (
         <p className="text-[11px] text-slate-600">
           Source: {board.source} · Generated {fmtTime(Date.parse(board.generatedAt))} IST · 5m premium candles. Market closed hone par last available session data dikhega.
@@ -510,11 +610,27 @@ export default function PremiumCandleTab() {
             {!premLoading && premErr && (
               <div className="border border-amber-500/30 bg-amber-500/10 rounded-xl p-3 text-sm text-amber-200 flex gap-2">
                 <WifiOff size={16} className="shrink-0" />
-                <span>{premErr}. Angel One panel se connect karo — tab premium candles live honge. Flow/heatmap upar public data se chal rahe hain.</span>
+                <span>{premErr}{/rate-limit|throttl/i.test(premErr) ? ' — Angel One historical quota thodi der ke liye block hai; 1 minute baad auto retry hoga. WS live ticks chal rahe hain.' : ' — Angel One panel se connect karo, phir premium candles live honge.'} Flow/heatmap upar public data se chal rahe hain.</span>
               </div>
             )}
-            {!premLoading && prem && <div className="rounded border border-slate-700/40 p-1"><PremiumChart bars={prem.candles} plan={{ optType: prem.side, entry: null, sl: null, t1: null, t2: null }} /></div>}
+            {!premLoading && prem && (
+              <div className="rounded border border-slate-700/40 p-1">
+                <PremiumChart bars={prem.candles} plan={prem.signal ? { optType: prem.side, entry: prem.signal.entry, sl: prem.signal.sl, t1: prem.signal.t1, t2: prem.signal.t2 } : { optType: prem.side, entry: null, sl: null, t1: null, t2: null }} />
+              </div>
+            )}
+            {prem && prem.live && (
+              <div className="flex items-center gap-2 mt-2 text-[11px] font-mono text-slate-400 flex-wrap">
+                <span className="flex items-center gap-1.5 text-emerald-300"><span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> LIVE LTP <b>{fmtNum(prem.live.ltp)}</b></span>
+                <span>tick {Math.round(prem.live.tickAgeMs / 1000)}s ago</span>
+                <span>{prem.source}</span>
+                <span className="text-slate-500">{barCountdown(prem.interval)}</span>
+              </div>
+            )}
+            {prem && !prem.live && (
+              <div className="text-[11px] font-mono text-slate-500 mt-2">Last closed bars · {prem.source} · {barCountdown(prem.interval)}</div>
+            )}
             {!premLoading && !prem && !premErr && <div className="text-sm text-slate-500 py-8 text-center">strike select karo</div>}
+            {prem?.signal && <PremiumSignalPanel signal={prem.signal} />}
             {prem && <PremiumBacktestPanel key={`${prem.symbol}|${prem.expiry}|${prem.strike}|${prem.side}|${prem.interval}`} pc={prem} />}
           </div>
 
@@ -679,6 +795,50 @@ function TradeRow({ card, busy, onExecute }: {
           className="px-3 py-1.5 rounded-lg text-xs font-bold border border-red-500/40 text-red-300 hover:bg-red-500/10 disabled:opacity-40">
           ⚡ Live (Angel One)
         </button>
+      </div>
+    </div>
+  );
+}
+
+function PremiumSignalPanel({ signal }: { signal: PremiumCandleSignal }) {
+  const isBull = signal.direction === 'BULLISH';
+  const stateCls = signal.signalState === 'STRONG' ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/50'
+    : signal.signalState === 'NEAR' ? 'bg-amber-500/20 text-amber-200 border-amber-500/50'
+    : 'bg-slate-500/15 text-slate-400 border-slate-500/30';
+  return (
+    <div className={`mt-3 rounded-xl border p-3 ${isBull ? 'border-emerald-500/40' : 'border-rose-500/40'}`}>
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-sm font-black">{isBull ? '🟢' : '🔴'} {signal.leg}</span>
+        <span className={`px-2 py-0.5 rounded text-[11px] font-black border ${stateCls}`}>
+          {signal.signalState === 'STRONG' ? 'STRONG SIGNAL' : signal.signalState === 'NEAR' ? `NEAR — ${signal.ptsToStrong} PTS TO STRONG` : 'NO SIGNAL'}
+        </span>
+        <span className="text-xs font-mono text-slate-400">Score {signal.score}/110 · {signal.grade}</span>
+        {signal.liveLtp != null && <span className="text-xs font-mono text-emerald-300 ml-auto">LTP {fmtNum(signal.liveLtp)}</span>}
+      </div>
+      {signal.signalState !== 'STRONG' && signal.missing.length > 0 && (
+        <div className="text-[11px] font-mono text-amber-200 mt-2">
+          Missing ({signal.ptsToStrong} pts): {signal.missing.slice(0, 4).map((m) => `${m.label.split(' — ')[0]} (−${m.lostPts})`).join(' · ')}
+        </div>
+      )}
+      <div className="grid grid-cols-4 gap-2 mt-2 text-center">
+        <div><div className="text-[10px] text-slate-500">ENTRY</div><div className="font-mono font-bold">{fmtNum(signal.entry)}</div></div>
+        <div><div className="text-[10px] text-rose-400">SL</div><div className="font-mono font-bold text-rose-400">{fmtNum(signal.sl)}</div></div>
+        <div><div className="text-[10px] text-emerald-400">T1</div><div className="font-mono font-bold text-emerald-400">{fmtNum(signal.t1)}</div></div>
+        <div><div className="text-[10px] text-amber-400">T2</div><div className="font-mono font-bold text-amber-400">{fmtNum(signal.t2)}</div></div>
+      </div>
+      <div className="text-[11px] text-slate-500 mt-2">
+        {signal.atr != null ? `ATR ${fmtNum(signal.atr)} · ` : ''}SL = 0.5×ATR · T1 = 1×ATR · T2 = 1.8×ATR · {barCountdown(signal.interval)}
+        {typeof signal.indicators?.rsi === 'number' ? ` · RSI ${fmtNum(signal.indicators.rsi, 0)}` : ''}
+        {typeof signal.indicators?.adx === 'number' ? ` · ADX ${fmtNum(signal.indicators.adx, 0)}` : ''}
+      </div>
+      <div className="space-y-1 mt-2">
+        {signal.layers.map((l) => (
+          <div key={l.id} className={`flex items-start gap-2 text-xs ${l.ok ? 'text-emerald-300/90' : 'text-slate-500'}`}>
+            {l.ok ? <CheckCircle2 size={14} className="mt-0.5 shrink-0" /> : <XCircle size={14} className="mt-0.5 shrink-0 text-slate-600" />}
+            <span className="flex-1">{l.label}</span>
+            <span className="font-mono text-[10px] shrink-0">{l.pts}/{l.maxPts}</span>
+          </div>
+        ))}
       </div>
     </div>
   );

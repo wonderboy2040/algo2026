@@ -6249,11 +6249,14 @@ export async function mtfAutoTick(p = {}) {
           _logEvent(wantLiveOrder ? 'live-direction-block' : 'paper-direction-block', `${sym}: ${laneLbl} blocked — direction not PAKKA verified (${verdict})`);
           continue;
         }
+        // v21.57.0: trigger-TF ATR first (the stop is sized off the trigger
+        // TF), then measured row ATR, then context ATR — never context-only.
+        const triggerAtrAbs = Number(row.trigger?.atr) > 0 ? Number(row.trigger.atr) : null;
         const liveQuality = evaluateLiveEntryQuality(row, {
           entry: _entry,
           stopLoss: _sl,
-          atrPct: entryAtrPct,
-          atr: measuredRowAtr({ ...row, entry: _entry, stopLoss: _sl }),
+          atrPct: Number(row.trigger?.atrPct) > 0 ? Number(row.trigger.atrPct) : entryAtrPct,
+          atr: triggerAtrAbs ?? measuredRowAtr({ ...row, entry: _entry, stopLoss: _sl }),
         });
         if (liveQuality.blocked) {
           // v21.44.0: direction remains a hard safety block (also enforced

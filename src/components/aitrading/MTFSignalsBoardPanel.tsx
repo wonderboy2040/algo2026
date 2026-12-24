@@ -15,11 +15,11 @@
 // 80+ / ACTION 65+ / WATCH) + staged-exit blueprint (T1 40% + BE-lock,
 // T2 40%, runner 20% trail).
 //
-// v21.16.0 AUTO-LINK (USER SPEC: "75+ score strong signals ko paper
-// trade auto se link karo"): AUTO strip toggle ON karo → 75+ ARMED
-// fresh signals paper tickets auto-open hote hain (server loop 30s,
-// quota/cooldown/per-symbol gated) + hold-window TIME-EXIT bhi live
-// (mtfAutoEntry.js). WAIT 70-cap · CONFLICT 0 — by construction kabhi
+// v21.41.0 AUTO-LINK POLICY (supersedes the old 75+ copy): AUTO strip
+// toggle ON karo → sirf STRONG (80+) / ELITE directional signals jo saare
+// gates + fresh trigger clear karein paper tickets auto-open karte hain
+// (server loop 30s, quota/cooldown/per-symbol gated) + hold-window TIME-EXIT
+// bhi live. WAIT/WATCH aur 75–79 ACTION rows sirf display hote hain — kabhi
 // auto-link nahi hote.
 //
 // Data: GET /api/ai/mtf-board (mtfBoard.js) + /api/ai/mtf-auto/status
@@ -150,7 +150,7 @@ function MtfSignalCard({ sig, market, modeLabel }: { sig: MtfBoardSignal; market
           </span>
         )}
         {sig.autoTrade?.eligible && (
-          <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-amber-400/20 text-amber-200 border border-amber-400/50 animate-pulse" title={`75+ AUTO-LINK eligible — auto-link ON hone par ye signal paper trade me auto-open hoga (bar: ${sig.autoTrade.bar})`}>
+          <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-amber-400/20 text-amber-200 border border-amber-400/50 animate-pulse" title={`AUTO-LINK eligible — policy: STRONG (80+) / ELITE directional signal + gates + fresh trigger. Auto-link ON hone par ye paper trade me auto-open hoga (bar: ${sig.autoTrade.bar})`}>
             ⚡ AUTO-LINK
           </span>
         )}
@@ -391,7 +391,7 @@ export const MTFSignalsBoardPanel = memo(function MTFSignalsBoardPanel({ market 
         </div>
       </div>
 
-      {/* v21.16.0 AUTO-LINK control strip — 75+ strong signals paper auto-entry */}
+      {/* v21.41.0 AUTO-LINK control strip — STRONG (80+) / ELITE signals paper auto-entry */}
       <div className={`rounded-xl border p-2.5 mb-2.5 ${autoOn ? 'bg-amber-500/10 border-amber-500/40' : 'bg-black/30 border-slate-700/40'}`}>
         <div className="flex items-center gap-2 flex-wrap">
           <button
@@ -402,14 +402,14 @@ export const MTFSignalsBoardPanel = memo(function MTFSignalsBoardPanel({ market 
                 ? 'bg-amber-500/25 text-amber-200 border-amber-400/60'
                 : 'bg-black/40 text-slate-400 border-slate-700/50 hover:text-slate-200'
             }`}
-            title="75+ super-score ARMED fresh signals automatically paper trades me open hote hain — SL/T1(50%+BE)/T2/EOD watcher-managed + hold-window TIME-EXIT"
+            title="STRONG (80+) / ELITE ARMED fresh signals automatically paper trades me open hote hain (sab quality gates + trigger fired ke baad) — SL/T1(50%+BE)/T2/EOD watcher-managed + hold-window TIME-EXIT"
           >
             {autoBusy ? '…' : autoOn ? '⚡ AUTO-LINK ON' : '⚡ AUTO-LINK OFF'}
           </button>
           <span className="text-[10px] text-slate-400">
             {autoOn
-              ? <>75+ ARMED signals → <b className="text-amber-200">paper auto-trade</b> (30s loop) · hold-window time-exit live</>
-              : <>OFF — toggle ON karo to 75+ strong signals paper trades me auto-link honge</>}
+              ? <>STRONG (80+) / ELITE ARMED signals → <b className="text-amber-200">paper auto-trade</b> (30s loop) · hold-window time-exit live</>
+              : <>OFF — toggle ON karo to STRONG/ELITE (80+) signals paper trades me auto-link honge</>}
           </span>
           <span className="ml-auto flex items-center gap-1.5 text-[9px] font-mono text-slate-500 flex-wrap">
             {autoSt && <>
@@ -432,7 +432,7 @@ export const MTFSignalsBoardPanel = memo(function MTFSignalsBoardPanel({ market 
         )}
         {counts?.autoReady != null && (
           <div className="mt-1 text-[9px] font-mono text-slate-600">
-            abhi {counts.autoReady} signal(s) {board?.autoBar ?? 75}+ bar par {autoOn ? 'auto-link queue me' : 'eligible (OFF)'}{board?.autoReadySymbols?.length ? ` · ${board.autoReadySymbols.slice(0, 4).join(' · ')}` : ''}
+            abhi {counts.autoReady} signal(s) auto-link bar ({board?.autoBar ?? 80}+ / STRONG-ELITE policy) par {autoOn ? 'auto-link queue me' : 'eligible (OFF)'}{board?.autoReadySymbols?.length ? ` · ${board.autoReadySymbols.slice(0, 4).join(' · ')}` : ''}
           </div>
         )}
       </div>
@@ -481,7 +481,7 @@ export const MTFSignalsBoardPanel = memo(function MTFSignalsBoardPanel({ market 
         <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono mb-2.5">
           <span className="px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">🎯 armed {displayCounts.armed}</span>
           {displayCounts.autoReady != null && displayCounts.autoReady > 0 && (
-            <span className={`px-2 py-1 rounded-lg border ${autoOn ? 'bg-amber-400/15 text-amber-200 border-amber-400/40' : 'bg-black/30 text-amber-300/70 border-amber-500/20'}`} title="75+ ARMED fresh signals — auto-link eligible">
+            <span className={`px-2 py-1 rounded-lg border ${autoOn ? 'bg-amber-400/15 text-amber-200 border-amber-400/40' : 'bg-black/30 text-amber-300/70 border-amber-500/20'}`} title="STRONG (80+) / ELITE ARMED fresh signals — auto-link eligible">
               ⚡ auto-ready {displayCounts.autoReady}
             </span>
           )}
@@ -537,8 +537,8 @@ export const MTFSignalsBoardPanel = memo(function MTFSignalsBoardPanel({ market 
             </p>
             <p className="text-[10px] text-slate-500 leading-relaxed">
               <b className="text-fuchsia-300">v21.16 SUPERINTELLIGENCE:</b> SUPER score = confluence conviction + <b>7-factor expert</b> (trend structure / momentum zone / volume flow / SMC supply-demand zones / volatility fit / bias regime / R:R geometry) ka weighted blend.
-              Tier ladder: <b>ELITE 85+</b> · STRONG 80+ · ACTION 65+ · WATCH 50+. Honest caps: WAIT 70 par capped, CONFLICT 0 — isliye <b className="text-amber-200">75+ AUTO-LINK sirf ARMED fresh signals</b> ko hi mil sakta hai (by construction, weighted-luck nahi).
-              Auto-link ON → 75+ signals paper tickets auto-open (SL / T1 50%+breakeven / T2 / EOD watcher-managed + hold-window TIME-EXIT).
+              Tier ladder: <b>ELITE 85+</b> · STRONG 80+ · ACTION 65+ · WATCH 50+. Honest caps: WAIT 70 par capped, CONFLICT 0. <b className="text-amber-200">Auto-link policy: sirf STRONG (80+) / ELITE ARMED fresh signals</b> jo saare quality gates + trigger clear karein (75–79 ACTION rows display-only hain).
+              Auto-link ON → wahi signals paper tickets auto-open karte hain (SL / T1 50%+breakeven / T2 / EOD watcher-managed + hold-window TIME-EXIT).
             </p>
             {board?.methodology && <p className="text-[9px] text-slate-600 italic">{board.methodology}</p>}
           </div>

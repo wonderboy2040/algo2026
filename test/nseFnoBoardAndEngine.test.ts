@@ -357,13 +357,13 @@ describe('v21.53 NSE F&O — Market-Lab SMC + Strong Trade Board scoring', () =>
 
   it('scoreFnoBoardCandidate qualifies fresh aligned ELITE/STRONG while capping BS-model chains', () => {
     // v21.54 [EXTENSION-RISK PENALTY]: the raw sample-candle lab is stretched
-    // (RSI5m 97.3, BB%B 0.91, VWAP +4.9 ATR) → severe chase, cannot qualify.
+    // (RSI5m 97.3, BB%B 0.91, VWAP +4.9 ATR) → severe chase, extension flag
+    // stays honest, but the penalty (not a hard 79 cap) decides the tier.
     const stretchedMl = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
     const stretched = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, stretchedMl, { sessionOpen: true, istMin: 615 });
-    expect(stretched.strongBoardQualified).toBe(false);
     expect(stretched.extensionRisk.severe).toBe(true);
     expect(stretched.gates.extensionOk).toBe(false);
-    expect(stretched.fusedScore).toBeLessThanOrEqual(79);
+    expect(stretched.extensionRisk.penalty).toBeGreaterThanOrEqual(9);
 
     // Fresh (non-extended) aligned setup still qualifies ELITE/STRONG.
     const bullMl = buildFreshQualifyingMl();
@@ -374,10 +374,14 @@ describe('v21.53 NSE F&O — Market-Lab SMC + Strong Trade Board scoring', () =>
     expect(strong.fusedScore).toBeGreaterThanOrEqual(85);
     expect(strong.gates.chainFresh).toBe(true);
 
-    // v21.54 POP gate: low POP cannot qualify even with trend alignment.
-    const lowPop = scoreFnoBoardCandidate({ ...SAMPLE_LIVE_CARD, pop: 25 }, bullMl, { sessionOpen: true, istMin: 615 });
+    // v21.54 POP gate: lottery-ticket POP (<25) cannot qualify even with trend alignment.
+    const lowPop = scoreFnoBoardCandidate({ ...SAMPLE_LIVE_CARD, pop: 20 }, bullMl, { sessionOpen: true, istMin: 615 });
     expect(lowPop.gates.popOk).toBe(false);
     expect(lowPop.strongBoardQualified).toBe(false);
+    // ATM-range POP (29-40) must NOT veto: it is the board's normal strike set.
+    const atmPop = scoreFnoBoardCandidate({ ...SAMPLE_LIVE_CARD, pop: 35 }, bullMl, { sessionOpen: true, istMin: 615 });
+    expect(atmPop.gates.popOk).toBe(true);
+    expect(atmPop.strongBoardQualified).toBe(true);
     const highPop = scoreFnoBoardCandidate({ ...SAMPLE_LIVE_CARD, pop: 80 }, bullMl, { sessionOpen: true, istMin: 615 });
     expect(highPop.fusedScore).toBeGreaterThan(scoreFnoBoardCandidate({ ...SAMPLE_LIVE_CARD, pop: 35 }, bullMl, { sessionOpen: true, istMin: 615 }).fusedScore);
 
@@ -402,6 +406,92 @@ describe('v21.53 NSE F&O — Market-Lab SMC + Strong Trade Board scoring', () =>
     const flipped = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, flipped5mMl, { sessionOpen: true, istMin: 615 });
     expect(flipped.gates.dualTrendAligned).toBe(false);
     expect(flipped.strongBoardQualified).toBe(false);
+  });
+
+  it('v21.56 HTF 4h/1d filter penalises counter-HTF setups and blocks Strong Board; missing data degrades neutral', () => {
+    const bullMl = buildFreshQualifyingMl();
+    const opts = { sessionOpen: true, istMin: 615 };
+    const mkHtf = (dir: number, label: string) => ({
+      available: true,
+      dir,
+      label,
+      parts: {
+        '4h': { tf: '4h', available: true, dir, label },
+        '1d': { tf: '1d', available: true, dir, label },
+      },
+      reason: `HTF 4h ${label} / 1d ${label} => ${label}`,
+    });
+    const withHtf = (htf: unknown) => ({ ...bullMl, htf: htf as typeof bullMl.htf });
+
+    const baseline = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, bullMl, opts);
+    expect(baseline.gates.htfNotOpposed).toBe(true);
+    expect(baseline.htfTrend?.available).toBe(false);
+    expect(baseline.strongBoardQualified).toBe(true);
+
+    // Aligned HTF: +3 pts, still qualifies.
+    const aligned = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, withHtf(mkHtf(1, 'BULL')), opts);
+    expect(aligned.htfAligned).toBe(true);
+    expect(aligned.htfOpposed).toBe(false);
+    expect(aligned.gates.htfNotOpposed).toBe(true);
+    expect(aligned.strongBoardQualified).toBe(true);
+    expect(aligned.fusedScore).toBe(Math.min(98, baseline.fusedScore + 3));
+    expect(aligned.marketLabReasons.some(r => r.includes('aligned: +3pts'))).toBe(true);
+
+    // Counter-HTF CE (HTF BEAR): -6 pts, capped below STRONG, gate blocks qualification.
+    const opposed = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, withHtf(mkHtf(-1, 'BEAR')), opts);
+    expect(opposed.htfOpposed).toBe(true);
+    expect(opposed.gates.htfNotOpposed).toBe(false);
+    expect(opposed.strongBoardQualified).toBe(false);
+    expect(opposed.fusedScore).toBeLessThanOrEqual(78);
+    expect(opposed.fusedScore).toBeLessThan(baseline.fusedScore);
+    expect(opposed.tier).not.toBe('ELITE');
+    expect(opposed.tier).not.toBe('STRONG');
+    expect(opposed.marketLabReasons.some(r => r.includes('Strong Board blocked'))).toBe(true);
+
+    // Daily-only opposition (4h NEUTRAL, 1d BEAR vs CE): soft -3 only — must
+    // NOT veto a strong 5m/15m setup (live 2026-12-24: 4h NEUTRAL / 1d BULL
+    // was zeroing every PE card on the board).
+    const dailyOnly = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, withHtf({
+      available: true, dir: -1, label: 'BEAR',
+      parts: {
+        '4h': { tf: '4h', available: true, dir: 0, label: 'NEUTRAL' },
+        '1d': { tf: '1d', available: true, dir: -1, label: 'BEAR' },
+      },
+      reason: 'HTF 4h NEUTRAL / 1d BEAR => BEAR',
+    }), opts);
+    expect(dailyOnly.htfOpposed).toBe(false);
+    expect(dailyOnly.htfDailyOpposed).toBe(true);
+    expect(dailyOnly.gates.htfNotOpposed).toBe(true);
+    expect(dailyOnly.fusedScore).toBe(baseline.fusedScore - 3);
+    expect(dailyOnly.strongBoardQualified).toBe(true);
+    expect(dailyOnly.marketLabReasons.some(r => r.includes('daily-only against'))).toBe(true);
+
+    // 4h opposed even when 1d is neutral: still a hard block.
+    const h4Opposed = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, withHtf({
+      available: true, dir: -1, label: 'BEAR',
+      parts: {
+        '4h': { tf: '4h', available: true, dir: -1, label: 'BEAR' },
+        '1d': { tf: '1d', available: true, dir: 0, label: 'NEUTRAL' },
+      },
+      reason: 'HTF 4h BEAR / 1d NEUTRAL => BEAR',
+    }), opts);
+    expect(h4Opposed.htfOpposed).toBe(true);
+    expect(h4Opposed.strongBoardQualified).toBe(false);
+
+    // Neutral HTF: no score delta, gate passes.
+    const neutral = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, withHtf(mkHtf(0, 'NEUTRAL')), opts);
+    expect(neutral.htfAligned).toBe(false);
+    expect(neutral.htfOpposed).toBe(false);
+    expect(neutral.gates.htfNotOpposed).toBe(true);
+    expect(neutral.fusedScore).toBe(baseline.fusedScore);
+    expect(neutral.strongBoardQualified).toBe(true);
+
+    // HTF fetch failed: honest degrade, same score and qualification as baseline.
+    const missing = scoreFnoBoardCandidate(SAMPLE_LIVE_CARD, withHtf({ available: false, dir: 0, label: 'NO DATA', parts: null }), opts);
+    expect(missing.gates.htfNotOpposed).toBe(true);
+    expect(missing.htfTrend?.available).toBe(false);
+    expect(missing.fusedScore).toBe(baseline.fusedScore);
+    expect(missing.strongBoardQualified).toBe(true);
   });
 });
 
@@ -510,7 +600,24 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     expect(arg.entry).toBeCloseTo(109, 2);
   });
 
-  it('priority #2: auto paper cooldown is measured from EXIT — SL exit 20m ago still blocks even with expired entry stamp', async () => {
+  it('manual paper opens do not starve the auto slot cap (live 2026-12-24: 4 manual opens vs cap 2)', async () => {
+    toggleNseFnoAuto({ enabled: true, mode: 'paper' });
+    // 4 manual opens (source nse-fno-paper) — more than maxOpenPositions=2.
+    mockPaperSummary.mockReturnValue({
+      open: [50, 51, 52, 53].map((id, i) => ({
+        id, assetKind: 'OPTION', underlying: i % 2 ? 'SENSEX' : 'NIFTY',
+        strike: 82400 + i * 50, optType: 'PE', source: 'nse-fno-paper', status: 'OPEN',
+      })),
+      closedToday: [],
+    });
+    const res = await nseFnoAutoTick({});
+    expect(res.ok).toBe(true);
+    expect(res.mode).toBe('paper');
+    expect(res.idle).not.toBe('max-open-positions');
+    expect(mockOpenPaper).toHaveBeenCalledTimes(1);
+  });
+
+  it('auto paper cooldown is measured from EXIT — SL exit 20m ago still blocks even with expired entry stamp', async () => {
     toggleNseFnoAuto({ enabled: true, mode: 'paper' });
     const now = Date.now();
     const st = loadNseFnoState();
@@ -547,11 +654,21 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     expect(res.idle).toBe('no-qualified-setup');
     expect(mockOpenPaper).not.toHaveBeenCalled();
 
-    // Non-SL exit 20 min ago -> 15m cooldown expired -> entry allowed
+    // Non-SL exit 20 min ago -> 15m cooldown expired, but a reset stamp is
+    // still required (same rule as SL exits — the stale setup must be
+    // absent once before the same card can re-fire). Board empty once.
+    const savedBoard = _mockBoardTrades;
+    _mockBoardTrades = [];
     mockPaperSummary.mockReturnValue({
       open: [],
       closedToday: [{ assetKind: 'OPTION', underlying: 'NIFTY', optType: 'CE', source: 'nse-fno-auto-paper', closeReason: 'PROFIT_BOOK', closedAt: now - 20 * 60_000 }],
     });
+    res = await nseFnoAutoTick({});
+    expect(res.idle).toBe('no-qualified-setup');
+    expect(mockOpenPaper).not.toHaveBeenCalled();
+    _mockBoardTrades = savedBoard;
+
+    // Fresh setup appears after the reset -> entry allowed.
     res = await nseFnoAutoTick({});
     expect(res.ok).toBe(true);
     expect(res.mode).toBe('paper');
@@ -632,7 +749,11 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     expect(mockOpenPaper).not.toHaveBeenCalled();
   });
 
-  it('v21.54 NIFTY open blocks a SENSEX auto entry (one correlated exposure bucket)', async () => {
+  it('v21.54 one NIFTY auto open does not block a SENSEX auto entry (bucket cap = maxOpenPositions, live 2026-12-24)', async () => {
+    // NIFTY + SENSEX share one correlated bucket, but the bucket cap is
+    // maxOpenPositions (2), not maxPerUnderlying (1) — one open auto trade
+    // must not permanently veto the other index's setups. The slot check
+    // still stops a third entry.
     toggleNseFnoAuto({ enabled: true, mode: 'paper' });
     const saved = _mockBoardTrades;
     const sensexCard = {
@@ -651,8 +772,8 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     });
     const res = await nseFnoAutoTick({});
     expect(res.ok).toBe(true);
-    expect(res.idle).toBe('no-qualified-setup');
-    expect(mockOpenPaper).not.toHaveBeenCalled();
+    expect(res.mode).toBe('paper');
+    expect(mockOpenPaper).toHaveBeenCalledTimes(1);
     _mockBoardTrades = saved;
   });
 
@@ -694,6 +815,56 @@ describe('v21.53 NSE F&O — Angel One Auto Live & Paper modes + double-sell gua
     const retry = await nseFnoAutoTick({});
     expect(retry.idle).toBe('no-qualified-setup');
     expect(mockAngelPlaceFno).not.toHaveBeenCalled();
+  });
+
+  it('placeOrder ack without order id fails loudly and mints NO phantom UNKNOWN position', async () => {
+    updateNseFnoConfig({ mode: 'live', liveConfirmPhrase: 'LIVE' });
+    toggleNseFnoAuto({ enabled: true });
+    mockAngelPlaceFno.mockResolvedValue({ ok: true, orderId: null, uniqueOrderId: null, token: '51001', qty: 75, lotSize: 75 });
+    const tick = await nseFnoAutoTick({});
+    expect(tick.ok).toBe(false);
+    expect(tick.error).toMatch(/no order id/);
+    const st = loadNseFnoState();
+    expect(st.livePositions.filter(p => p.status === 'UNKNOWN')).toHaveLength(0);
+    expect(st.livePositions).toHaveLength(0);
+  });
+
+  it('watcher reconciles a phantom UNKNOWN (no order id) to CLOSED so it stops blocking live entries', async () => {
+    const st = loadNseFnoState();
+    st.livePositions.push({
+      id: 'fno-phantom-1', day: '2026-12-15', status: 'UNKNOWN', mode: 'live', broker: 'angelone',
+      underlying: 'NIFTY', name: 'Nifty50 15Dec 24800 CE', tradingSymbol: 'NIFTY15DEC2624800CE',
+      token: '51001', exchange: 'NFO', expiry: '2026-12-15', strike: 24800, optType: 'CE',
+      lots: 1, lotSize: 75, qty: 75, entryPrice: 105.65, sl: 89.75, initialSl: 89.75, initialRisk: 15.9,
+      target1: 121.55, target2: 146.9, peakPrice: 105.65, entryOrderId: null, slOrderId: null,
+      openedAt: Date.now() - 60_000,
+    });
+    saveNseFnoState(st);
+    mockAngelPositions.mockResolvedValue([]);
+    await watchNseFnoLivePositions();
+    const after = loadNseFnoState();
+    const healed = after.livePositions.find(p => p.id === 'fno-phantom-1');
+    expect(healed?.status).toBe('CLOSED');
+    expect(healed?.closeReason).toMatch(/PHANTOM_UNKNOWN_NO_ORDER_ID/);
+    expect(after.livePositions.filter(p => p.status === 'OPEN' || p.status === 'UNKNOWN')).toHaveLength(0);
+  });
+
+  it('watcher keeps an id-bearing UNKNOWN OPEN when Angel One still holds the position', async () => {
+    const st = loadNseFnoState();
+    st.livePositions.push({
+      id: 'fno-real-1', day: '2026-12-15', status: 'UNKNOWN', mode: 'live', broker: 'angelone',
+      underlying: 'NIFTY', name: 'Nifty50 15Dec 24800 CE', tradingSymbol: 'NIFTY15DEC2624800CE',
+      token: '51001', exchange: 'NFO', expiry: '2026-12-15', strike: 24800, optType: 'CE',
+      lots: 1, lotSize: 75, qty: 75, entryPrice: 112, sl: 92, initialSl: 92, initialRisk: 20,
+      target1: 132, target2: 146, peakPrice: 112, entryOrderId: 'ANG-777', slOrderId: null,
+      openedAt: Date.now() - 60_000,
+    });
+    saveNseFnoState(st);
+    mockAngelPositions.mockResolvedValue([{ symboltoken: '51001', tradingsymbol: 'NIFTY15DEC2624800CE', netqty: 75 }]);
+    await watchNseFnoLivePositions();
+    const after = loadNseFnoState();
+    const kept = after.livePositions.find(p => p.id === 'fno-real-1');
+    expect(kept?.status).toBe('OPEN');
   });
 
   it('manual LIVE order blocks non-qualified BS-model cards even when live mode is armed', async () => {

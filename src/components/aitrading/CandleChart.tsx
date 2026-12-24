@@ -45,14 +45,15 @@ interface VisionVerdict {
 // serves it (chartCandles 1m, 8s anchor TTL); refresh is 8s so the
 // anchor re-rolls inside one bar (the WS overlay still patches the
 // forming bar live between fetches).
-const TFS = ['1m', '5m', '15m', '1h', '1d'] as const;
+const TFS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 type Tf = typeof TFS[number];
 const FAST_1M_REFRESH_MS = 8_000;                // ultra-fast 1m candle anchor (forming bar still ticks live in 0ms)
 const FAST_5M_REFRESH_MS = 15_000;               // ultra-fast 5m candle anchor (forming bar still ticks live in 0ms)
 const MID_15M_REFRESH_MS = 25_000;
 const SLOW_TF_REFRESH_MS = 45_000;
+const SLOW_4H_REFRESH_MS = 60_000;               // 4h bar rolls slowly; forming bar still ticks live via overlay
 const METALS_REFRESH_MS = 5_000;                 // v21.36.9: METALS tracks 3s REST floor + 1s WS
-const TF_MS: Record<Tf, number> = { '1m': 60_000, '5m': 300_000, '15m': 900_000, '1h': 3_600_000, '1d': 86_400_000 };
+const TF_MS: Record<Tf, number> = { '1m': 60_000, '5m': 300_000, '15m': 900_000, '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000 };
 const LIVE_SANITY_PCT = 0.05;
 
 // v21.37.2 [LIVE FORMING BAR]: /api/ai/candles is cached 15s server-side
@@ -187,7 +188,9 @@ export const CandleChart = memo(function CandleChart({
         ? FAST_5M_REFRESH_MS
         : tf === '15m'
           ? MID_15M_REFRESH_MS
-          : SLOW_TF_REFRESH_MS;
+          : tf === '4h'
+            ? SLOW_4H_REFRESH_MS
+            : SLOW_TF_REFRESH_MS;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -408,6 +411,7 @@ export const CandleChart = memo(function CandleChart({
   const timeLabel = (t: number) => {
     const d = new Date(t);
     return tf === '1d' ? d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', timeZone: 'Asia/Kolkata' })
+      : tf === '4h' ? d.toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })
       : d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
   };
 

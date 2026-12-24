@@ -17,7 +17,10 @@ vi.mock('../server/ai/optionsDesk.js', () => ({
   nextWeeklyExpiryFor: (s: string) => (s === 'SENSEX' ? '2026-12-24' : '2026-12-29'),
 }));
 vi.mock('../server/ai/angelOne.js', () => ({
-  angelPrivate: vi.fn(async () => []),
+  angelHistorical: vi.fn(async () => []),
+  angelHistoricalSingleFlight: vi.fn(async () => []),
+  angelHistoricalThrottled: () => false,
+  angelHistoricalCooldownSecs: () => 0,
   angelConnected: () => false,
   angelFeedEnabled: () => false,
   resolveAngelOptionContract: vi.fn(async () => null),

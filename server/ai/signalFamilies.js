@@ -40,7 +40,12 @@ export const FAMILIES = Object.freeze({
   BREAKOUT_SQUEEZE: Object.freeze({
     id: 'BREAKOUT_SQUEEZE',
     label: 'Breakout (post-squeeze)',
-    validRegimes: ['SQUEEZE', 'TREND_UP', 'TREND_DOWN'],
+    // v21.57.0: HIGH_VOL is the expansion regime a post-squeeze breakout
+    // EXPANDS into (mtfRegime flags ATR>=2.5% as HIGH_VOL before it can
+    // read as TREND_*); excluding it vetoed every squeeze breakout the
+    // moment volatility expanded — the exact expansion the family exists
+    // for. Forbidden stays CHOP only.
+    validRegimes: ['SQUEEZE', 'TREND_UP', 'TREND_DOWN', 'HIGH_VOL'],
     forbiddenRegimes: ['CHOP'],
     minScore: 70,
     expectedHoldMin: 60,

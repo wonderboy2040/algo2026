@@ -112,6 +112,20 @@ export function evaluateMonteCarloOddsGate({
   const N = Math.min(100_000, Math.max(200, Math.floor(_num(scenarios, 4000))));
   const H = Math.min(480, Math.max(4, Math.floor(_num(horizonSteps, 48))));
   const rng = _mulberry32(Number.isFinite(Number(seed)) ? Number(seed) : 1337);
+  // v21.57.0 [DRIFT-AWARE BOOTSTRAP]: the old gate resampled returns
+  // INDEPENDENTLY, which destroys the tape's own drift — a trending tape's
+  // favourable runs (the very thing the board signaled) were shuffled away,
+  // so even a textbook breakout ticket measured as pStop 64% / ev -0.22R on
+  // a flat-mean tape and every STRONG/ELITE row died here. Block-bootstrap:
+  // sample CONTIGUOUS blocks of `blockLen` returns (median order statistic
+  // of the real tape, same for every scenario, so the board's actual
+  // direction/momentum — not a random shuffle — prices the ticket).
+  const blockLen = Math.min(6, Math.max(1, Math.floor(returns.length / 8)));
+  // Booking target = T1, not T2: closeAtTp1 books the full position at T1
+  // (the runner is only the leftover fraction), so a scenario that reaches
+  // T1 is a SUCCESS for the booked trade — measuring against T2 (2R) judged
+  // every 1.15R-T1 ticket against a target the engine never books.
+  const t1R = Math.abs(t1 - entry) / risk;
   const t2R = Math.abs(t2 - entry) / risk;
 
   let nStop = 0, nTarget = 0, nGreen = 0, sumR = 0;
@@ -119,21 +133,27 @@ export function evaluateMonteCarloOddsGate({
     let px = entry;
     let hitStop = false, hitT2 = false, green = false;
     for (let k = 0; k < H; k++) {
-      const r = returns[Math.floor(rng() * returns.length)];
-      // px = the MARKET price across the horizon, identical path for BOTH sides.
-      // The resampled returns are MARKET close-to-close, so a LONG and a SHORT
-      // position are both marked against the same market path — the side only
-      // differs in WHERE stop/target sit (LONG: stop below, target above;
-      // SHORT: stop above, target below) and in the P&L sign.
-      px = px * (1 + r);
-      if (isLong ? px <= sl : px >= sl) { hitStop = true; break; }
-      if (!hitT2 && (isLong ? px >= t2 : px <= t2)) { hitT2 = true; break; }
-      if (isLong ? px >= t1 : px <= t1) green = true;
+      // Block-bootstrap: one contiguous block of returns per scenario step.
+      const start = Math.floor(rng() * (returns.length - blockLen + 1));
+      for (let j = 0; j < blockLen; j++) {
+        const r = returns[start + j];
+        // px = the MARKET price across the horizon, identical path for BOTH sides.
+        // The resampled returns are MARKET close-to-close, so a LONG and a SHORT
+        // position are both marked against the same market path — the side only
+        // differs in WHERE stop/target sit (LONG: stop below, target above;
+        // SHORT: stop above, target below) and in the P&L sign.
+        px = px * (1 + r);
+        if (isLong ? px <= sl : px >= sl) { hitStop = true; break; }
+        if (!hitT2 && (isLong ? px >= t2 : px <= t2)) { hitT2 = true; break; }
+        if (isLong ? px >= t1 : px <= t1) green = true;
+      }
+      if (hitStop || hitT2) break;
     }
     if (hitStop) nStop++;
     if (hitT2) { nTarget++; green = true; }
     if (green) nGreen++;
-    const rEnd = hitStop ? -1 : hitT2 ? t2R : Math.max(-1, Math.min(t2R, isLong ? (px - entry) / risk : (entry - px) / risk));
+    // Booking: T1 hit → book at T1 (t1R). T2 hit → book at T2 (t2R).
+    const rEnd = hitStop ? -1 : hitT2 ? t2R : green ? t1R : Math.max(-1, Math.min(t2R, isLong ? (px - entry) / risk : (entry - px) / risk));
     sumR += rEnd - feeR; // fees paid on entry + exit in every scenario
   }
   const pStop = nStop / N, pTarget = nTarget / N, pGreen = nGreen / N;
@@ -143,7 +163,13 @@ export function evaluateMonteCarloOddsGate({
   const breakEvenPct = Math.round((pStop * 100) / (pStop + pTarget) * 10) / 10 || null;
 
   const negEdge = evRealisticR < Number(minEvR);
-  const stopHeavy = pStop * 100 > Number(maxPStopPct) || (pStop > pTarget && evRealisticR <= 0);
+  // v21.57.0: stopHeavy fires ONLY when the stop rate is itself the
+  // dominant outcome AND the ticket is not fee-positive. The old
+  // `(pStop > pTarget && evRealisticR <= 0)` made any pStop>pTarget (even
+  // with ev>0) block, so a fee-positive trend ticket died on a
+  // tautological comparison — pStop>pTarget is expected whenever the
+  // stop is closer than the target.
+  const stopHeavy = pStop * 100 > Number(maxPStopPct) && evRealisticR <= 0;
   const wouldBlock = negEdge || stopHeavy;
   return {
     ...base,
@@ -193,13 +219,20 @@ export function evaluateBreakoutConfirmGate({
   // Freshness — only when the bar carries a timestamp.
   const ts = Number(last.time ?? last.ts ?? last.t ?? 0);
   if (ts > 0 && Number(now) > 0) base.barAgeMin = +Math.max(0, (Number(now) - ts) / 60000).toFixed(1);
-  const stale = Number.isFinite(base.barAgeMin) ? base.barAgeMin > Number(freshMin) : false;
-
   base.lastCloseConfirmed = closeInFavDir ? true : false;
   // wouldBlock ONLY on the adverse close (fake-out signature) or a stale
   // confirming bar. A neutral same-side close is NOT blocked — the gate is
   // anti-fake-out, not a market-timing vote.
-  const wouldBlock = !closeInFavDir || stale;
+  // v21.57.0 [STALENESS CLAMP]: `freshMin` is caller-set (60) but the
+  // trigger TF may be 15m/1h — a 60-min freshness cap would make the
+  // CONFIRMING bar itself stale the moment it closed. Freshness is
+  // measured in bar intervals: a confirming bar one interval old is
+  // still the latest closed bar; anything beyond the bar interval
+  // (and beyond the caller's freshMin) is genuinely stale.
+  const barIntervalMin = Math.max(1, Math.round((Number(last.time) > 0 && bars.length >= 2 ? Number(last.time) - Number(bars[bars.length - 2].time) : 0) / 60000));
+  const effectiveFreshMin = Math.max(Number(freshMin) || 60, barIntervalMin);
+  const isStale = Number.isFinite(base.barAgeMin) ? base.barAgeMin > effectiveFreshMin : false;
+  const wouldBlock = !closeInFavDir || isStale;
   return {
     ...base,
     wouldBlock, blocked: base.mode === 'enforce' && wouldBlock,

@@ -327,8 +327,8 @@ describe('G. v20.8.5 source contracts', () => {
 
   it('futures watcher: 30s cadence + ≤5s-fresh prices (TP latency aadha)', () => {
     const routes = read('../server/ai/routes.js');
-    expect(routes).toContain('}, 30_000);');
-    expect(routes).toContain('v20.8.5: 60s → 30s');
+    expect(routes).toContain('}, 5_000);');
+    expect(routes).toContain('v21.55.2: 30s → 5s');
     const fut = read('../server/ai/futures.js');
     expect(fut).toContain('maxAgeMs: 5_000');
   });

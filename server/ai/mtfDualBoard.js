@@ -1736,6 +1736,11 @@ export async function buildDualRow({ symbol, market, boardSig = null, modeId = '
       distEma20Pct: plan.trigger.distEma20Pct,
       volRatio: plan.trigger.volRatio, bodyPct: plan.trigger.bodyPct, rsi: plan.trigger.rsi,
       patterns: plan.trigger.patterns, components: plan.trigger.components?.map(c => ({ k: c.k, ok: c.ok })),
+      // v21.57.0: trigger ATR for the live-parity stop-floor gate — the
+      // board row previously dropped it, so evaluateLiveEntryQuality fell
+      // back to context ATR (1h) and vetoed SWING rows whose 15m-trigger
+      // stop was properly >=1.1x the trigger ATR.
+      atr: plan.trigger.atr ?? null, atrPct: plan.trigger.atrPct ?? null,
     } : null,
     directionLockLabel: fuse.pakkaDirectionLabel ?? null,
     timePlan: plan?.ok ? plan.timePlan : null,

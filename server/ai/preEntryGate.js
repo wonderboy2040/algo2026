@@ -298,7 +298,13 @@ export function preEntryRecheck({
   const triggerLevel = _num(row?.triggerLevel ?? row?.plan?.triggerLevel);
   if (s && px > 0 && triggerLevel != null && triggerLevel > 0 && atr != null && atr > 0
     && row?.triggerFired === true) {
-    const buffer = atr * 0.05;
+    // v21.57.0: buffer must be a real structural tolerance, not 0.05×ATR.
+    // OP live: trigger 0.0633 vs live 0.06294 — a 0.35×ATR dip, still
+    // inside the trigger bar's own range, fired "structure break" on
+    // every tick and counted as a distinct quality veto. 0.5×ATR is
+    // the genuine-loss tolerance (price must lose the level by half
+    // an ATR before the structure is called broken).
+    const buffer = atr * 0.5;
     const broke = isLong ? px < triggerLevel - buffer : px > triggerLevel + buffer;
     if (broke) {
       block(
