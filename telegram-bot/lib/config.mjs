@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 export const BOT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const APP_ROOT = path.resolve(BOT_ROOT, '..');
 export const BOT_NAME = 'SmartAI Pro Bot';
-export const BOT_VERSION = '21.25.3';
+export const BOT_VERSION = '22.0.0';
 
 /** Parse a dotenv file without the `dotenv` dependency. */
 export function parseDotenv(text) {
@@ -110,6 +110,15 @@ export function loadConfig(env = process.env) {
     lockFile: path.resolve(BOT_ROOT, env.BOT_LOCK_FILE || '.bot.lock'),
     logLevel: String(env.BOT_LOG_LEVEL || 'info').toLowerCase(),
     maxAgentChars: 2000,
+    alertIntervalMs: clampInt(env.BOT_ALERT_INTERVAL_MS, 10000, 300000, 30000),
+    alertFnoBoardMs: clampInt(env.BOT_ALERT_FNO_MS, 30000, 600000, 60000),
+    alerts: {
+      enabled: String(env.BOT_ALERTS || 'true').toLowerCase() !== 'false',
+      intervalMs: clampInt(env.BOT_ALERT_INTERVAL_MS, 10000, 300000, 30000),
+      fnoBoardMs: clampInt(env.BOT_ALERT_FNO_MS, 30000, 600000, 60000),
+      throttleMs: clampInt(env.BOT_ALERT_THROTTLE_MS, 10000, 600000, 60000),
+      maxAlertsPerCycle: clampInt(env.BOT_ALERT_MAX_PER_CYCLE, 1, 5, 3),
+    },
     problems,
     fatal: problems.some((p) => p.startsWith('TG_TOKEN') || p.startsWith('TG_CHAT_ID') || p.startsWith('API_TOKEN')),
   });

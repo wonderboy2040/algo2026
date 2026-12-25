@@ -8,9 +8,20 @@ import {
   autoKeyboard,
   baseKeyboard,
   confirmationResult,
+  formatAgentStatus,
   formatAutoStatus,
   formatBoard,
+  formatCryptoPrices,
+  execKeyboard,
+  formatExecStatus,
+  formatFnoBoard,
+  formatFnoStatus,
+  formatFuturesMarkets,
   formatHealth,
+  formatProTrader,
+  formatWallet,
+  fnoBoardKeyboard,
+  fnoKeyboard,
   formatPositions,
   formatPnlToday,
   formatStatus,
@@ -25,7 +36,17 @@ import {
 } from './format.mjs';
 
 export const COMMANDS = [
-  { command: 'status', description: 'Server + auto-trade + P&L dashboard' },
+  { command: 'status', description: 'All desks dashboard (F&O + CoinDCX + auto)' },
+  { command: 'fno', description: 'NSE F&O auto status (Angel One)' },
+  { command: 'fnoboard', description: 'NSE F&O Strong Trade Board' },
+  { command: 'chain', description: 'NIFTY/SENSEX option chain snapshot' },
+  { command: 'prices', description: 'CoinDCX spot prices (INR)' },
+  { command: 'futures', description: 'CoinDCX USDT perp markets' },
+  { command: 'wallet', description: 'CoinDCX wallet balances' },
+  { command: 'trade', description: 'Manual CoinDCX futures paper/live trade' },
+  { command: 'exec', description: 'Execution console + kill switch' },
+  { command: 'agent', description: 'Superintelligence agent status / start / stop' },
+  { command: 'protrader', description: 'SAPTA Pro Trader Auto status / start / stop' },
   { command: 'signals', description: 'MTF dual-timeframe signals board' },
   { command: 'scan', description: 'Fresh full market scan (20-90s)' },
   { command: 'positions', description: 'Open journal and paper positions' },
@@ -46,6 +67,24 @@ export const COMMANDS = [
 ];
 
 const ALIASES = {
+  fnoauto: 'fno',
+  fnoboard: 'fnoboard',
+  nse: 'fnoboard',
+  option: 'fnoboard',
+  options: 'fnoboard',
+  chain: 'chain',
+  prices: 'prices',
+  price: 'prices',
+  quote: 'prices',
+  futures: 'futures',
+  perps: 'futures',
+  perp: 'futures',
+  wallet: 'wallet',
+  trade: 'trade',
+  exec: 'exec',
+  kill: 'exec',
+  agent: 'agent',
+  protrader: 'protrader',
   s: 'status',
   mtf: 'signals',
   portfolio: 'positions',
@@ -60,7 +99,6 @@ const MARKET_ALIASES = {
   crypto: 'CRYPTO',
   btc: 'CRYPTO',
   india: 'INDIA',
-  nse: 'INDIA',
   stocks: 'INDIA',
   metals: 'METALS',
   metal: 'METALS',
@@ -91,6 +129,8 @@ export function parseCommand(text, botUsername = null) {
 export function resolveCommand(name, args = '') {
   const raw = String(name || '').toLowerCase();
   if (raw === 'gold' || raw === 'silver') return { name: 'signals', args: 'metals' };
+  if (raw === 'nse' || raw === 'fnoboard' || raw === 'fno-board') return { name: 'fnoboard', args: String(args || '').trim() };
+  if (raw === 'fnoauto' || raw === 'fno-auto' || raw === 'fnoauto-status') return { name: 'fno', args: String(args || '').trim() };
   const mapped = ALIASES[raw] || raw;
   return { name: mapped, args: String(args || '').trim() };
 }
@@ -102,6 +142,7 @@ export function marketFromArgs(value, fallback = 'CRYPTO') {
 
 export function isMarketArg(value) {
   const key = String(value || '').trim().toLowerCase();
+  // 'fno'/'nse' are separate F&O commands, never MTF markets.
   return !key || Boolean(MARKET_ALIASES[key]);
 }
 
@@ -180,6 +221,63 @@ function boardOptions(market, { fresh = false, now } = {}) {
       now,
     },
   };
+}
+
+
+const FNO_UNDERLYINGS = ['NIFTY', 'SENSEX', 'BANKNIFTY'];
+
+export function parseFnoArgs(args = '') {
+  const raw = String(args || '').trim();
+  const parts = raw.split(/\s+/).filter(Boolean);
+  const lower = parts.map((s) => s.toLowerCase());
+  const out = {
+    fresh: false, on: false, off: false, mode: null, underlying: null,
+    paper: false, live: false, name: null, lots: null, watch: null,
+  };
+  if (lower.includes('fresh') || lower.includes('reload')) out.fresh = true;
+  if (lower.includes('on') || lower.includes('start')) out.on = true;
+  if (lower.includes('off') || lower.includes('stop') || lower.includes('disable')) out.off = true;
+  for (const part of parts) {
+    const low = part.toLowerCase();
+    if (low === 'paper') out.paper = true;
+    if (low === 'live') out.live = true;
+    if (low === 'paper' || low === 'live') out.mode = low;
+    if (FNO_UNDERLYINGS.includes(part.toUpperCase())) out.underlying = part.toUpperCase();
+    const lots = part.match(/^(\d+)(?:l|lot|lots)?$/i);
+    if (lots && Number(lots[1]) >= 1 && Number(lots[1]) <= 25) out.lots = Number(lots[1]);
+  }
+  const nameIdx = parts.findIndex((s) => /^(nifty|sensex|banknifty)\d/i.test(s) || /^\d+(ce|pe)$/i.test(s));
+  if (nameIdx >= 0) out.name = parts.slice(nameIdx).join(' ');
+  if (parts.length && !out.underlying && !out.name && !out.mode && !out.fresh && !out.on && !out.off && !out.lots) {
+    out.name = raw;
+  }
+  if (!out.mode) out.mode = out.paper ? 'paper' : out.live ? 'live' : null;
+  return out;
+}
+
+export function parseTradeArgs(args = '') {
+  const raw = String(args || '').trim();
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  const out = { symbol: null, side: null, mode: 'paper', marginUSDT: null, leverage: null, qtyINR: null };
+  for (const token of tokens) {
+    const low = token.toLowerCase();
+    if (low === 'paper') { out.mode = 'paper'; continue; }
+    if (low === 'live') { out.mode = 'live'; continue; }
+    if (low === 'long' || low === 'buy') { out.side = 'LONG'; continue; }
+    if (low === 'short' || low === 'sell') { out.side = 'SHORT'; continue; }
+    const lev = token.match(/^(\d+(?:\.\d+)?)x$/i);
+    if (lev) { out.leverage = Number(lev[1]); continue; }
+    const usdt = token.match(/^(\d+(?:\.\d+)?)\s*(usdt|u)$/i);
+    if (usdt) { out.marginUSDT = Number(usdt[1]); continue; }
+    // Bare number = margin in USDT (documented shorthand: /trade BTC long paper 50 5x).
+    if (/^\d+(?:\.\d+)?$/.test(token)) { out.marginUSDT = Number(token); continue; }
+    const inr = token.match(/^₹?(\d+(?:\.\d+)?)\s*(inr|rs)?$/i);
+    if (inr && /₹|inr|rs/i.test(token)) { out.qtyINR = Number(inr[1]); continue; }
+    if (/^[A-Za-z]{2,12}$/.test(token) && !/^(long|short|buy|sell|paper|live)$/.test(low)) {
+      out.symbol = token.toUpperCase();
+    }
+  }
+  return out;
 }
 
 export function createCommandHandlers({ api, tg, config, clock = () => Date.now(), logger = null } = {}) {
@@ -463,6 +561,168 @@ export function createCommandHandlers({ api, tg, config, clock = () => Date.now(
       };
     },
 
+
+    async fno(ctx) {
+      if (ctx.refresh) api.invalidateFno?.();
+      const arg = String(ctx.args || '').trim().toLowerCase();
+      const status = await api.fnoAutoStatus();
+      if (arg === 'on' || arg === 'start') {
+        if (status.config?.enabled) return { text: formatFnoStatus(status, clock()), keyboard: fnoKeyboard(status) };
+        return confirmationResult('fno-on', status, { ttlMs: config.confirmTtlMs });
+      }
+      if (arg === 'off' || arg === 'stop' || arg === 'disable') {
+        if (!status.config?.enabled) return { text: formatFnoStatus(status, clock()), keyboard: fnoKeyboard(status) };
+        const next = await api.toggleFnoAuto(false);
+        return { text: `🛑 <b>NSE F&amp;O AUTO OFF</b>\n\n${formatFnoStatus(next, clock())}`, keyboard: fnoKeyboard(next) };
+      }
+      if (arg === 'paper' || arg === 'live') {
+        const cur = String(status.config?.mode || 'paper').toLowerCase();
+        if (cur === arg) return { text: formatFnoStatus(status, clock()), keyboard: fnoKeyboard(status) };
+        if (arg === 'paper') {
+          await api.setFnoConfig({ mode: 'paper' });
+          const next = await api.fnoAutoStatus();
+          return { text: `🧪 <b>NSE F&amp;O: PAPER MODE</b>\n\n${formatFnoStatus(next, clock())}`, keyboard: fnoKeyboard(next) };
+        }
+        if (!status.angelConnected) {
+          return { text: '⛔ F&O LIVE blocked: Angel One connected nahi hai. Pehle site par Angel connect karo.', keyboard: fnoKeyboard(status) };
+        }
+        if (status.globalKillSwitch) {
+          return { text: '⛔ F&O LIVE blocked: global kill switch ON hai.', keyboard: fnoKeyboard(status) };
+        }
+        return confirmationResult('fno-live', status, { ttlMs: config.confirmTtlMs });
+      }
+      return { text: formatFnoStatus(status, clock()), keyboard: fnoKeyboard(status) };
+    },
+
+    async fnoboard(ctx) {
+      const parsed = parseFnoArgs(ctx.args);
+      // "live <contract name>" comes from the F&O Live button — a real order
+      // must never fire without an inline Confirm tap.
+      if (parsed.mode === 'live' && parsed.name) {
+        return confirmationResult('fno-trade-live', parsed, { ttlMs: config.confirmTtlMs });
+      }
+      const board = await api.fnoBoard({ fresh: parsed.fresh, timeoutMs: config.boardTimeoutMs });
+      const trades = Array.isArray(board?.trades) ? board.trades : [];
+      const first = trades.find((t) => t.strongBoardQualified || t.strongSignal) || null;
+      return {
+        text: formatFnoBoard(board, { fresh: parsed.fresh, now: clock(), limit: 6 }),
+        keyboard: first ? [
+          [{ text: '🧪 Paper 1st trade', callback_data: `c:fno:paper:${encodeURIComponent(first.name)}` }],
+          [{ text: '🔄 Fresh', callback_data: 'c:fno:board:fresh' }, { text: '🤖 F&O auto', callback_data: 'c:fno' }],
+          [{ text: '☰ Menu', callback_data: 'c:menu' }],
+        ] : fnoBoardKeyboard(),
+      };
+    },
+
+    async chain(ctx) {
+      const raw = String(ctx.args || '').trim().toUpperCase();
+      const symbol = FNO_UNDERLYINGS.includes(raw) ? raw : 'NIFTY';
+      const data = await api.fnoChain(symbol);
+      const spot = data?.spot ?? data?.underlying?.spot ?? null;
+      const rows = Array.isArray(data?.rows) ? data.rows : Array.isArray(data?.chain) ? data.chain : [];
+      const lines = [`📋 <b>${esc(symbol)} OPTION CHAIN</b>`, spot != null ? `Spot: <b>${num(spot, 2)}</b>` : null, `Rows: ${num(rows.length, 0)}`, ''];
+      if (!rows.length) lines.push('⚪ Chain rows nahi aaye (market closed ya fetch fail).');
+      else rows.slice(0, 8).forEach((r) => {
+        const ce = r.CE || r.ce || {};
+        const pe = r.PE || r.pe || {};
+        lines.push(`<b>${num(r.strike, 0)}</b> · CE ₹${num(ce.ltp ?? ce.price, 2)} OI ${num(ce.oi, 0)} · PE ₹${num(pe.ltp ?? pe.price, 2)} OI ${num(pe.oi, 0)}`);
+      });
+      lines.push('', `<i>Updated ${istTime(clock())}</i>`);
+      return { text: lines.filter(Boolean).join('\n'), keyboard: [[{ text: '📡 F&O board', callback_data: 'c:fno:board' }, { text: '☰ Menu', callback_data: 'c:menu' }]] };
+    },
+
+    async prices(ctx) {
+      const raw = String(ctx.args || '').trim();
+      const symbols = raw ? raw.split(/[,\s]+/).filter(Boolean) : ['BTC', 'ETH', 'SOL', 'BNB', 'XRP'];
+      const rows = await api.cryptoPrices(symbols);
+      return { text: formatCryptoPrices(rows, { now: clock() }), keyboard: [[{ text: '🔄 Refresh', callback_data: 'c:prices' }, { text: '💼 Wallet', callback_data: 'c:wallet' }], [{ text: '☰ Menu', callback_data: 'c:menu' }]] };
+    },
+
+    async futures(ctx) {
+      const data = await api.futuresMarkets();
+      return { text: formatFuturesMarkets(data, { filter: String(ctx.args || '').trim(), limit: 8, now: clock() }), keyboard: [[{ text: '🔄 Refresh', callback_data: 'c:futures' }, { text: '₿ Prices', callback_data: 'c:prices' }], [{ text: '☰ Menu', callback_data: 'c:menu' }]] };
+    },
+
+    async wallet(ctx) {
+      const data = await api.wallet();
+      return { text: formatWallet(data, clock()), keyboard: [[{ text: '🔄 Refresh', callback_data: 'c:wallet' }, { text: '₿ Prices', callback_data: 'c:prices' }], [{ text: '☰ Menu', callback_data: 'c:menu' }]] };
+    },
+
+    async trade(ctx) {
+      const t = parseTradeArgs(ctx.args);
+      if (!t.symbol || !t.side) {
+        return {
+          text: 'Usage: /trade &lt;SYMBOL&gt; &lt;long|short&gt; [paper|live] [margin USDT] [leverage]\n\nExample: <code>/trade BTC long paper 50 5x</code>\nLive trades always need an inline Confirm tap.',
+          keyboard: [[{ text: '☰ Menu', callback_data: 'c:menu' }]],
+        };
+      }
+      if (t.mode === 'live') return confirmationResult('trade-live', t, { ttlMs: config.confirmTtlMs });
+      let res;
+      try {
+        res = await api.executeFutures(t);
+      } catch (error) {
+        // The server rejects gate-blocked trades with a 400 — surface the
+        // gauntlet reason instead of a generic transport error.
+        return { text: `⛔ Trade rejected: ${esc(String(error?.userMessage || error?.message || 'unknown'))}`, keyboard: [[{ text: '☰ Menu', callback_data: 'c:menu' }]] };
+      }
+      if (!res?.ok) return { text: `⛔ Trade rejected: ${esc(String(res?.error || res?.reason || 'unknown'))}`, keyboard: [[{ text: '☰ Menu', callback_data: 'c:menu' }]] };
+      const f = res.filled || {};
+      return {
+        text: `🧪 <b>PAPER TRADE OPEN</b>\n<b>${esc(t.symbol)}</b> ${t.side} · ${num(f.qty, 6)} @ ₹${num(f.price, 4)} · ${t.marginUSDT ? `${num(t.marginUSDT, 0)} USDT margin` : ''}${t.leverage ? ` · ${num(t.leverage, 0)}x` : ''}`,
+        keyboard: [[{ text: '💼 Positions', callback_data: 'c:positions' }, { text: '☰ Menu', callback_data: 'c:menu' }]],
+      };
+    },
+
+    async exec(ctx) {
+      const arg = String(ctx.args || '').trim().toLowerCase();
+      const st = await api.execStatus();
+      if (arg === 'kill' || arg === 'kill1' || arg === 'halt') {
+        return confirmationResult('kill-1', st, { ttlMs: config.confirmTtlMs });
+      }
+      if (arg === 'clear' || arg === 'clear-kill') {
+        return confirmationResult('kill-clear', st, { ttlMs: config.confirmTtlMs });
+      }
+      return { text: formatExecStatus(st, clock()), keyboard: execKeyboard(st) };
+    },
+
+    async agent(ctx) {
+      const arg = String(ctx.args || '').trim().toLowerCase();
+      const desk = arg.includes('india') || arg.includes('nse') ? 'india' : 'crypto';
+      const actionWord = arg.replace(/\b(crypto|india|nse)\b/g, '').trim();
+      const st = await api.agentStatus(desk);
+      if (actionWord === 'on' || actionWord === 'start' || actionWord === 'paper') {
+        if (st.state?.running && String(st.config?.mode || '') === 'paper') return { text: formatAgentStatus(st, desk, clock()), keyboard: [[{ text: '🔴 Stop', callback_data: `c:agent:stop:${desk}` }, { text: '☰ Menu', callback_data: 'c:menu' }]] };
+        return confirmationResult('agent-on', { desk, mode: 'paper' }, { ttlMs: config.confirmTtlMs });
+      }
+      if (actionWord === 'live') {
+        return confirmationResult('agent-live', { desk, mode: 'live' }, { ttlMs: config.confirmTtlMs });
+      }
+      if (actionWord === 'off' || actionWord === 'stop') {
+        const next = await api.stopAgent(desk);
+        return { text: `🛑 <b>${desk === 'india' ? 'INDIA' : 'CRYPTO'} AGENT STOPPED</b>\n\n${formatAgentStatus(next || st, desk, clock())}`, keyboard: [[{ text: '☰ Menu', callback_data: 'c:menu' }]] };
+      }
+      if (actionWord && actionWord !== 'status') {
+        const question = ctx.args.replace(/\b(crypto|india|nse)\b/i, '').trim();
+        if (question) return askAgent({ ...ctx, args: question }, desk);
+      }
+      return { text: formatAgentStatus(st, desk, clock()), keyboard: [[{ text: '🟢 Start paper', callback_data: `c:agent:start:${desk}` }, { text: '🛑 Stop', callback_data: `c:agent:stop:${desk}` }], [{ text: '☰ Menu', callback_data: 'c:menu' }]] };
+    },
+
+    async protrader(ctx) {
+      const arg = String(ctx.args || '').trim().toLowerCase();
+      const st = await api.proTraderStatus();
+      if (arg === 'on' || arg === 'start' || arg === 'paper') {
+        if (st.running && String(st.mode || '') === 'paper') return { text: formatProTrader(st, clock()), keyboard: [[{ text: '🛑 Stop', callback_data: 'c:pt:stop' }, { text: '☰ Menu', callback_data: 'c:menu' }]] };
+        return confirmationResult('pt-on', st, { ttlMs: config.confirmTtlMs });
+      }
+      if (arg === 'live') return confirmationResult('pt-live', st, { ttlMs: config.confirmTtlMs });
+      if (arg === 'off' || arg === 'stop') {
+        const next = await api.stopProTrader();
+        return { text: `🛑 <b>PRO TRADER AUTO STOPPED</b>\n\n${formatProTrader(next || st, clock())}`, keyboard: [[{ text: '☰ Menu', callback_data: 'c:menu' }]] };
+      }
+      return { text: formatProTrader(st, clock()), keyboard: [[{ text: '🟢 Start paper', callback_data: 'c:pt:start' }, { text: '🛑 Stop', callback_data: 'c:pt:stop' }], [{ text: '☰ Menu', callback_data: 'c:menu' }]] };
+    },
+
     async crypto(ctx) {
       if (!String(ctx.args || '').trim()) return handlers.signals({ ...ctx, args: 'crypto' });
       return askAgent(ctx, 'crypto');
@@ -473,7 +733,7 @@ export function createCommandHandlers({ api, tg, config, clock = () => Date.now(
       return askAgent(ctx, 'india');
     },
 
-    async agent(ctx) {
+    async ask(ctx) {
       return askAgent(ctx);
     },
   };

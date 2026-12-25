@@ -7,11 +7,17 @@ import { createCommandHandlers, parseCommand, resolveCommand } from './commands.
 import {
   autoActionResult,
   autoKeyboard,
+  confirmationText,
   errorResult,
+  formatAgentStatus,
   formatAutoStatus,
+  formatExecStatus,
+  formatFnoStatus,
+  formatProTrader,
+  fnoKeyboard,
   menuResult,
 } from './format.mjs';
-import { maskId } from './util.mjs';
+import { esc, maskId, num } from './util.mjs';
 
 const SLOW_LABEL = {
   scan: '🔎 Fresh scan chal raha hai… (20–90s)',
@@ -20,13 +26,18 @@ const SLOW_LABEL = {
   agent: '🧠 Desk agent soch raha hai…',
   crypto: '🧠 Crypto desk soch raha hai…',
   india: '🧠 India desk soch raha hai…',
+  fnoboard: '🇮🇳 F&O board load ho raha hai…',
+  trade: '⚡ Trade execute ho raha hai…',
+  chain: '📋 Chain load ho raha hai…',
 };
 
 export function isSlowCommand(name, args = '') {
-  if (name === 'scan' || name === 'weekly') return true;
+  if (name === 'scan' || name === 'weekly' || name === 'fnoboard' || name === 'chain') return true;
   if (name === 'pnl' && /^(week|weekly|hafta|hafte)\b/i.test(String(args))) return true;
-  if (name === 'agent') return true;
+  if (name === 'agent' && String(args).trim()) return true;
   if ((name === 'crypto' || name === 'india') && String(args).trim()) return true;
+  if (name === 'trade') return true;
+  if ((name === 'fno' || name === 'protrader') && /^(on|start|paper|live)$/i.test(String(args).trim())) return false;
   return false;
 }
 
@@ -116,25 +127,25 @@ export function createRouter({
   const presentConfirmation = async (ctx, result, targetMessageId) => {
     const action = result.pendingAction?.action;
     if (!action) return deliver(ctx.chatId, result, { editMessageId: targetMessageId });
-
+    const isAuto = ['on', 'off', 'live', 'paper'].includes(action);
     for (const key of pending.keys()) {
       if (key.startsWith(`${ctx.chatId}:`)) pending.delete(key);
     }
     const token = randomBytes(4).toString('hex');
     const key = `${ctx.chatId}:${token}`;
     const createdAt = clock();
+    const label = action === 'live' || action === 'fno-live' || action === 'fno-trade-live' || action === 'agent-live' || action === 'pt-live' || action === 'trade-live'
+      ? '✅ CONFIRM LIVE' : '✅ Confirm';
     const keyboard = [[
-      { text: action === 'live' ? '✅ CONFIRM LIVE' : '✅ Confirm', callback_data: `c:auto:confirm:${token}` },
+      { text: label, callback_data: `c:auto:confirm:${token}` },
       { text: '✖️ Cancel', callback_data: `c:auto:cancel:${token}` },
     ]];
-    const delivered = await deliver(ctx.chatId, {
-      text: result.text,
-      keyboard,
-    }, { editMessageId: targetMessageId });
+    const delivered = await deliver(ctx.chatId, { text: result.text, keyboard }, { editMessageId: targetMessageId });
     pending.set(key, {
       id: token,
       chatId: String(ctx.chatId),
       action,
+      payload: result.pendingAction.payload || null,
       createdAt,
       messageId: delivered?.message_id ?? targetMessageId ?? null,
     });
@@ -211,28 +222,105 @@ export function createRouter({
     return removed;
   };
 
-  const executeAutoAction = async (action, chatId, messageId, callbackId) => {
-    await tg.answerCallback(callbackId, action === 'off' ? 'Disarming…' : 'Confirmed');
+  const executeConfirmation = async (entry, chatId, messageId, callbackId) => {
+    const action = entry.action;
+    const payload = entry.payload || {};
+    await tg.answerCallback(callbackId, 'Confirmed');
     try {
-      let next;
-      if (action === 'on') next = await api.toggleAuto(true);
-      else if (action === 'off') next = await api.toggleAuto(false);
-      else if (action === 'live') {
-        await api.setAutoConfig({ executionMode: 'live' });
-        api.invalidateAuto?.();
-        next = await api.mtfAutoStatus();
-      } else if (action === 'paper') {
-        await api.setAutoConfig({ executionMode: 'paper' });
-        api.invalidateAuto?.();
-        next = await api.mtfAutoStatus();
-      } else {
-        throw new Error('Unknown auto action');
+      let result;
+      switch (action) {
+        case 'on': {
+          const next = await api.toggleAuto(true);
+          result = autoActionResult('on', next);
+          break;
+        }
+        case 'off': {
+          const next = await api.toggleAuto(false);
+          result = autoActionResult('off', next);
+          break;
+        }
+        case 'live': {
+          await api.setAutoConfig({ executionMode: 'live' });
+          api.invalidateAuto?.();
+          result = autoActionResult('live', await api.mtfAutoStatus());
+          break;
+        }
+        case 'paper': {
+          await api.setAutoConfig({ executionMode: 'paper' });
+          api.invalidateAuto?.();
+          result = autoActionResult('paper', await api.mtfAutoStatus());
+          break;
+        }
+        case 'fno-on': {
+          const next = await api.toggleFnoAuto(true);
+          result = { text: `🟢 <b>NSE F&amp;O AUTO ON</b>\n\n${formatFnoStatus(next, clock())}`, keyboard: fnoKeyboard(next) };
+          break;
+        }
+        case 'fno-live': {
+          const next = await api.setFnoConfig({ mode: 'live', liveConfirmPhrase: 'LIVE' });
+          if (!next?.ok) throw new Error(next?.error || 'F&O live arm failed');
+          const st = await api.fnoAutoStatus();
+          result = { text: `🔴 <b>NSE F&amp;O: LIVE MODE</b>\n\n${formatFnoStatus(st, clock())}`, keyboard: fnoKeyboard(st) };
+          break;
+        }
+        case 'fno-trade-live': {
+          const res = await api.executeFno({ mode: 'live', candidateName: payload?.name, lots: payload?.lots || 1, confirmPhrase: 'LIVE' });
+          if (!res?.ok) throw new Error(res?.error || 'F&O live trade rejected');
+          result = { text: `🔴 <b>F&amp;O LIVE TRADE OPEN</b>\n<b>${esc(payload?.name || '?')}</b> · Entry ₹${num(res.position?.entryPrice ?? res.levels?.entry, 2)}`, keyboard: null };
+          break;
+        }
+        case 'kill-1': {
+          const next = await api.setKill(1, { reason: 'Telegram bot' });
+          result = { text: `🚨 <b>KILL L1 SET</b>\nNew entries blocked.\n\n${formatExecStatus(next, clock())}`, keyboard: null };
+          break;
+        }
+        case 'kill-3': {
+          const next = await api.setKill(3, { reason: 'Telegram bot' });
+          result = { text: `🚨 <b>KILL L3 SET</b>\n\n${formatExecStatus(next, clock())}`, keyboard: null };
+          break;
+        }
+        case 'kill-clear': {
+          const next = await api.setKill(0, { confirm: 'CLEAR-KILL', reason: 'Telegram bot' });
+          result = { text: `✅ <b>KILL CLEARED</b>\n\n${formatExecStatus(next, clock())}`, keyboard: null };
+          break;
+        }
+        case 'trade-live': {
+          const res = await api.executeFutures({ ...payload, mode: 'live' });
+          if (!res?.ok) throw new Error(res?.error || res?.reason || 'live trade rejected');
+          const f = res.filled || {};
+          result = { text: `🔴 <b>LIVE TRADE OPEN</b>\n<b>${esc(payload.symbol)}</b> ${payload.side} · ${num(f.qty, 6)} @ ${num(f.price, 4)}`, keyboard: null };
+          break;
+        }
+        case 'agent-on': {
+          const next = await api.startAgent(payload.desk || 'crypto', { mode: 'paper' });
+          result = { text: `🧪 <b>${(payload.desk || 'crypto').toUpperCase()} AGENT STARTED (PAPER)</b>\n\n${formatAgentStatus(next, payload.desk || 'crypto', clock())}`, keyboard: null };
+          break;
+        }
+        case 'agent-live': {
+          const next = await api.startAgent(payload.desk || 'crypto', { mode: 'live', liveConfirmPhrase: 'LIVE' });
+          if (!next?.ok && next?.error) throw new Error(next.error);
+          result = { text: `🔴 <b>${(payload.desk || 'crypto').toUpperCase()} AGENT LIVE</b>\n\n${formatAgentStatus(next, payload.desk || 'crypto', clock())}`, keyboard: null };
+          break;
+        }
+        case 'pt-on': {
+          const next = await api.startProTrader({ mode: 'paper' });
+          if (!next?.ok) throw new Error(next?.error || 'Pro Trader start failed');
+          result = { text: `🧪 <b>PRO TRADER AUTO STARTED (PAPER)</b>\n\n${formatProTrader(next, clock())}`, keyboard: null };
+          break;
+        }
+        case 'pt-live': {
+          const next = await api.startProTrader({ mode: 'live', liveConfirmPhrase: 'LIVE' });
+          if (!next?.ok) throw new Error(next?.error || 'Pro Trader live start failed');
+          result = { text: `🔴 <b>PRO TRADER AUTO LIVE</b>\n\n${formatProTrader(next, clock())}`, keyboard: null };
+          break;
+        }
+        default:
+          throw new Error(`Unknown confirmation action: ${action}`);
       }
-      const result = autoActionResult(action, next);
       await deliver(chatId, result, { editMessageId: messageId });
-      logger?.info('auto action applied', { action });
+      logger?.info('confirmation action applied', { action });
     } catch (error) {
-      logger?.warn('auto action failed', { action, error });
+      logger?.warn('confirmation action failed', { action, error });
       await deliver(chatId, errorResult(error), { editMessageId: messageId }).catch(() => {});
     }
   };
@@ -273,7 +361,7 @@ export function createRouter({
         }).catch(() => {});
         return;
       }
-      await executeAutoAction(entry.action, chatId, messageId, cb.id);
+      await executeConfirmation(entry, chatId, messageId, cb.id);
       return;
     }
 
@@ -283,13 +371,52 @@ export function createRouter({
       return;
     }
     if (sub === 'off') {
-      await executeAutoAction('off', chatId, messageId, cb.id);
+      await tg.answerCallback(cb.id, 'Disarming…');
+      await executeConfirmation({ action: 'off' }, chatId, messageId, cb.id);
       return;
     }
     if (sub === 'mode') {
       const mode = parts[3] === 'live' ? 'live' : 'paper';
       await tg.answerCallback(cb.id, mode === 'live' ? 'Live mode…' : 'Paper mode…');
       await runHandler({ name: 'auto', args: mode, message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
+      return;
+    }
+    if (sub === 'fno') {
+      await tg.answerCallback(cb.id, '');
+      const act = parts[3];
+      if (act === 'on') await runHandler({ name: 'fno', args: 'on', message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
+      else if (act === 'off') {
+        const next = await api.toggleFnoAuto(false);
+        await deliver(chatId, { text: `🛑 <b>NSE F&amp;O AUTO OFF</b>\n\n${formatFnoStatus(next, clock())}`, keyboard: fnoKeyboard(next) }, { editMessageId: messageId });
+      } else if (act === 'mode') {
+        const mode = parts[4] === 'live' ? 'live' : 'paper';
+        await runHandler({ name: 'fno', args: mode, message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
+      } else if (act === 'board') {
+        await runHandler({ name: 'fnoboard', args: parts[4] === 'fresh' ? 'fresh' : '', message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
+      } else if (act === 'paper' || act === 'live') {
+        const name = decodeURIComponent(parts.slice(4).join(':') || '');
+        if (!name) {
+          await deliver(chatId, { text: '⚠️ Trade name missing — board se dobara kholo.', keyboard: [[{ text: '📡 Board', callback_data: 'c:fno:board' }]] }, { editMessageId: messageId });
+          return;
+        }
+        const lots = 1;
+        if (act === 'paper') {
+          try {
+            const res = await api.executeFno({ mode: 'paper', candidateName: name, lots });
+            if (!res?.ok) throw new Error(res?.error || 'F&O paper trade rejected');
+            await deliver(chatId, {
+              text: `🧪 <b>F&amp;O PAPER TRADE OPEN</b>\n<b>${esc(name)}</b> · ${lots} lot\nEntry ₹${num(res.levels?.entry, 2)} · SL ₹${num(res.levels?.stopLoss, 2)} · T1 ₹${num(res.levels?.target1, 2)} · T2 ₹${num(res.levels?.target2, 2)}`,
+              keyboard: fnoKeyboard(await api.fnoAutoStatus()),
+            }, { editMessageId: messageId });
+          } catch (error) {
+            await deliver(chatId, errorResult(error), { editMessageId: messageId }).catch(() => {});
+          }
+          return;
+        }
+        // Live: confirm gate — handler renders the confirmation prompt.
+        await runHandler({ name: 'fnoboard', args: `live ${name}`, message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
+        return;
+      } else await runHandler({ name: 'fno', args: '', message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
       return;
     }
     await tg.answerCallback(cb.id, '');
@@ -333,6 +460,15 @@ export function createRouter({
       help: ['help', ''],
       signals: ['signals', ''],
       pnl: ['pnl', ''],
+      fno: ['fno', ''],
+      fnoboard: ['fnoboard', ''],
+      chain: ['chain', ''],
+      prices: ['prices', ''],
+      futures: ['futures', ''],
+      wallet: ['wallet', ''],
+      exec: ['exec', ''],
+      agent: ['agent', ''],
+      protrader: ['protrader', ''],
     };
     if (parts[1] === 'sig') {
       const market = String(parts[2] || 'crypto').toLowerCase();
@@ -346,6 +482,35 @@ export function createRouter({
     }
     if (parts[1] === 'pnl' && parts[2]) {
       await runHandler({ name: 'pnl', args: parts[2], message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
+      return;
+    }
+    if (parts[1] === 'exec' && parts[2]) {
+      await tg.answerCallback(cb.id, 'Kill…');
+      const level = Number(parts[2]);
+      if (level === 0) {
+        // Clear needs a confirm phrase — go through the confirmation gate.
+        await runHandler({ name: 'exec', args: 'clear', message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
+      } else if ([1, 3].includes(level)) {
+        await executeConfirmation({ action: `kill-${level}` }, chatId, messageId, cb.id);
+      } else {
+        await deliver(chatId, menuResult(), { editMessageId: messageId });
+      }
+      return;
+    }
+    if (parts[1] === 'agent' && parts[2]) {
+      const desk = parts[3] === 'india' ? 'india' : 'crypto';
+      if (parts[2] === 'start') {
+        await tg.answerCallback(cb.id, '');
+        await runHandler({ name: 'agent', args: desk === 'india' ? 'india paper' : 'paper', message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
+      } else if (parts[2] === 'stop') {
+        await tg.answerCallback(cb.id, '');
+        await runHandler({ name: 'agent', args: desk === 'india' ? 'india stop' : 'stop', message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
+      }
+      return;
+    }
+    if (parts[1] === 'pt' && parts[2]) {
+      await tg.answerCallback(cb.id, '');
+      await runHandler({ name: 'protrader', args: parts[2] === 'start' ? 'paper' : parts[2] === 'stop' ? 'stop' : '', message: cb.message, chatId, callbackMessageId: messageId, refresh: true });
       return;
     }
     const target = map[parts[1]];

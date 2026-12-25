@@ -9,6 +9,7 @@ import { COMMANDS } from './lib/commands.mjs';
 import { describeConfig, loadConfig, loadDotenv } from './lib/config.mjs';
 import { acquireLock, isProcessAlive } from './lib/lock.mjs';
 import { createLogger } from './lib/logger.mjs';
+import { createAlertEngine } from './lib/alerts.mjs';
 import { createRouter } from './lib/router.mjs';
 import { JsonState } from './lib/state.mjs';
 import { TelegramClient } from './lib/telegram.mjs';
@@ -53,6 +54,7 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     if (parentWatch) { clearInterval(parentWatch); parentWatch = null; }
+    try { alerts?.stop(); } catch { /* best effort */ }
     logger.info('shutting down', { reason, code });
     try {
       state?.set('stoppedAt', Date.now());
@@ -161,6 +163,9 @@ async function main() {
     logger,
     botUsername,
   });
+
+  const alerts = createAlertEngine({ api, tg, config, state, logger });
+  alerts.start();
 
   state.set('startedAt', Date.now());
   state.set('pid', process.pid);

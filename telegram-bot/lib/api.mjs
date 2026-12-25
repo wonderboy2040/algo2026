@@ -181,6 +181,119 @@ export class SiteApi {
     return this.cache.wrap('mtf-auto', 8000, () => this.get('/api/ai/mtf-auto/status', { timeoutMs: 18000 }));
   }
 
+  mtfAutoStatusFresh() {
+    return this.get('/api/ai/mtf-auto/status', { timeoutMs: 18000 });
+  }
+
+  // ---- NSE F&O desk (Angel One, paper/live) ----
+  fnoBoard({ fresh = false, timeoutMs = 45000 } = {}) {
+    const query = fresh ? { fresh: '1' } : undefined;
+    if (fresh) return this.get('/api/ai/nse-fno/board', { query, timeoutMs });
+    return this.cache.wrap('fno-board', 15000, () => this.get('/api/ai/nse-fno/board', { timeoutMs }));
+  }
+
+  fnoAutoStatus() {
+    return this.cache.wrap('fno-auto', 8000, () => this.get('/api/ai/nse-fno/auto/status', { timeoutMs: 18000 }));
+  }
+
+  fnoAutoStatusFresh() {
+    return this.get('/api/ai/nse-fno/auto/status', { timeoutMs: 18000 });
+  }
+
+  toggleFnoAuto(enabled) {
+    this.invalidateFno();
+    return this.post('/api/ai/nse-fno/auto/toggle', { enabled: Boolean(enabled) }, { timeoutMs: 15000 });
+  }
+
+  setFnoConfig(patch) {
+    this.invalidateFno();
+    return this.post('/api/ai/nse-fno/auto/config', patch || {}, { timeoutMs: 15000 });
+  }
+
+  fnoChain(symbol = 'NIFTY') {
+    return this.get('/api/ai/nse-fno/chain', { query: { symbol: String(symbol).toUpperCase() }, timeoutMs: 30000 });
+  }
+
+  executeFno(body) {
+    return this.post('/api/ai/nse-fno/execute', body || {}, { timeoutMs: 45000 });
+  }
+
+  closeFno(id, reason) {
+    return this.post('/api/ai/nse-fno/close', { id, reason }, { timeoutMs: 30000 });
+  }
+
+  invalidateFno() {
+    this.cache.delete('fno-board');
+    this.cache.delete('fno-auto');
+  }
+
+  // ---- CoinDCX prices / wallet ----
+  cryptoPrices(symbols) {
+    const list = (Array.isArray(symbols) ? symbols : String(symbols || '').split(','))
+      .map((s) => String(s || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, ''))
+      .filter(Boolean);
+    return this.get('/api/crypto-prices', { query: { symbols: list.join(',') }, timeoutMs: 15000 });
+  }
+
+  futuresMarkets() {
+    return this.cache.wrap('futures-markets', 15000, () => this.get('/api/ai/futures/markets', { timeoutMs: 20000 }));
+  }
+
+  wallet() {
+    return this.cache.wrap('wallet', 10000, () => this.get('/api/ai/wallet', { timeoutMs: 20000 }));
+  }
+
+  // ---- Execution console ----
+  execStatus() {
+    return this.get('/api/exec/status', { timeoutMs: 10000 });
+  }
+
+  setKill(level, { confirm, reason } = {}) {
+    const body = { level: Number(level), reason: reason || 'Telegram bot' };
+    if (confirm) body.confirm = confirm;
+    return this.post('/api/exec/kill', body, { timeoutMs: 10000 });
+  }
+
+  // ---- Superintelligence agents (crypto / India) ----
+  agentStatus(desk) {
+    return this.get(desk === 'india' ? '/api/india/agent' : '/api/ai/agent', { timeoutMs: 15000 });
+  }
+
+  startAgent(desk, { mode, liveConfirmPhrase } = {}) {
+    return this.post(desk === 'india' ? '/api/india/agent/start' : '/api/ai/agent/start',
+      { mode, liveConfirmPhrase }, { timeoutMs: 20000 });
+  }
+
+  stopAgent(desk) {
+    return this.post(desk === 'india' ? '/api/india/agent/stop' : '/api/ai/agent/stop', {}, { timeoutMs: 15000 });
+  }
+
+  proTraderStatus() {
+    return this.get('/api/ai/protrader-auto', { timeoutMs: 15000 });
+  }
+
+  startProTrader({ mode, liveConfirmPhrase } = {}) {
+    return this.post('/api/ai/protrader-auto/start', { mode, liveConfirmPhrase }, { timeoutMs: 20000 });
+  }
+
+  stopProTrader() {
+    return this.post('/api/ai/protrader-auto/stop', {}, { timeoutMs: 15000 });
+  }
+
+  // ---- Manual CoinDCX futures execution (paper / live, single trade) ----
+  executeFutures({ symbol, side, mode, qtyINR, marginUSDT, leverage }) {
+    return this.post('/api/ai/futures/execute', { symbol, side, mode, qtyINR, marginUSDT, leverage }, { timeoutMs: 45000 });
+  }
+
+  // ---- IST session clock (no extra endpoint needed) ----
+  nseMcpLiveIndex(index = 'NIFTY 50') {
+    return this.get('/api/ai/nse-mcp/live-index', { query: { index }, timeoutMs: 15000 });
+  }
+
+  sniperStatus() {
+    return this.get('/api/ai/mtf-auto/sniper', { timeoutMs: 10000 });
+  }
+
   invalidateAuto() {
     this.cache.delete('mtf-auto');
   }
@@ -213,6 +326,11 @@ export class SiteApi {
   agent(desk, messages, { timeoutMs = 120000 } = {}) {
     const path = desk === 'india' ? '/api/intraday-agent' : '/api/crypto-agent';
     return this.post(path, { messages }, { timeoutMs });
+  }
+
+  // Named alias for callers that speak in desks.
+  deskChat(desk, messages, opts) {
+    return this.agent(desk, messages, opts);
   }
 
   weekly({ timeoutMs = 120000 } = {}) {
