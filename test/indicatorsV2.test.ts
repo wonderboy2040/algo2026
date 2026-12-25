@@ -10,6 +10,7 @@ import { describe, it, expect } from 'vitest';
 import {
   fibonacciRetracement, volumeProfile, detectChartPatterns,
   supplyDemandZones, priceActionStats, computeIndicatorsFromCandles,
+  tapeFlowStats,
 } from '../server/ai/lib/indicators.js';
 import {
   smcVote, swingStructure, equalLevels, premiumDiscount, ictKillZone,
@@ -168,6 +169,53 @@ describe('v20.7.4 — Volume Profile (POC / VAH / VAL)', () => {
   it('zero-volume candles → null (honest)', () => {
     const c = rampCandles(30).map(x => ({ ...x, volume: 0 }));
     expect(volumeProfile(c)).toBeNull();
+  });
+});
+
+describe('tapeFlowStats — tick-rule CVD + volume-at-price POC (Tredye port)', () => {
+  const bar = (i: number, o: number, h: number, l: number, c: number, v: number) => ({ time: i * 60_000, open: o, high: h, low: l, close: c, volume: v });
+
+  it('up bars accumulate positive CVD and buyPct > 50', () => {
+    const bars = [];
+    for (let i = 0; i < 10; i++) bars.push(bar(i, 100 + i, 101 + i, 99 + i, 100.5 + i, 100));
+    const tf = tapeFlowStats(bars);
+    expect(tf).not.toBeNull();
+    expect(tf.cvd).toBe(1000);
+    expect(tf.buyPct).toBe(100);
+    expect(tf.volume).toBe(1000);
+    expect(tf.bars).toBe(10);
+  });
+
+  it('down bars accumulate negative CVD and buyPct < 50', () => {
+    const bars = [];
+    for (let i = 0; i < 10; i++) bars.push(bar(i, 110 - i, 111 - i, 109 - i, 109.5 - i, 50));
+    const tf = tapeFlowStats(bars);
+    expect(tf.cvd).toBe(-500);
+    expect(tf.buyPct).toBe(0);
+  });
+
+  it('flat bar falls back to previous close for the tick rule', () => {
+    const bars = [
+      bar(0, 100, 101, 99, 100.5, 10),
+      bar(1, 100.5, 101, 99, 100.5, 10), // flat vs open, same as prev close -> neutral
+      bar(2, 100.5, 101, 99, 100.6, 10), // flat vs open, above prev close -> buy
+    ];
+    const tf = tapeFlowStats(bars, { minBars: 3 });
+    expect(tf.cvd).toBe(20);
+  });
+
+  it('POC lands in the heavy-volume price band', () => {
+    const bars = [];
+    for (let i = 0; i < 10; i++) bars.push(bar(i, 100, 101, 99, 100.5, 1000));
+    for (let i = 10; i < 15; i++) bars.push(bar(i, 110, 111, 109, 110.5, 10));
+    const tf = tapeFlowStats(bars);
+    expect(tf.poc).toBeGreaterThan(99);
+    expect(tf.poc).toBeLessThan(101);
+  });
+
+  it('returns null with too few positive-volume bars', () => {
+    expect(tapeFlowStats([bar(0, 100, 101, 99, 100, 0), bar(1, 100, 101, 99, 100, 0)])).toBeNull();
+    expect(tapeFlowStats([])).toBeNull();
   });
 });
 

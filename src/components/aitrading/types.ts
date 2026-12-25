@@ -2344,6 +2344,24 @@ export interface MarketLabIndexSnapshot {
   pdlBreakdown?: boolean;
   vwap?: number | null;
   vwapMode?: 'VWAP' | 'TWAP' | string | null;
+  /** TAPE order flow (tick-rule CVD + volume-at-price POC) — display-only, no scoring gate reads it. */
+  tapeFlow?: {
+    poc: number;
+    vwap: number | null;
+    cvd: number;
+    buyPct: number | null;
+    volume: number;
+    bars: number;
+  } | null;
+  volumeProfile?: {
+    poc: number;
+    vah: number;
+    val: number;
+    bins: number;
+    priceVsPoc: 'above' | 'below' | string;
+    inValueArea: boolean;
+    ltp: number;
+  } | null;
   ema9?: number | null;
   ema21?: number | null;
   ema50?: number | null;

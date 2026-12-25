@@ -60,16 +60,19 @@ function dmTrade(over: Record<string, any> = {}) {
 }
 
 describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
-  it('T1 LONG arms at +0.38R and locks real profit above fee-breakeven (v21.54: 0.6R peak → 0.33R floor)', () => {
+  it('T1 LONG arms at +0.26R and locks real profit above fee-breakeven (v21.54: 0.6R peak → 0.33R floor)', () => {
     const out = evaluatePreTp1NoLossTrail({ ...base, peakPrice: 100.6, ltp: 100.6 });
     expect(out.mode).toBe('enforce');
     expect(out.armed).toBe(true);
     expect(out.applied).toBe(true);
-    expect(out.armR).toBe(0.38);
+    // 2026-12-25 INJ fix: NORMAL arm floor lowered 0.38R -> 0.26R so a
+    // fee-covered peak (0.31R) locks before a micro-pullback exits it.
+    expect(out.armR).toBe(0.27);
     expect(out.noLossSl).toBeCloseTo(100.22, 6);
     // v21.54 [PROFIT-PROTECTION TRAIL]: at +0.6R peak the progressive lock
     // (0.55 × 0.6 = 0.33R) is the binding floor → proposed SL 100.33, i.e. it
     // books +0.33R instead of the old fee-floor+buffer 100.22 (+0.22R).
+    // armR = max(NORMAL floor 0.26, feeR 0.12 + 0.15 pad) = 0.27.
     expect(out.progressiveLockR).toBeCloseTo(0.33, 2);
     expect(out.proposedSl).toBeCloseTo(100.33, 6);
     expect(out.lockedProfitR).toBe(0.33);
@@ -95,6 +98,32 @@ describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
     const tiny = evaluatePreTp1NoLossTrail({ ...base, peakPrice: 100.4, ltp: 100.4 });
     expect(tiny.peakR).toBeCloseTo(0.4, 2);
     expect(tiny.givebackR).toBeLessThanOrEqual(tiny.peakR);
+  });
+
+  it('T1c INJ-2026-12-25 regression: a fee-covered +0.31R peak locks at the fee+buffer floor (not below_arm_threshold)', () => {
+    // Real paper trade #87: entry 5.226, SL 5.1676 (risk 0.0584),
+    // feeBreakeven 5.2323 (feeR 0.11), peak 5.244 (peakR 0.31),
+    // LTP 5.239 — old NORMAL armR 0.38 never armed, so the exit waited
+    // for a pullback. Now armR = max(0.26, feeR + 0.15) = 0.26, so the
+    // lock fires and the exit is no-loss (proposedSl above entry).
+    const out = evaluatePreTp1NoLossTrail({
+      mode: 'enforce', side: 'LONG', entry: 5.226, initialStopLoss: 5.1676,
+      currentStopLoss: 5.1676, peakPrice: 5.244, ltp: 5.239, risk: 0.0584,
+      feeFloor: 5.2323, volClass: 'NORMAL', momentumState: 'UNKNOWN',
+      allowMove: true,
+    });
+    expect(out.armR).toBe(0.26);
+    expect(out.armed).toBe(true);
+    expect(out.applied).toBe(true);
+    // No-loss floor (5.23814) sits inside the LTP cushion gap, so the
+    // stop is capped at ltp - gap = 5.236381: still above entry (+0.18R
+    // locked) and a valid cushion from LTP. The ratchet applies instead
+    // of holding, so the next pullback exits at no-loss.
+    expect(out.reason).toBe('armed_cushion_capped');
+    expect(out.proposedSl).toBeCloseTo(5.236381, 5);
+    expect(out.proposedSl).toBeGreaterThan(5.226);
+    expect(out.proposedSl).toBeLessThan(5.239);
+    expect(out.lockedProfitR).toBeGreaterThan(0.15);
   });
 
   it('T2 a +0.22R pop is below the arm threshold — initial SL untouched', () => {
@@ -195,14 +224,19 @@ describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
     expect(off.reason).toBe('mode_off');
   });
 
-  it('T8 never proposes at/through LTP and never loosens an existing stop', () => {
+  it('T8 caps a would-cross-LTP candidate at ltp-gap (never at/through LTP) and never loosens an existing stop', () => {
     const cross = evaluatePreTp1NoLossTrail({
       ...base, peakPrice: 100.6, ltp: 100.205,
     });
     expect(cross.armed).toBe(true);
-    expect(cross.applied).toBe(false);
-    expect(cross.reason).toBe('would_cross_ltp');
-    expect(cross.proposedSl).toBeNull();
+    expect(cross.applied).toBe(true);
+    // 2026-12-25 INJ fix: instead of holding at would_cross_ltp, the stop
+    // is capped at ltp - gap (100.155), still above entry and profit-side
+    // of LTP — the ratchet applies rather than exposing the trade to the
+    // initial SL.
+    expect(cross.reason).toBe('armed_cushion_capped');
+    expect(cross.proposedSl).toBeLessThan(100.205);
+    expect(cross.proposedSl).toBeGreaterThan(100.0);
 
     const alreadyBetter = evaluatePreTp1NoLossTrail({
       ...base, currentStopLoss: 100.5, peakPrice: 100.6, ltp: 100.6,
@@ -503,14 +537,16 @@ describe('v21.35.5 SUPER TRAIL — progressive profit-lock + ultra-fast adverse 
     expect(g2.proposedSl).toBeGreaterThan(99.2); // still above LTP (never crosses)
 
     // Safety: if price has run up past the proposed stop (ltp 99.5 > 99.34),
-    // the engine refuses to place an at/through-LTP stop instead of applying it.
+    // the engine caps the stop at ltp + gap (never at/through LTP) instead
+    // of applying an impossible stop.
     const crossed = evaluatePreTp1NoLossTrail({
       ...shortBase, volClass: 'HIGH', peakPrice: 99.1, ltp: 99.5,
       tickTrendPct: -0.05, tickTrendAdverse: true,
     });
     expect(crossed.adverseGear).toBe(2);
-    expect(crossed.reason).toBe('would_cross_ltp');
-    expect(crossed.proposedSl).toBeNull();
+    expect(crossed.reason).toBe('armed_cushion_capped');
+    expect(crossed.proposedSl).toBeGreaterThan(99.5);
+    expect(crossed.proposedSl).toBeLessThan(100);
   });
 
   it('T16 RUNNER-LOCK: 1.5R/2.0R/3.0R peaks book 80/85/90% of the move (into TP1/TP2)', () => {

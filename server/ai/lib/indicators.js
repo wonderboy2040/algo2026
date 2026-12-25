@@ -593,6 +593,64 @@ export function volumeProfile(candles, { bins = 24, lookback = 120, valueAreaPct
   };
 }
 
+// ---------------- TAPE ORDER FLOW (tick-rule CVD + volume-at-price POC) ----------------
+// Port of tredye-noti `tape-flow.js`: OHLCV-only approximation used when the
+// feed has no trade-side (bid/ask) data — Angel One mode-2 ticks carry only
+// ltp/open/high/low/prev/volume, so true aggressor CVD is unavailable.
+//   poc     price with the most traded volume (each bar's volume spread
+//           evenly over its high–low range, 60 price bands)
+//   cvd     cumulative volume delta by the bar tick rule: close > open
+//           (or, if flat, close > prev close) counts as buying, below as selling
+//   buyPct  up-volume share of all volume with a side, in %
+//   volume  total volume
+// Session-only: callers must pass the active session's bars. Returns null
+// with fewer than `minBars` positive-volume bars — honest "no tape yet".
+export function tapeFlowStats(candles, { bins = 60, minBars = 5 } = {}) {
+  if (!Array.isArray(candles)) return null;
+  const bars = candles.filter(c => Number.isFinite(c?.high) && Number.isFinite(c?.low) && Number.isFinite(c?.close) && Number(c?.volume) > 0);
+  if (bars.length < minBars) return null;
+  let lo = Infinity, hi = -Infinity, volume = 0, pv = 0, up = 0, down = 0, cvd = 0;
+  let prevClose = null;
+  for (const c of bars) {
+    lo = Math.min(lo, c.low);
+    hi = Math.max(hi, c.high);
+    const v = Number(c.volume);
+    volume += v;
+    pv += ((c.high + c.low + c.close) / 3) * v;
+    const dir = c.close > c.open ? 1 : c.close < c.open ? -1 : prevClose === null ? 0 : c.close > prevClose ? 1 : c.close < prevClose ? -1 : 0;
+    if (dir > 0) up += v;
+    else if (dir < 0) down += v;
+    cvd += dir * v;
+    prevClose = c.close;
+  }
+  const span = hi - lo;
+  let poc;
+  if (!(span > 0)) {
+    poc = lo;
+  } else {
+    const vap = new Float64Array(bins);
+    const step = span / bins;
+    for (const c of bars) {
+      const a = (c.low - lo) / step, b = (c.high - lo) / step;
+      if (b - a < 1e-9) { vap[Math.min(bins - 1, Math.floor(a))] += c.volume; continue; }
+      for (let k = Math.max(0, Math.floor(a)); k <= Math.min(bins - 1, Math.floor(b)); k++) {
+        const ov = Math.min(b, k + 1) - Math.max(a, k);
+        if (ov > 0) vap[k] += c.volume * ov / (b - a);
+      }
+    }
+    let best = 0;
+    for (let k = 1; k < bins; k++) if (vap[k] > vap[best]) best = k;
+    poc = lo + (best + 0.5) * step;
+  }
+  return {
+    poc: Math.round(poc * 100) / 100,
+    vwap: volume > 0 ? Math.round((pv / volume) * 100) / 100 : null,
+    cvd: Math.round(cvd),
+    buyPct: up + down > 0 ? Math.round((up / (up + down)) * 10000) / 100 : null,
+    volume: Math.round(volume),
+    bars: bars.length,
+  };
+}
 // ---------------- CHART PATTERNS (multi-bar geometry) ----------------
 // Double top/bottom, H&S (+inverse), triangles, flags — on fractal
 // swing pivots. bias: +1 bullish / -1 bearish; confidence grows when

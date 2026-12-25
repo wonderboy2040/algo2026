@@ -32,14 +32,18 @@ export const PRE_TP1_TRAIL_MODES = Object.freeze(['enforce', 'shadow', 'off']);
 // fee-breakeven level.
 // v21.46.x [WIDER PRE-TP1 TRAIL] (user: "beech beech pullback me SL hit
 // hota hai, highest profit book karo"): the pre-TP1 giveback room is widened
-// across all classes so a NORMAL dip no longer stops the runner out — the
-// fee+buffer floor still holds, so the stop can never turn a profit into a
-// loss. armR / bufferR unchanged.
+// armR values here are now FLOORS only — the binding arm threshold is
+// feeR + 0.15R (see evaluatePreTp1NoLossTrail), so the trail locks as soon
+// as the peak covers round-trip fees + a small buffer, not at a fixed
+// 0.30–0.65R. The 2026-12-25 INJ audit: peak 0.31R reached fee-floor but
+// NORMAL armR 0.38 blocked the lock for ~5 min, then a micro-pullback
+// exited at +0.21R. feeR is ~0.11R on 1.18% ATR, so arming at 0.26R
+// books the fee-cover before the round-trip can give it back.
 export const PRE_TP1_VOL_PROFILE = Object.freeze({
-  LOW: Object.freeze({ armR: 0.30, givebackR: 0.45, bufferR: 0.06 }),
-  NORMAL: Object.freeze({ armR: 0.38, givebackR: 0.55, bufferR: 0.10 }),
-  HIGH: Object.freeze({ armR: 0.50, givebackR: 0.75, bufferR: 0.16 }),
-  EXTREME: Object.freeze({ armR: 0.65, givebackR: 1.00, bufferR: 0.22 }),
+  LOW: Object.freeze({ armR: 0.22, givebackR: 0.45, bufferR: 0.06 }),
+  NORMAL: Object.freeze({ armR: 0.26, givebackR: 0.55, bufferR: 0.10 }),
+  HIGH: Object.freeze({ armR: 0.34, givebackR: 0.75, bufferR: 0.16 }),
+  EXTREME: Object.freeze({ armR: 0.45, givebackR: 1.00, bufferR: 0.22 }),
 });
 
 const MOMENTUM_FACTOR = Object.freeze({
@@ -265,7 +269,11 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   // leave the volatility buffer untouched. When minArmR is configured, raise
   // defensiveArmR proportionally so single-tick volatility flicks cannot lock
   // an ultra-tight breakeven stop in seconds.
-  const feePadR = minArmFloor > 0 ? 0.20 : 0.10;
+  // Arm as soon as the peak covers round-trip fees + a small buffer.
+  // The vol-class floor is retained, but the fee+pad term dominates for
+  // typical feeR (0.10–0.15R), so NORMAL arms at ~0.26R instead of the
+  // old fixed 0.38R that left fee-covered peaks unprotected.
+  const feePadR = minArmFloor > 0 ? 0.20 : 0.15;
   const armR = _round2(Math.max(profile.armR, feeR + feePadR));
   const defensiveArmR = _round2(Math.max(feeR + 0.04, minArmFloor > 0 ? Math.max(armR * 0.85, 0.45) : 0.20));
   const peakCoveredFee = isLong ? peak > feeFloor : peak < feeFloor;
@@ -354,6 +362,26 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   const gap = Math.max(risk * 0.02, ltp * 0.0005, risk * minCushionR);
   const crossesLtp = isLong ? candidate >= (ltp - gap) : candidate <= (ltp + gap);
   if (crossesLtp) {
+    // 2026-12-25 INJ regression: at the arm point the peak is only
+    // 0.26-0.31R and LTP already retreated ~0.09R, so the no-loss floor
+    // sits INSIDE the cushion gap. Holding (old behaviour) left the trade
+    // exposed to the full initial SL. Instead propose a stop at ltp - gap
+    // (LONG) — still above entry (profit locked), still a valid cushion
+    // gap, so the ratchet applies safely and the next pullback exits at
+    // no-loss instead of bleeding to the initial SL.
+    const capped = isLong ? ltp - gap : ltp + gap;
+    if (capped > 0 && isLong ? capped > entry : capped < entry) {
+      const improves = currentSl > 0
+        ? (isLong ? capped > currentSl + 1e-9 : capped < currentSl - 1e-9)
+        : true;
+      if (improves && mode === 'enforce' && input.allowMove !== false) {
+        return {
+          ...out, applied: true, proposedSl: _r6(capped),
+          reason: 'armed_cushion_capped', lockedProfitR: _round2(isLong ? (capped - entry) / risk : (entry - capped) / risk),
+        };
+      }
+      return { ...out, proposedSl: null, reason: 'armed_cushion_capped_shadow' };
+    }
     return { ...out, reason: minCushionR > 0 && Math.abs(ltp - candidate) >= Math.max(risk * 0.02, ltp * 0.0005) ? 'cushion_too_tight' : 'would_cross_ltp' };
   }
   if (!(candidate > 0)) return { ...out, reason: 'invalid_candidate' };

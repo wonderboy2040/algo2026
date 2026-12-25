@@ -20,6 +20,7 @@ import {
   executeMtfDualLiveOrder,
 } from '../server/ai/futures.js';
 import { ApiFuturesPort } from '../server/exec/port.js';
+import { __resetTradeActionLogForTests } from '../server/ai/tradeActionLog.js';
 
 describe('v21.21.0 — CoinDCX Futures INR Wallet & Auto-Trade Insufficient Funds Fix', () => {
   it('1) resolveFuturesWalletMargin detects INR futures margin when USDT is 0 (exact screenshot wallet: ₹1,163.93 @ 94.95)', () => {
@@ -96,6 +97,10 @@ describe('v21.21.0 — CoinDCX Futures INR Wallet & Auto-Trade Insufficient Fund
     let savedMcp: string | null = null;
 
     beforeEach(() => {
+      // v21.29.0 idempotency claim (5-min TTL, module-level) persists across
+      // test files in one vitest process — a prior file's same-key success
+      // (SOL SHORT 103.5 / NEAR LONG 5.0) made these return duplicate-blocked.
+      __resetTradeActionLogForTests();
       savedJournal = fs.existsSync(journalPath) ? fs.readFileSync(journalPath, 'utf8') : null;
       savedCfg = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : null;
       savedMcp = fs.existsSync(mcpPath) ? fs.readFileSync(mcpPath, 'utf8') : null;
@@ -104,6 +109,7 @@ describe('v21.21.0 — CoinDCX Futures INR Wallet & Auto-Trade Insufficient Fund
     });
 
     afterEach(() => {
+      __resetTradeActionLogForTests();
       global.fetch = origFetch;
       if (origKey === undefined) delete process.env.COINDCX_KEY;
       else process.env.COINDCX_KEY = origKey;

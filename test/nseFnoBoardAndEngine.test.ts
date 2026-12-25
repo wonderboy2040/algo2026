@@ -345,6 +345,26 @@ describe('v21.53 NSE F&O — Market-Lab SMC + Strong Trade Board scoring', () =>
     expect(ml.pdh).toBeGreaterThan(24700);
   });
 
+  it('computeMarketLabIndex exposes display-only tapeFlow + volumeProfile from session bars', () => {
+    const ml = computeMarketLabIndex('NIFTY', build5mSampleCandles({ bull: true }), [], 24965);
+    expect(ml.available).toBe(true);
+    expect(ml.tapeFlow).not.toBeNull();
+    expect(ml.tapeFlow.bars).toBeGreaterThanOrEqual(5);
+    expect(ml.tapeFlow.volume).toBeGreaterThan(0);
+    expect(ml.tapeFlow.poc).toBeGreaterThan(24000);
+    expect(ml.tapeFlow.poc).toBeLessThan(25500);
+    expect(ml.tapeFlow.cvd).toBeGreaterThan(0); // bull sample: closes above opens
+    expect(ml.tapeFlow.buyPct).toBeGreaterThan(50);
+    expect(ml.volumeProfile).not.toBeNull();
+    expect(ml.volumeProfile.val).toBeLessThanOrEqual(ml.volumeProfile.vah);
+  });
+
+  it('computeMarketLabIndex returns null tapeFlow when bars are insufficient', () => {
+    const ml = computeMarketLabIndex('NIFTY', [], [], 24965);
+    expect(ml.available).toBe(false);
+    expect(ml.tapeFlow).toBeNull();
+  });
+
   it('computeOptionCostEstimate flags micro-SL options with excessive costR', () => {
     const cheap = computeOptionCostEstimate({ venue: 'NSE', entry: 120, target: 155, lotSize: 75, perLotRisk: 1500 });
     expect(cheap.costOk).toBe(true);

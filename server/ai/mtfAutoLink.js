@@ -238,6 +238,20 @@ export const MTF_AUTO_DEFAULTS = {
   maxLeverage: 0,                  // 0 = wallet-tier leverage as-is; >0 = hard cap
   maxWalletDeployPct: 0,           // 0 = config walletDeployPct as-is; >0 = hard cap
   dailyLossPct: 0,                 // 0 = off; >0 = new-entry stop after -X% day
+  // v21.55.0 [FIXED ₹ DAILY PROFIT-BOOK + LOSS CAP — CoinDCX paper & live]:
+  // user spec: wallet amount set karo, phir FIXED ₹ profit-book target aur
+  // FIXED ₹ today-loss cap; dono me se koi bhi hit hote hi NAYI entries
+  // (auto + manual + UC flip) band — khule positions ka deep monitor/SL
+  // management chalta rehta hai (jo profit/loss pehle se pakka ho raha hai).
+  // 0 = off (legacy % cap / no target). PAPER aur LIVE alag-alag ledger:
+  // paper caps sirf paper rows (virtual wallet), live caps sirf LIVE rows.
+  // P&L hamesha ₹ me convert hota hai (USDT/USDC rows: pnl × fxUsed).
+  dailyProfitBookINR: 0,           // 0 = off; >0 = target profit ₹ (day hit → stop)
+  dailyLossCapINR: 0,              // 0 = off; >0 = fixed today-loss ₹ (hit → stop)
+  paperDailyProfitBookINR: 0,       // PAPER (virtual wallet) target, 0 = shared dailyProfitBookINR
+  paperDailyLossCapINR: 0,         // PAPER loss cap, 0 = shared dailyLossCapINR
+  liveDailyProfitBookINR: 0,       // LIVE target, 0 = shared dailyProfitBookINR
+  liveDailyLossCapINR: 0,          // LIVE loss cap, 0 = shared dailyLossCapINR
   mode: 'PRIMARY_5M',           // 5m → 5m primary (both context + trigger on 5m)
   holdMin: null,                // null → mode ka default (PRIMARY_5M 30 / INTRADAY 45 / SWING 120 / SCALP 25)
   // v21.51.0 [LIQUID-UNIVERSE + PAKKA FILTER — CONFIG-PLUMBED]: dono keys pehle
@@ -666,6 +680,12 @@ const CLAMPS = {
   maxLeverage: [0, 20],
   maxWalletDeployPct: [0, 100],
   dailyLossPct: [0, 10],
+  dailyProfitBookINR: [0, 10000000],
+  dailyLossCapINR: [0, 10000000],
+  paperDailyProfitBookINR: [0, 10000000],
+  paperDailyLossCapINR: [0, 10000000],
+  liveDailyProfitBookINR: [0, 10000000],
+  liveDailyLossCapINR: [0, 10000000],
   maxPositionsINR: [1000, 1000000],
   maxNotionalPerTradeINR: [1000, 500000],
   maxTradesPerDay: [0, 25],         // 0 = unlimited (user spec)
@@ -1272,6 +1292,21 @@ export function computeEffectiveRiskCaps(cfg = MTF_AUTO_DEFAULTS, walletINR = nu
 
   const dailyLossPct = clampN(cfg?.dailyLossPct, 0, 10, 0);
   const dailyLossCapINR = dailyLossPct > 0 ? Math.round(wallet * dailyLossPct) / 100 : null;
+  // v21.55.0: fixed ₹ caps — wallet % se independent. Lane-specific value
+  // (live*/paper*) set ho to wahi; warna shared daily* value dono lanes ko.
+  const dailyProfitBookINR = clampN(cfg?.dailyProfitBookINR, 0, 10000000, 0) || null;
+  const fixedDailyLossCapINR = clampN(cfg?.dailyLossCapINR, 0, 10000000, 0) || null;
+  const laneFixed = (lane) => {
+    const profit = lane === 'live'
+      ? (clampN(cfg?.liveDailyProfitBookINR, 0, 10000000, 0) || dailyProfitBookINR)
+      : (clampN(cfg?.paperDailyProfitBookINR, 0, 10000000, 0) || dailyProfitBookINR);
+    const loss = lane === 'live'
+      ? (clampN(cfg?.liveDailyLossCapINR, 0, 10000000, 0) || fixedDailyLossCapINR)
+      : (clampN(cfg?.paperDailyLossCapINR, 0, 10000000, 0) || fixedDailyLossCapINR);
+    return { profit: profit || null, loss: loss || null };
+  };
+  const laneFixedPaper = laneFixed('paper');
+  const laneFixedLive = laneFixed('live');
 
   return {
     walletINR: +wallet.toFixed(2),
@@ -1289,6 +1324,83 @@ export function computeEffectiveRiskCaps(cfg = MTF_AUTO_DEFAULTS, walletINR = nu
     effectiveWalletDeployPct,
     dailyLossPct,
     dailyLossCapINR,
+    dailyProfitBookINR,
+    fixedDailyLossCapINR,
+    paperDailyProfitBookINR: laneFixedPaper.profit,
+    paperDailyLossCapINR: laneFixedPaper.loss,
+    liveDailyProfitBookINR: laneFixedLive.profit,
+    liveDailyLossCapINR: laneFixedLive.loss,
+  };
+}
+
+/** Convert a book row's realized pnl (native ccy) to ₹. USDT/USDC rows
+ *  carry `fxUsed` (₹ per USDT at entry); INR rows are already ₹. */
+export function bookPnlToINR(b) {
+  if (b?.pnl == null || !Number.isFinite(Number(b.pnl))) return 0; // unknown pnl → no contribution
+  const pnl = Number(b.pnl);
+  const ccy = String(b?.ccy || '').toUpperCase();
+  if (ccy === 'USDT' || ccy === 'USDC') {
+    const fx = Number(b?.fxUsed) > 0 ? Number(b.fxUsed) : (Number(b?.fxRate) > 0 ? Number(b.fxRate) : null);
+    return fx ? pnl * fx : null; // unknown fx → exclude, never fabricate ₹
+  }
+  return pnl;
+}
+
+/** v21.55.0: CLOSED rows ka ₹ realized P&L — session-aware, desk-day aware.
+ *  PAPER ledger = non-LIVE rows; LIVE ledger = isLiveSessionEntry rows.
+ *  Open rows kabhi count nahi hote (realized hi cap lagata hai — unrealized
+ *  profit pe entry band karna premature hota, loss pe bhi sirf booked loss). */
+function _dailyRealizedPnlINRForSession({ liveOnly = false, now = Date.now() } = {}) {
+  let sum = 0;
+  for (const b of _loadState().book || []) {
+    if (String(b?.status || '').toUpperCase() !== 'CLOSED') continue;
+    if (liveOnly && !isLiveSessionEntry(b)) continue;
+    if (!liveOnly && isLiveSessionEntry(b)) continue;
+    if (b.dayKey !== dayKeyFor(b.market, new Date(now))) continue;
+    const inr = bookPnlToINR(b);
+    if (inr == null) continue;
+    sum += inr;
+  }
+  return Math.round(sum * 100) / 100;
+}
+
+/** v21.55.0: daily caps state for one lane. `caps` = computeEffectiveRiskCaps
+ *  output (already lane-agnostic fixed values); lane picked by caller.
+ *  Returns null when neither fixed ₹ cap nor % loss cap is set.
+ *  `stopped` = profit target hit OR loss cap hit (either stops NEW entries). */
+export function evaluateDailyCaps(cfg = loadMtfAutoConfig(), { liveOnly = false, now = Date.now() } = {}) {
+  const wallet = liveOnly
+    ? (Number(cfg?.walletAmountINR) > 0 ? Number(cfg.walletAmountINR) : 10000)
+    : (Number(cfg?.paperWalletAmountINR) > 0 ? Number(cfg.paperWalletAmountINR) : (Number(cfg?.walletAmountINR) > 0 ? Number(cfg.walletAmountINR) : 10000));
+  const caps = computeEffectiveRiskCaps(cfg, wallet);
+  const profitTarget = liveOnly ? caps.liveDailyProfitBookINR : caps.paperDailyProfitBookINR;
+  const fixedLossCap = liveOnly ? caps.liveDailyLossCapINR : caps.paperDailyLossCapINR;
+  const pctLossCap = liveOnly ? caps.dailyLossCapINR : null; // % cap is a LIVE-wallet concept
+  if (profitTarget == null && fixedLossCap == null && pctLossCap == null) return null;
+  const realizedINR = _dailyRealizedPnlINRForSession({ liveOnly, now });
+  const profitHit = profitTarget != null && realizedINR >= profitTarget;
+  const fixedLossHit = fixedLossCap != null && realizedINR <= -fixedLossCap;
+  const pctLossHit = pctLossCap != null && realizedINR <= -pctLossCap;
+  const lossHit = fixedLossHit || pctLossHit;
+  const stopped = profitHit || lossHit;
+  return {
+    liveOnly: !!liveOnly,
+    dayKey: dayKeyFor('CRYPTO', new Date(now)),
+    walletINR: wallet,
+    realizedINR,
+    profitTargetINR: profitTarget,
+    fixedLossCapINR: fixedLossCap,
+    pctLossCapINR: pctLossCap,
+    profitHit,
+    lossHit,
+    fixedLossHit,
+    pctLossHit,
+    stopped,
+    reason: profitHit
+      ? `profit-book target hit (₹${realizedINR.toFixed(2)} >= ₹${profitTarget})`
+      : lossHit
+        ? `daily loss cap hit (₹${realizedINR.toFixed(2)} <= -₹${fixedLossHit ? fixedLossCap : pctLossCap})`
+        : null,
   };
 }
 
@@ -1552,6 +1664,16 @@ export function evaluateManualEntryGates({
       telemetry.lossPause = pause;
       if (pause.blocked) blockers.push(pause.reason);
     } catch { /* fail-open */ }
+  }
+
+  // 0) v21.55.0 DAILY PROFIT-BOOK / LOSS-CAP — manual clicks bhi nayi entry
+  //    hain: fixed ₹ target ya loss cap hit ho to manual PAPER/LIVE dono
+  //    band. (Auto tick ke 1a gate jaisa hi, lane = click ki lane.)
+  {
+    const cap = evaluateDailyCaps(c, { liveOnly: isLiveLane, now });
+    if (cap?.stopped) {
+      blockers.push(`daily ${laneLbl} stop: ${cap.reason} — no new entries today (${cap.dayKey})`);
+    }
   }
 
   // 6) Concurrency cap — manual PAPER clicks respect the same book cap the
@@ -4253,8 +4375,17 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
     // v21.24.0 PHASE 0 risk caps — normal entry path ke SAME contract se.
     const effectiveWalletINR = Number(p.walletEquityINR) > 0 ? Number(p.walletEquityINR) : Number(cfg.walletAmountINR) || 10000;
     const riskCaps = computeEffectiveRiskCaps(cfg, effectiveWalletINR);
+    // v21.55.0: fixed ₹ profit-book / loss-cap — flip-reverse bhi nayi entry
+    // hai, isliye yahi gate (profit ya loss cap dono stop karte hain).
+    {
+      const cap = evaluateDailyCaps(cfg, { liveOnly: flipLiveSession, now });
+      if (cap?.stopped) {
+        _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: daily ${cap.liveOnly ? 'LIVE' : 'PAPER'} stop — ${cap.reason}`);
+        return null;
+      }
+    }
     const dailyLossCapINR = riskCaps.dailyLossCapINR;
-    if (dailyLossCapINR != null) {
+    if (dailyLossCapINR != null && !riskCaps.liveDailyLossCapINR && !riskCaps.paperDailyLossCapINR) {
       const realized = _dailyRealizedPnlForMarket(execMarket === 'INDIA' ? 'INDIA' : 'CRYPTO', flipLiveSession, now);
       if (realized <= -dailyLossCapINR) {
         _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: daily loss stop hit (${realized.toFixed(2)} <= -${dailyLossCapINR})`);
@@ -5097,6 +5228,22 @@ export async function mtfAutoTick(p = {}) {
     _persistState();
   }
 
+  // ---------- 1a) v21.55.0 FIXED ₹ DAILY PROFIT-BOOK / LOSS-CAP STOP ----------
+  // Profit target hit OR loss cap hit (session lane ke apne ₹ ledger par)
+  // → NAYI entries band. Khule positions upar 0b/1 me manage ho chuke.
+  // NOTE: ye gate har tick pe chalta hai — cap hit hote hi next tick se
+  // auto trades ruk jate hain, koi manual switch / restart zaroori nahi.
+  {
+    const dailyCap = evaluateDailyCaps(cfg, { liveOnly: isLiveSession, now });
+    if (dailyCap?.stopped) {
+      out.skipped.push(`🛑 DAILY ${isLiveSession ? 'LIVE' : 'PAPER'} STOP: ${dailyCap.reason} — no new entries today (${dailyCap.dayKey}); existing positions still deep-monitored`);
+      const stCap = _loadState();
+      stCap.lastTick = { at: now, opened: out.opened.length, closed: out.closed.length, skipped: out.skipped.slice(0, 4) };
+      _persistState();
+      return out;
+    }
+  }
+
   // ---------- 1b) v21.24.0 PHASE 0 LIVE ENTRY PAUSE ----------
   // Existing OPEN positions upar 0b/1 me already manage ho chuke (deep monitor,
   // trailing SL, exchange SL sync, time-stop). Pause sirf NAYE entries rokta
@@ -5236,8 +5383,12 @@ export async function mtfAutoTick(p = {}) {
       ? Math.max(Number(cfg.maxPositionsINR) || 0, Math.ceil(dayWalletINR * 50 * Math.max(1, effectiveMaxOpenPositions)))
       : cfg.maxPositionsINR;
     if (_openNotionalINR(isLiveSession) >= effectiveMaxPositionsINR) { out.skipped.push(`${market}: notional budget full (₹${Math.round(_openNotionalINR(isLiveSession))}/${effectiveMaxPositionsINR})`); continue; }
+    // v21.55.0: fixed ₹ profit-book/loss-cap gate ab session-lane (₹ INR)
+    // level pe tick-level check 1a me already enforce hota hai — desk-wise
+    // % dailyLossPct legacy fallback sirf tab jab fixed cap set NAHI hai,
+    // taaki desk-specific (INDIA vs CRYPTO) % stop puraana behaviour rakhe.
     const dayCaps = computeEffectiveRiskCaps(cfg, dayWalletINR);
-    if (dayCaps.dailyLossCapINR != null) {
+    if (dayCaps.dailyLossCapINR != null && !dayCaps.liveDailyLossCapINR && !dayCaps.paperDailyLossCapINR) {
       const realizedToday = _dailyRealizedPnlForMarket(market, isLiveSession, now);
       if (realizedToday <= -dayCaps.dailyLossCapINR) {
         out.skipped.push(`${market}: daily loss stop hit (${realizedToday.toFixed(2)} <= -${dayCaps.dailyLossCapINR}) — no new entries today`);
@@ -7233,6 +7384,10 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
   // v21.29.0 [R2] — live-arm blockers + loss-streak pause are part of the
   // status contract so the UI never has to guess why LIVE is not entering.
   const riskArmState = mtfAutoRiskArmState(cfg);
+  // v21.55.0: UI ko dono lanes ki daily-cap state dikhana hai — wallet amount
+  // set + profit-book + loss cap alag-alag (paper virtual wallet vs live).
+  const dailyCapsPaper = evaluateDailyCaps(cfg, { liveOnly: false });
+  const dailyCapsLive = evaluateDailyCaps(cfg, { liveOnly: true });
   return {
     ok: true,
     // Persistence provenance — 'false' means config/state came from defaults
@@ -7245,6 +7400,12 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     stateSavedAt: st.updatedAt,
     enabled: cfg.enabled,
     liveEntryPaused: cfg.liveEntryPaused === true,
+    dailyProfitBookINR: cfg.dailyProfitBookINR,
+    dailyLossCapINR: cfg.dailyLossCapINR,
+    paperDailyProfitBookINR: cfg.paperDailyProfitBookINR,
+    paperDailyLossCapINR: cfg.paperDailyLossCapINR,
+    liveDailyProfitBookINR: cfg.liveDailyProfitBookINR,
+    liveDailyLossCapINR: cfg.liveDailyLossCapINR,
     entryPauseReason: cfg.liveEntryPaused === true
       ? 'Phase 0 safety: naye LIVE/UC-flip entries paused; existing positions ka deep monitor + SL management chalu hai'
       : null,
@@ -7253,6 +7414,9 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     minScore: cfg.minScore,
     riskPerTradeINR: cfg.riskPerTradeINR,
     riskCaps,
+    dailyCaps: { paper: dailyCapsPaper, live: dailyCapsLive },
+    dailyCapsPaper,
+    dailyCapsLive,
     effectiveWalletDeployPct: riskCaps.effectiveWalletDeployPct,
     effectiveWallet95Deployment: effective95,
     maxPositionsINR: cfg.maxPositionsINR,

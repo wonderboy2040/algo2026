@@ -1503,6 +1503,23 @@ export async function fetchCryptoUniversalBoard(opts: { mode?: TradePlanModeId; 
   } catch { return null; }
 }
 
+/** v21.55.0: one lane's daily profit-book / loss-cap state (₹, IST desk-day). */
+export interface DailyCapState {
+  liveOnly: boolean;
+  dayKey: string;
+  walletINR: number;
+  realizedINR: number;
+  profitTargetINR: number | null;
+  fixedLossCapINR: number | null;
+  pctLossCapINR: number | null;
+  profitHit: boolean;
+  lossHit: boolean;
+  fixedLossHit: boolean;
+  pctLossHit: boolean;
+  stopped: boolean;
+  reason: string | null;
+}
+
 export interface MtfAutoStatus {
   ok: boolean; enabled: boolean; mode?: TradePlanModeId; holdMin?: number | null;
   /** v21.24.0 Phase 0: naye LIVE/UC-flip entries paused; existing positions managed. */
@@ -1543,6 +1560,12 @@ export interface MtfAutoStatus {
     effectiveWalletDeployPct: number;
     dailyLossPct: number;
     dailyLossCapINR: number | null;
+    dailyProfitBookINR: number | null;
+    fixedDailyLossCapINR: number | null;
+    paperDailyProfitBookINR: number | null;
+    paperDailyLossCapINR: number | null;
+    liveDailyProfitBookINR: number | null;
+    liveDailyLossCapINR: number | null;
   };
   effectiveWalletDeployPct?: number;
   /** v21.24.0 WALLET HONESTY: wallet those caps were computed from (actual live equity when connected). */
@@ -1605,6 +1628,20 @@ export interface MtfAutoStatus {
   walletAmountINR?: number;
   walletDeployPct?: number;
   paperWalletAmountINR?: number | null;
+  /** v21.55.0: fixed ₹ daily profit-book / loss-cap (0 = off). Lane-specific
+   *  (paper* / live*) set ho to shared daily* ko override karta hai. */
+  dailyProfitBookINR?: number;
+  dailyLossCapINR?: number;
+  paperDailyProfitBookINR?: number;
+  paperDailyLossCapINR?: number;
+  liveDailyProfitBookINR?: number;
+  liveDailyLossCapINR?: number;
+  dailyCaps?: {
+    paper: DailyCapState | null;
+    live: DailyCapState | null;
+  };
+  dailyCapsPaper?: DailyCapState | null;
+  dailyCapsLive?: DailyCapState | null;
   paperWallet?: {
     customConfigured: boolean;
     configuredINR: number;

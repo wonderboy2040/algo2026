@@ -209,6 +209,12 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [paperWalletInput, setPaperWalletInput] = useState<number>(10000);
   const [deployPctInput, setDeployPctInput] = useState<number>(100);
+  // v21.55.0 [FIXED ₹ DAILY CAPS] — paper (virtual wallet) + live alag-alag.
+  // 0 = off. Lane-specific set ho to shared value override karta hai.
+  const [paperProfitBookInput, setPaperProfitBookInput] = useState<number>(0);
+  const [paperLossCapInput, setPaperLossCapInput] = useState<number>(0);
+  const [liveProfitBookInput, setLiveProfitBookInput] = useState<number>(0);
+  const [liveLossCapInput, setLiveLossCapInput] = useState<number>(0);
   const [universeMode, setUniverseMode] = useState<'CORE_4' | 'ALL_CRYPTO'>('ALL_CRYPTO');
   const [superSizingOn, setSuperSizingOn] = useState<boolean>(true);
   const walletEditorDirtyRef = useRef(false);
@@ -290,6 +296,15 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             if (a.cryptoUniverseMode === 'CORE_4' || a.liquidUniverseRestrict === true) setUniverseMode('CORE_4');
             else setUniverseMode('ALL_CRYPTO');
             if (typeof a.superSizingEnabled === 'boolean') setSuperSizingOn(a.superSizingEnabled);
+            // v21.55.0: daily caps hydrate — lane-specific else shared.
+            const pickCap = (laneVal: number | undefined, shared: number | undefined) => {
+              const v = Number(laneVal) > 0 ? Number(laneVal) : Number(shared);
+              return Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+            };
+            setPaperProfitBookInput(pickCap(a.paperDailyProfitBookINR, a.dailyProfitBookINR));
+            setPaperLossCapInput(pickCap(a.paperDailyLossCapINR, a.dailyLossCapINR));
+            setLiveProfitBookInput(pickCap(a.liveDailyProfitBookINR, a.dailyProfitBookINR));
+            setLiveLossCapInput(pickCap(a.liveDailyLossCapINR, a.dailyLossCapINR));
           }
         }
         // v21.26.0 [AUTO-MODE PARITY]: server auto mode ko viewer mode ke
@@ -920,6 +935,41 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       notify(false, `${row.symbol} PAPER test failed: ${r?.error || 'quote/plan unavailable'}`);
     }
   }, [market, mode, holdMin, notify, onPaperOpened, loadAuto]);
+
+  const saveDailyCapsConfig = useCallback(async (overrides?: {
+    paperProfitBook?: number;
+    paperLossCap?: number;
+    liveProfitBook?: number;
+    liveLossCap?: number;
+  }) => {
+    // v21.55.0: fixed ₹ profit-book + today-loss-cap — PAPER (virtual wallet)
+    // aur LIVE alag-alag save hote hain; 0 = off (shared daily* reset).
+    const clean = (v: number) => Math.max(0, Math.round(Number(v) || 0));
+    const pp = clean(overrides?.paperProfitBook ?? paperProfitBookInput);
+    const pl = clean(overrides?.paperLossCap ?? paperLossCapInput);
+    const lp = clean(overrides?.liveProfitBook ?? liveProfitBookInput);
+    const ll = clean(overrides?.liveLossCap ?? liveLossCapInput);
+    setBusy(true);
+    try {
+      const res = await updateMtfAutoConfigApi({
+        paperDailyProfitBookINR: pp,
+        paperDailyLossCapINR: pl,
+        liveDailyProfitBookINR: lp,
+        liveDailyLossCapINR: ll,
+        dailyProfitBookINR: 0,
+        dailyLossCapINR: 0,
+      });
+      if (res.ok) {
+        applyAutoStatus(res.status);
+        await loadAuto();
+        notify(true, `✓ Daily caps saved — 🧪 PAPER profit-book ₹${pp.toLocaleString('en-IN')} · loss ₹${pl.toLocaleString('en-IN')} · ⚡ LIVE profit-book ₹${lp.toLocaleString('en-IN')} · loss ₹${ll.toLocaleString('en-IN')} (0 = OFF · target/loss hit pe nayi entries auto-stop)`);
+      } else {
+        notify(false, `Daily caps save failed — ${res.error}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, [paperProfitBookInput, paperLossCapInput, liveProfitBookInput, liveLossCapInput, applyAutoStatus, loadAuto, notify]);
 
   const saveWalletAndUniverseConfig = useCallback(async (overrides?: {
     paperWalletINR?: number;
@@ -1891,6 +1941,69 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             </div>
           </div>
         )}
+
+        {/* ================= v21.55.0 DAILY PROFIT-BOOK + TODAY LOSS CAP (PAPER + LIVE alag) ================= */}
+        <div data-testid="mtf-daily-caps-bar" className="mt-2.5 pt-2.5 border-t border-amber-500/20 grid grid-cols-1 lg:grid-cols-2 gap-2.5 text-[10px] font-mono">
+          {([
+            {
+              key: 'paper' as const,
+              title: '🧪 PAPER DAILY CAPS · Virtual Wallet',
+              profit: paperProfitBookInput, setProfit: setPaperProfitBookInput,
+              loss: paperLossCapInput, setLoss: setPaperLossCapInput,
+              cap: auto?.dailyCapsPaper ?? auto?.dailyCaps?.paper ?? null,
+              accent: 'cyan',
+            },
+            {
+              key: 'live' as const,
+              title: '⚡ LIVE DAILY CAPS · CoinDCX Wallet',
+              profit: liveProfitBookInput, setProfit: setLiveProfitBookInput,
+              loss: liveLossCapInput, setLoss: setLiveLossCapInput,
+              cap: auto?.dailyCapsLive ?? auto?.dailyCaps?.live ?? null,
+              accent: 'amber',
+            },
+          ] as const).map((lane) => {
+            const stopped = lane.cap?.stopped === true;
+            const inr = (v: number) => `₹${Math.round(v).toLocaleString('en-IN')}`;
+            return (
+              <div key={lane.key} data-testid={`mtf-daily-caps-${lane.key}`} className={`rounded-xl border px-2.5 py-2 space-y-1.5 ${stopped ? 'border-rose-500/50 bg-rose-500/10' : lane.accent === 'cyan' ? 'border-cyan-500/30 bg-black/35' : 'border-amber-500/30 bg-black/35'}`}>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className={`font-black ${lane.accent === 'cyan' ? 'text-cyan-300' : 'text-amber-300'}`}>{lane.title}</span>
+                  {lane.cap ? (
+                    <span className={`text-[9px] font-bold ${lane.cap.realizedINR >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                      Today: {inr(lane.cap.realizedINR)}
+                      {lane.cap.profitTargetINR != null && ` / target ${inr(lane.cap.profitTargetINR)}`}
+                      {lane.cap.fixedLossCapINR != null && ` · loss ≤ ${inr(lane.cap.fixedLossCapINR)}`}
+                      {lane.cap.pctLossCapINR != null && ` · %cap ${inr(lane.cap.pctLossCapINR)}`}
+                    </span>
+                  ) : (
+                    <span className="text-[9px] text-slate-400">no caps set (0 = OFF)</span>
+                  )}
+                  {stopped && <span className="ml-auto px-1.5 py-0.5 rounded bg-rose-500/25 border border-rose-400/60 text-[9px] font-black text-rose-100">🛑 STOPPED — {lane.cap?.reason}</span>}
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-slate-400">Profit-book ₹</span>
+                  <input type="number" min={0} step={100} aria-label={`${lane.key} daily profit book INR`}
+                    value={lane.profit} onChange={e => lane.setProfit(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-24 bg-slate-900/80 border border-slate-500/40 rounded px-1.5 py-0.5 text-[11px] font-bold text-white" />
+                  <span className="text-slate-400">Today loss cap ₹</span>
+                  <input type="number" min={0} step={100} aria-label={`${lane.key} daily loss cap INR`}
+                    value={lane.loss} onChange={e => lane.setLoss(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-24 bg-slate-900/80 border border-slate-500/40 rounded px-1.5 py-0.5 text-[11px] font-bold text-white" />
+                  <button type="button" disabled={busy}
+                    onClick={() => void saveDailyCapsConfig(lane.key === 'paper'
+                      ? { paperProfitBook: lane.profit, paperLossCap: lane.loss }
+                      : { liveProfitBook: lane.profit, liveLossCap: lane.loss })}
+                    className="px-2 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 border border-amber-400/50 font-black cursor-pointer">
+                    Apply
+                  </button>
+                </div>
+                <div className="text-[8px] text-slate-400">
+                  Target ya loss cap hit hote hi nayi entries (auto + manual) band — khule trades deep-monitor me chalenge. Reset: agle desk-day (UTC midnight) par auto.
+                </div>
+              </div>
+            );
+          })}
+        </div>
 
         {/* ================= DEDICATED ACTIVE-TRADE DEEP MONITOR PANEL (Sirf Active Traded Positions) ================= */}
         {activeTradedRows.length > 0 && (
