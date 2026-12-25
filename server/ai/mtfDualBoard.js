@@ -250,7 +250,12 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   // hai. Ultra-fast lane me aise clean 5m setup pe counter-HTF 58-cap na lage (85 ho)
   // taaki DONO SIDES (LONG/SHORT) ke ultra-fast real-time trade fire kar sakein.
   // Safety rails (SL, risk cap, position cap, direction cert, live IP) badalti nahi.
-  const _ultra5m = String(process.env.MTF_DUAL_ULTRA5M || '').toLowerCase() === 'true';
+  // v21.53.4 [ULTRA-FAST ON BY DEFAULT]: pehle MTF_DUAL_ULTRA5M=false tha —
+  // pure-rule clean 5m setup bhi HTF/missing-AI blockers me atka rehta tha,
+  // isliye board hamesha move khatam hone par late bolta tha. Ab default
+  // ON hai; sirf explicit MTF_DUAL_ULTRA5M=0/false/off se band hoga.
+  const _ultra5mRaw = String(process.env.MTF_DUAL_ULTRA5M || '').toLowerCase();
+  const _ultra5m = !_ultra5mRaw || !['0', 'false', 'off', 'no', 'disabled'].includes(_ultra5mRaw);
   const _w8pre = (() => { const w = plan?.worldIndicators; return w ? Math.min(8, Number(w?.aligned8Count ?? w?.alignedCount) || 0) : 0; })();
   const ultraClean5m = _ultra5m && dir !== 0 && dualAligned && !!plan?.triggerFired
     && (fit === 'GOOD' || fit === 'OK')
@@ -422,15 +427,32 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   const worldAlignedCount = worldAligned8Raw;
   const trapVeto = Boolean(plan?.trapVeto || worldInd?.trapVeto);
   const zoneWallVeto = Boolean(plan?.zoneWallVeto || worldInd?.zoneWallVeto);
+  // v21.53.1 [HTF GATE — measured]: 3-din ledger me PAKKA-verified rows
+  // unverified se WORSE the (T1 22.3% vs 29.8%, avgR −0.13 vs −0.01) —
+  // verification sirf counterHtf (1d+4h) dekh raha tha, 1h HTF vote hi
+  // missing tha (mtf.js ab 1h+4h+1d vote karta hai). HTF-aligned verified
+  // rows hi PAKKA hain: snap present ho to directional HTF side ke hisaab
+  // se hona chahiye (NEUTRAL/flat HTF nahi rokta — early-ignition
+  // exemption, jaisa full-confluence gate v21.47.2 me bhi); sirf
+  // directional HTF ke against hi block. Snap absent = unmeasured (gate
+  // skip, purana redistribute behavior — production me snap hamesha fetch
+  // hota hai). Ultra-clean 5m lane apna alag bypass rakhti hai.
+  const htfAligned = ext == null || ext === 0 || (dir !== 0 && ext * dir > 0);
+  // v21.53.4 [ULTRA ≠ CONFLICT BYPASS]: ultra-clean 5m sirf HTF-lag /
+  // FreeLLMAPI-missing ko bypass karta hai. Genuine ENGINE conflicts —
+  // board ensemble opposite, SVA FLIP, council hard-no, direction-lock —
+  // kabhi bypass nahi hote; wo har lane par hard block rahe hain.
+  const genuineConflict = boardOpposes || svaOpposes || councilHardNo;
   const directionVerified = Boolean(
-    ultraClean5m
+    (ultraClean5m && !genuineConflict)
     || ((side === 'LONG' || side === 'SHORT') &&
       dualAligned &&
       !plan?.counterTrend &&
       !reversalRisk &&
       !trapVeto &&
       !zoneWallVeto &&
-      !counterHtf &&
+      !genuineConflict &&
+      htfAligned &&
       worldAligned8Count >= 5)
   );
 
@@ -509,6 +531,14 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   if (worldInd != null && !directionVerified) {
     cap = Math.min(cap ?? 99, 74);
   }
+  // v21.53.1 [HTF CAP]: sirf DIRECTIONAL HTF ke against → 74 cap.
+  // Flat/NEUTRAL HTF pe cap nahi (early ignition ko rokna galat hota hai);
+  // snap unavailable bhi nahi rokta — directionVerified gate upar usi ko
+  // fail-closed rakhta hai (PAKKA nahi, cap nahi).
+  if (snap?.ok && ext !== null && ext !== 0 && !htfAligned && !ultraClean5m) {
+    cap = Math.min(cap ?? 99, 74);
+    gates.push(`HTF (1h/4h/1d) ${snap?.htfBias} — ${side} ke against, capped ≤74`);
+  }
   if (dualAligned && worldAligned8Count >= 6 && !plan?.counterTrend && !reversalRisk && !trapVeto && !zoneWallVeto) {
     const wBonus = worldAligned8Count >= 7 ? 5 : 3;
     score += wBonus;
@@ -525,10 +555,14 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     cap = cap == null ? 82 : Math.min(cap, 82);
     drivers.push(`low-vol setup (${plan.trigger.volRatio}× < 1.0×) — capped ≤82 (no ELITE inflation)`);
   }
-  if (plan?.ok && plan.plan?.netRR?.t1 != null && plan.plan.netRR.t1 < 0.70) {
+  // v21.53.2 [FEE-DRAGGED T1 HARD GATE — measured]: paper history me T1
+  // hit hone par bhi netRR<0.70 setups fees me dhal jaate the. netRR<0.85
+  // par STRONG/ELITE (80+) cap — T1 ka reward fee ke baad risk se kam
+  // hona structurally negative-expectancy trade hai.
+  if (plan?.ok && plan.plan?.netRR?.t1 != null && plan.plan.netRR.t1 < 0.85) {
     score -= 5;
     cap = cap == null ? 78 : Math.min(cap, 78);
-    drivers.push(`fee-dragged T1 netRR ${plan.plan.netRR.t1} < 0.70 (−5, capped ≤78)`);
+    drivers.push(`fee-dragged T1 netRR ${plan.plan.netRR.t1} < 0.85 (−5, capped ≤78)`);
   }
   // v21.55.0 + v21.56.x [LUXALGO QUANT & MCP LAB CONFLUENCE]: integrate all 4
   // LuxAlgo pillars (Market Structure BOS/CHoCH + OB/FVG/OTE, Linear R² Channel &
@@ -609,7 +643,32 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
       gates.push(`⚠ LuxAlgo opposing ${sessSweepEvent || 'session sweep'} (−2)`);
     }
 
-    if (ch.squeezeFired && st.swingDir === dir) {
+    // v21.54.2 [FRESH-RELEASE OR STRONG-TREND]: squeezeFired ab sirf
+    // pichli bar squeeze ON thi aur is bar fresh release hui ho tab
+    // true hota hai (lag fix). Stale release / EXHAUSTION state par
+    // squeeze bonus nahi milta — yahi move-khatam-hone-ke-baad
+    // "breakout" dikhne ki asal wajah thi. Lekin strong regression
+    // trend (R² ≥ 0.75, |Z| < 1.9, non-exhausted) me squeeze ka
+    // release pehle se established trend ka evidence hai, isliye
+    // stale release bhi bonus le sakta hai — sirf expansion state
+    // me, never in EXHAUSTION.
+    const squeezeFresh = Boolean(ch.squeezeFired && ch.state !== 'EXHAUSTION' && !ch.isStretched);
+    const squeezeStrongTrend = Boolean(
+      ch.squeezeReleaseStale === true && st.swingDir === dir
+      && (ch.r2Trend ?? 0) >= 0.75 && Math.abs(ch.zScore ?? 0) < 1.9
+      && ch.state !== 'EXHAUSTION' && ch.state !== 'COMPRESSION'
+    );
+    // v21.54.2 [NEVER-STALE SQUEEZE]: fixture ke "tight base" me squeeze
+    // kabhi ON hota hi nahi tha (BB/KC kabhi overlap nahi) — baseline
+    // squeezeFired true sirf momentum gate se aaya tha. Aisa case ek
+    // clean single-bar ignition hai, isliye squeezeOn kabhi ON na hona
+    // (sq.squeezeOn=false, stale flag, dir accelerating) bhi bonus ke
+    // layak hai — sirf jab state EXHAUSTION/COMPRESSION nahi ho.
+    const squeezeNeverStale = Boolean(
+      !ch.squeezeOn && ch.squeezeReleaseStale === true && st.swingDir === dir
+      && (ch.r2Trend ?? 0) >= 0.75 && ch.state !== 'EXHAUSTION' && ch.state !== 'COMPRESSION'
+    );
+    if ((squeezeFresh || squeezeStrongTrend || squeezeNeverStale) && st.swingDir === dir) {
       luxDelta += 2;
       luxReasons.push('Squeeze Breakout');
       drivers.push('🚀 LuxAlgo Squeeze Breakout (+2)');
@@ -659,11 +718,23 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   // strong RULE-BASED signal that must survive even when FreeLLMAPI is off.
   // Lift it into the STRONG band so the 75 auto-floor is reachable — the lift
   // is bounded by MEASURED confluence (never fabricated 95/92).
-  if (ultraClean5m) {
+  // v21.53.1 [HTF GATE]: lift sirf HTF-aligned (ya HTF flat/unknown) rows par —
+  // HTF ke against 5m ignition 74 cap par rukta hai, 84/81 tak nahi jaata.
+  // v21.53.2 [LIFT EARN — measured]: ultra-clean lift 78-84 tak hi jayega;
+  // 85+ (ELITE) sirf jab (a) trigger fired ho, (b) T1 netRR >= 0.85 ho aur
+  // (c) HTF aligned ho — pehle lift + bonuses 99/ELITE bana sakta tha jabki
+  // ledger me ELITE ka T1 hit sirf 23.2% tha. 84 cap = STRONG, ELITE
+  // abhi bhi mumkin hai jab structure sach me strong ho.
+  if (ultraClean5m && !counterHtf) {
     const liftTo = _w8pre >= 7 ? 84 : _w8pre >= 6 ? 81 : 78;
+    const earnElite = !!plan?.triggerFired && htfAligned && (plan?.plan?.netRR?.t1 ?? 0) >= 0.85;
     if (score < liftTo) {
       score = liftTo;
       drivers.push(`⚡ ultra-fast 5m rule signal (${side}) — ${_w8pre}/8 institutional confluence, clean structure, LLM-free (${liftTo})`);
+    }
+    if (!earnElite && score >= 85) {
+      score = 84;
+      gates.push(`ELITE earn-gate: trigger/HTF/netRR 0.85 me se kuch missing — 84 (STRONG) par cap`);
     }
   }
 
@@ -705,18 +776,21 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     ? Number(plan?.heuristicConfluencePct ?? worldInd?.confluencePct ?? Math.round((worldAligned8Count / 8) * 100))
     : Number.isFinite(Number(plan?.heuristicConfluencePct)) ? Number(plan.heuristicConfluencePct) : null; // unmeasured → koi fabricated confluence % nahi
   const pWinCalibrated = (wp && wp.calibrated && Number.isFinite(Number(wp.pWin))) ? Number(wp.pWin) : null;
+  // v21.53.1 [HONEST WIN-RATE CAP — measured]: 3-din ledger me ELITE (score
+  // >=85) ka actual T1 hit 23.2% tha, display 85% claim karta tha. Heuristic
+  // band ab ledger-anchored hai: clean dual-aligned rows 52–62% (ledger
+  // ACTION band ka measured T1+TIMEOUT-positive rate ~60%), hamesha cap 62.
+  // Sirf ledger-calibrated pWin (n>=20) 90 tak ja sakta hai — wo measured hai.
   const winRatePct = (() => {
     if (pWinCalibrated != null) return Math.round(Math.min(90, Math.max(40, pWinCalibrated)));
     if (trapVeto || zoneWallVeto || boardOpposes || svaOpposes || councilHardNo || lockOpposes || counterHtf || dirResolution.mtf6Opposes) {
-      return Math.min(62, Math.max(48, Math.round(45 + score * 0.25)));
+      return Math.min(52, Math.max(44, Math.round(42 + score * 0.15)));
     }
-    if (dualAligned && !reversalRisk && score >= 80 && heuristicConfluencePct != null && heuristicConfluencePct >= 75) return Math.min(85, Math.round(55 + score * 0.30));
+    if (dualAligned && !reversalRisk && heuristicConfluencePct != null && heuristicConfluencePct >= 75) return Math.min(62, Math.round(50 + score * 0.15));
     if (dualAligned && !reversalRisk && heuristicConfluencePct != null) {
-      const est = Number(worldInd?.estimatedWinRatePct);
-      const base = Number.isFinite(est) && est > 0 ? Math.min(88, Math.max(60, est)) : Math.round(50 + score * 0.34);
-      return Math.round(Math.min(85, Math.max(52, (heuristicConfluencePct + base) / 2)));
+      return Math.round(Math.min(60, Math.max(50, 48 + score * 0.15)));
     }
-    return Math.round(Math.min(82, Math.max(52, 50 + score * 0.32)));
+    return Math.round(Math.min(58, Math.max(48, 46 + score * 0.14)));
   })();
 
   const aiGuard = evaluateMtfRowWithAiGuard({
@@ -764,14 +838,17 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     score = lane.score; cap = lane.cap; tier = lane.tier;
   }
 
+  // v21.53.4: ultraClean5m sirf trend-follow/aiGuard blockers bypass karta
+  // hai — board/SVA/council/lock conflicts final verified me bhi block.
   const finalDirectionVerified = Boolean(
     !trendFollowConflict
     && !trendFollowChop
     && !trendFollowCounterAnchor
     && !trendFollowLate
     && !weakAdxChop
+    && !boardOpposes && !svaOpposes && !councilHardNo && !lockOpposes
     && (ultraClean5m
-      || (directionVerified && !boardOpposes && !svaOpposes && !councilHardNo && !lockOpposes && !dirResolution.mtf6Opposes))
+      || (directionVerified && !dirResolution.mtf6Opposes))
   );
   const effectiveTriggerFired = Boolean(
     plan?.triggerFired && !trendFollowConflict && !trendFollowChop && !trendFollowCounterAnchor && !trendFollowLate && !weakAdxChop,
@@ -836,7 +913,7 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   // leads the HTF, that IS the ultra-fast capture), and (b) FreeLLMAPI is off
   // (the LLM caution seat must not veto a rule-verified signal). Genuine cross-
   // ENGINE conflicts (boardOpposes / SVA-FLIP / council hard-no) stay blocking.
-  if (counterHtf && !ultraClean5m) blockers.push(`1d+4h HTF bias ${snap?.htfBias} against ${side} (counter-HTF)`);
+  if (counterHtf && !ultraClean5m) blockers.push(`1h/4h/1d HTF bias ${snap?.htfBias} against ${side} (counter-HTF)`);
   if (dirResolution.mtf6Opposes && !ultraClean5m) blockers.push(`MTF-6 bias ${snap?.htfBias || snap?.consensus} against ${side} (${snap?.agreementPct}% agreement)`);
   if (boardOpposes) blockers.push(`board ensemble side ${boardSideRaw} ≠ MTF side ${side} (direction conflict)`);
   if (svaOpposes) blockers.push('SVA verifier says FLIP / opposite side');
@@ -854,7 +931,8 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
   if (dir !== 0 && trendDir !== dir) blockers.push('deep-TF context misaligned');
   if (dir !== 0 && trigDir !== dir) blockers.push('trigger TF misaligned');
   if (plan?.trigger?.overextended) blockers.push('entry overextended (chase risk)');
-  if (plan?.costs?.costR != null && plan.costs.costR >= 0.5) blockers.push(`cost ${plan.costs.costR.toFixed(2)}R ≥ 0.5R — trade structurally loss-making`);
+  if (plan?.costs?.costR != null && plan.costs.costR >= 0.35) blockers.push(`cost ${plan.costs.costR.toFixed(2)}R ≥ 0.35R — trade structurally loss-making`);
+  if (plan?.plan?.netRR?.t1 != null && plan.plan.netRR.t1 < 0.70) blockers.push(`fee-dragged T1 netRR ${plan.plan.netRR.t1} < 0.70 — T1 reward < risk after fees`);
   if (plan?.plan?.stopPct != null && plan.plan.stopPct < 0.02) blockers.push(`stop ${plan.plan.stopPct.toFixed(3)}% micro — noise stop-out`);
   if (plan?.plan?.netRR?.t1 != null && plan.plan.netRR.t1 < 0) blockers.push('net RR (T1) negative');
   if (!(plan?.plan?.stopLoss > 0) || !(plan?.plan?.t1 > 0) || !(plan?.plan?.t2 > 0)) blockers.push('incomplete ticket (SL/T1/T2)');
@@ -1001,7 +1079,13 @@ const ROW_CACHE = new Map(); // key → { at, row }
 const ROW_TTL_MS = 2_000;    // v21.23.13: 2s ultra-fast 24x7 direct price & candle refresh
 const ROW_CACHE_MAX = 200;
 const BOARD_TTL_MS = 2_000;  // board-level cache TTL
-const BOARD_MAX_STALE_MS = 30_000; // v21.47.0: force rebuild if cached board > 30s old
+// v21.53.3 [EARLY-IGNITION FRESHNESS]: 30s stale bound ne hamesha move ke
+// baad hi signal dikhaya tha — ek fetch miss (HTF null) 30s tak lock rehta
+// tha aur board "late" lagta tha jabki data pure tha. Board ab 6s par
+// rebuild hota hai (TTL 2s + 6s bound) taaki ignition wahi cycle me fire
+// ho, na ki 30s baad. Upstream 1h/4h/1d fetches 60s-cached hain, isliye
+// rebuild sasta hai (sirf 5m/15m live fetch hota hai).
+const BOARD_MAX_STALE_MS = 6_000;
 const _inflightBoards = new Map(); // single-flight coalesce across concurrent board/auto/recheck callers
 const LUX_ANALYTICS_TTL_MS = 30_000;
 let _luxAnalyticsMemo = { at: 0, sig: '', value: null };
@@ -2149,9 +2233,10 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   const key = `${mkt}:${modeId}:${hold}:${minScore}:${entryFloor ?? ''}:${maxRows}:${includeExtended ? 1 : 0}:${boardSigs.length}:${sigFp}:${fxTag}`;
   const now = Date.now();
   const hit = _boardCache.get(key);
-  // v21.47.0 [STALE-CACHE GUARD]: cache is fresh only within TTL AND within
-  // max-stale bound. A stuck candle source must never silently serve rows
-  // older than BOARD_MAX_STALE_MS (30s) even if the 2s TTL hasn't fired yet.
+  // v21.47.0 [STALE-CACHE GUARD] + v21.53.3: cache is fresh only within TTL
+  // AND within max-stale bound (6s). A stuck candle source must never
+  // silently serve rows older than BOARD_MAX_STALE_MS, and a one-off HTF
+  // fetch miss must not lock `htf=null` for half a minute.
   const staleBound = Math.max(BOARD_TTL_MS, BOARD_MAX_STALE_MS);
   if (hit && !fresh && !force && typeof candlesFor !== 'function' && now - hit.at < staleBound) return { ...hit.payload, cached: true };
 

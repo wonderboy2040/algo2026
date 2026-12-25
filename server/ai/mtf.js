@@ -635,26 +635,58 @@ function liveInput(sym, mkt) {
   return { print, apply: (tf, series) => series ? overlay(base, tf, series) : null };
 }
 function reuseSnapshot(hit, live) {
-  return !live || !hit.payload?.ok || hit.print === live.print || Date.now() - hit.payload.ts < 100;
+  // v21.53.3 [FAILED-PAYLOAD POISON FIX]: pehle `!hit.payload?.ok` reuse ko
+  // true kar deta tha — ek transient fetch failure 90s tak cache me lock
+  // rehta tha aur board ko `htf=null` dikhta rehta (WLD repeatedly).
+  // Failed payload ko reuse NAHI karna: refetch karo, upstream 60s-cached
+  // hai isliye doosri baar cache-hit milta hai.
+  if (!hit.payload?.ok) return false;
+  return !live || hit.print === live.print || Date.now() - hit.payload.ts < 100;
 }
 
 export async function buildHtfBiasSnapshot(symbol, market) {
   const sym = String(symbol || '').trim().toUpperCase();
   const mkt = String(market || 'INDIA').toUpperCase();
   if (!sym) return null;
-  const key = `htf2:${mkt}:${sym}`;
+  const key = `htf4:${mkt}:${sym}`;
   const hit = _htfSnapCache.get(key);
   const live = liveInput(sym, mkt);
   const warm = hit && Date.now() - hit.at < HTF_SNAP_TTL_MS;
   if (warm && reuseSnapshot(hit, live)) return hit.payload;
-  const [c4, c1] = warm ? [live.apply('4h', hit.c4), live.apply('1d', hit.c1)] : await Promise.all([
+  // v21.53.1 [1h+4h HTF VOTE]: board sirf 4h+1d dekh raha tha — 1h (trend-follow
+  // TF) vote missing tha, isliye 1h/4h HTF ke against LONG/SHORT bhi auto fire
+  // kar sakta tha. 1h ko TF_WEIGHT 1.8 se vote do (4h 2.4, 1d 3.0 ke saath) —
+  // 1h sirf tab flip kar sakta hai jab 4h+1d dono net-threshold se kareeb hon.
+  const [c1h, c4, c1d] = warm ? [live.apply('1h', hit.c1h), live.apply('4h', hit.c4), live.apply('1d', hit.c1d)] : await Promise.all([
+    _htfCandlesFor(sym, mkt, '1h'),
     _htfCandlesFor(sym, mkt, '4h'),
     _htfCandlesFor(sym, mkt, '1d'),
   ]);
-  const votes = [
+  let votes = [
+    c1h && c1h.length ? _tfVote(c1h, '1h') : null,
     c4 && c4.length ? _tfVote(c4, '4h') : null,
-    c1 && c1.length ? _tfVote(c1, '1d') : null,
+    c1d && c1d.length ? _tfVote(c1d, '1d') : null,
   ].filter(v => v && (v.dir === 1 || v.dir === -1));
+  let retryCandles = null;
+  // v21.53.3 [HTF ONE-SHOT RETRY]: CoinDCX REST transient miss par HTF
+  // snapshot `ok:false` ho jata tha — board 30s stale-cache me `htf=null`
+  // lock karke rakh leta tha (early signals late lagte the). Ab zero-vote
+  // par ek baar re-fetch karo (upstream 60s-cached hai, doosri baar
+  // seedha cache hit hota hai) — fail ho to honestly unavailable rehta hai.
+  if (!votes.length && !warm) {
+    await new Promise(r => setTimeout(r, 150));
+    const [rc1h, rc4, rc1d] = await Promise.all([
+      _htfCandlesFor(sym, mkt, '1h'),
+      _htfCandlesFor(sym, mkt, '4h'),
+      _htfCandlesFor(sym, mkt, '1d'),
+    ]);
+    retryCandles = [rc1h, rc4, rc1d];
+    votes = [
+      rc1h && rc1h.length ? _tfVote(rc1h, '1h') : null,
+      rc4 && rc4.length ? _tfVote(rc4, '4h') : null,
+      rc1d && rc1d.length ? _tfVote(rc1d, '1d') : null,
+    ].filter(v => v && (v.dir === 1 || v.dir === -1));
+  }
 
   let payload;
   if (!votes.length) {
@@ -679,7 +711,7 @@ export async function buildHtfBiasSnapshot(symbol, market) {
       timeframes: votes.map(v => ({ tf: v.tf, dir: v.dir, strength: v.strength, conf: v.conf })),
     };
   }
-  _htfSnapCache.set(key, { at: warm ? hit.at : Date.now(), payload, ...(mkt === 'INDIA' ? {} : { c4, c1, print: live?.print }) });
+  _htfSnapCache.set(key, { at: warm ? hit.at : Date.now(), payload, ...(mkt === 'INDIA' ? {} : { c1h: retryCandles?.[0] ?? c1h, c4: retryCandles?.[1] ?? c4, c1d: retryCandles?.[2] ?? c1d, print: live?.print }) });
   while (_htfSnapCache.size > SNAP_CACHE_MAX) {
     const k = _htfSnapCache.keys().next().value;
     if (k === undefined) break;

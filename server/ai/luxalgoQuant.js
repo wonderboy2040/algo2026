@@ -595,6 +595,10 @@ export function computeSqueezeTrendChannel(candlesIn, period = 25) {
     zScore: r2(zScore),
     squeezeOn: Boolean(sq?.squeezeOn),
     squeezeFired: Boolean(sq?.squeezeFired),
+    // v21.54.2: stale release flag — squeeze band hone ke baad bhi
+    // momentum strong hai, lekin fresh release nahi. Fuse ise sirf
+    // strong-trend (R² ≥ 0.75, |Z| < 1.9) me bonus ke liye use karta hai.
+    squeezeReleaseStale: Boolean(sq?.squeezeReleaseStale),
     bbWidthPct: bb ? r2(bb.widthPct) : null,
     isStretched: Math.abs(zScore) >= 1.85,
   };

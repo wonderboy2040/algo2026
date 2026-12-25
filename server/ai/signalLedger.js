@@ -358,6 +358,31 @@ export function recordMtfBoardScanRow(row, { now = Date.now() } = {}) {
       basisPct: _nn2(fv2.basisPct),
       spreadBps: _nn2(fv2.spreadBps),
     } : {}),
+    // v21.54.1 [LUXALGO MEASUREMENT]: luxSummary ko ledger me persist karo
+    // taaki lux adjustment (±10) ka actual win-rate / expectancy measure
+    // ho sake. Pehle ye sirf live row par tha — ledger me 0 rows the,
+    // isliye LuxAlgo ki value kabhi prove nahi ho payi. Abhi ye
+    // observation-only hai (score waisa hi), sirf record hota hai.
+    ...(row.luxSummary && typeof row.luxSummary === 'object' ? {
+      lux: {
+        scoreAdj: _nn(row.luxSummary.scoreAdj),
+        swingDir: _nn(row.luxSummary.swingDir),
+        mtfAligned: typeof row.luxSummary.mtfAligned === 'boolean' ? row.luxSummary.mtfAligned : null,
+        event: row.luxSummary.event ?? null,
+        zone: row.luxSummary.zone ?? null,
+        eqPct: _nn2(row.luxSummary.eqPct),
+        inOte: typeof row.luxSummary.inOte === 'boolean' ? row.luxSummary.inOte : null,
+        r2Trend: _nn2(row.luxSummary.r2Trend),
+        zScore: _nn2(row.luxSummary.zScore),
+        squeezeOn: Boolean(row.luxSummary.squeezeOn),
+        squeezeFired: Boolean(row.luxSummary.squeezeFired),
+        sweepEvent: row.luxSummary.sweepEvent ?? null,
+        fakeoutKind: row.luxSummary.fakeoutKind ?? null,
+        edgeVerdict: row.luxSummary.edgeVerdict ?? null,
+        edgeN: _nn(row.luxSummary.edgeN),
+        winRatePct: _nn2(row.luxSummary.winRatePct),
+      },
+    } : {}),
   };
   // pWinClaimed 0–1 fraction (ECE/Brier in ke saath chalte hain).
   const pWinPct = _nn(row.pWinCalibrated) ?? _nn(row.winRatePct);
@@ -467,7 +492,11 @@ export function resolveMtfBoardScanOutcomes({ quotes = {}, candlesBySymbol = {},
       const hitT2 = e.t2 > 0 && (isLong ? highPx >= e.t2 : lowPx <= e.t2);
       const hitT1 = isLong ? highPx >= e.t1 : lowPx <= e.t1;
 
-      if (hitSl && !hitT1) {
+      // v21.53.1 [AMBIGUOUS-BAR HONESTY]: ek bar me SL+T1 dono touch hon to
+      // pehle T1 ko jeet diya jata tha — intrabar order unknown hai, isliye
+      // conservative SL-first rule: SL+T1 dono hit => SL_HIT (directionHit
+      // false). Measured SL rate ab inflate nahi hota.
+      if (hitSl) {
         e.resolved = true;
         e.resolvedAt = now;
         e.outcome = 'SL_HIT';
@@ -515,7 +544,11 @@ export function resolveMtfBoardScanOutcomes({ quotes = {}, candlesBySymbol = {},
       const endPx = Number(ltp) > 0 ? Number(ltp) : e.peakFavPrice;
       const signedMove = isLong ? (endPx - e.entry) : (e.entry - endPx);
       e.outcomeR = _r2(signedMove / e.risk) ?? 0;
-      e.directionHit = (e.mfeR >= 0.5 && e.maeR < 1.0) || e.outcomeR > 0;
+      // v21.53.1 [TIMEOUT HONESTY]: directionHit ab sirf closing-price basis
+      // par (outcomeR > 0). Purana `mfeR >= 0.5 && maeR < 1.0` clause 286/509
+      // TIMEOUTs ko direction-hit batata tha jabki sirf 220 closing-positive
+      // the — scorecard ka 49.4% direction-hit inflate ho raha tha.
+      e.directionHit = e.outcomeR > 0;
       resolvedNow++;
     }
   }

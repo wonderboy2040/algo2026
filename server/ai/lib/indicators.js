@@ -858,9 +858,32 @@ export function ttmSqueeze(candles, { period = 20, bbMult = 2.0, kcMult = 1.5 } 
   const momPrev = calcMom(candles.slice(-(period + 1), -1));
   const momentumSlope = momNow - momPrev;
   const dir = momNow > 0 && momentumSlope >= 0 ? 1 : momNow < 0 && momentumSlope <= 0 ? -1 : momNow > 0 ? 1 : momNow < 0 ? -1 : 0;
+  // v21.54.2 [FRESH-RELEASE LAG FIX]: pehle `squeezeFired` sirf
+  // `!squeezeOn && |mom| > 0.25*ATR` tha — squeeze band hone ke BAAD bhi
+  // har bar `true` rehta tha (BB/KC hamesha phir se wide hote hain), isliye
+  // board par 5/6 rows parstale "Squeeze Breakout" bonus milta tha jabki
+  // state EXHAUSTION hota tha. Ab FRESH release hi count hoti hai:
+  // pichli bar squeeze ON thi (BB inside KC) aur is bar BB ne KC ko
+  // paar kiya + momentum direction me abhi bhi accelerate ho raha hai.
+  // Stale release (squeeze 1+ bar pehle band ho chuki) sirf squeezeFired
+  // ke bajaye squeezeReleaseStale=true rehta hai — context/engine bonus
+  // nahi le sakta.
+  const prevSqueezeOn = (() => {
+    if (candles.length < period + 2) return false;
+    const prevBb = bollinger(closes.slice(0, -1), period, bbMult);
+    const prevA = atr(candles.slice(0, -1), period);
+    const prevEma = ema(closes.slice(0, -1), period);
+    if (!prevBb || prevA == null || prevEma == null) return false;
+    return prevBb.upper <= prevEma + kcMult * prevA && prevBb.lower >= prevEma - kcMult * prevA;
+  })();
+  const freshRelease = prevSqueezeOn && !squeezeOn && Math.abs(momNow) > a * 0.25
+    && ((dir === 1 && momentumSlope >= 0) || (dir === -1 && momentumSlope <= 0));
   return {
     squeezeOn,
-    squeezeFired: !squeezeOn && Math.abs(momNow) > a * 0.25,
+    squeezeFired: freshRelease,
+    // Back-compat: stale releases ab bhi flag hote hain, lekin bonus
+    // consumers ko freshRelease/squeezeFired pe hi rely karna hai.
+    squeezeReleaseStale: !squeezeOn && !freshRelease && Math.abs(momNow) > a * 0.25,
     momentum: momNow,
     momentumSlope,
     dir,

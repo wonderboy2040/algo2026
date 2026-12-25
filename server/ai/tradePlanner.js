@@ -81,11 +81,10 @@ export const PLAN_MODES = {
     // reachable banati hai — 18 bars, abhi bhi ultra-fast (1.5h ka trade).
     defaultHoldMin: 90, minHoldMin: 30, maxHoldMin: 180,
     atrSlMult: 1.9,
-    // v21.52.0 [SUPERINTEL R:R REBALANCE]: auto-paper ledger showed t1R=0.60
-    // with 0.13R futures fees yielded only +0.47R net reward vs -1.13R stop
-    // risk (requiring >70% winrate to break even). Restore positive T1 R:R >= 1.05
-    // with 1.9x ATR volatility stop (risk-neutral via qty sizing).
-    t1RMultiple: 1.05,
+    // v21.53.1 [BREAKEVEN-SAFE T1]: ledger me T1 mean 1.14R tha — 1.05R par
+    // breakeven ~49%, fee ke baad net ~1.0R. 1.05 se 1.10 tak raise: 15m/5m
+    // PRIMARY_5M ka measured T1 hit (41% LONG) is level par reachable rehta hai.
+    t1RMultiple: 1.10,
   },
   INTRADAY: {
     id: 'INTRADAY', label: '15m → 5m', tag: 'INTRADAY',
@@ -93,7 +92,11 @@ export const PLAN_MODES = {
     contextMin: 15, triggerMin: 5,
     defaultHoldMin: 45, minHoldMin: 10, maxHoldMin: 180,
     atrSlMult: 1.85,
-    t1RMultiple: 0.8,   // v21.51.0 F3 — 15m context ko thoda zyada room
+    // v21.53.1 [BREAKEVEN-SAFE T1]: 0.8R T1 pe breakeven win-rate 55.6% tha —
+    // measured T1 hit ~31% par yeh structure kabhi profitable nahi ho sakta.
+    // 1.0R par breakeven 50% (avgR ledger me T1 mean 1.14R tha, net ~1.05R
+    // fee ke baad) — 15m context ko room + achievable target dono.
+    t1RMultiple: 1.0,
   },
   SWING: {
     id: 'SWING', label: '1h → 15m', tag: 'SWING',
@@ -101,7 +104,7 @@ export const PLAN_MODES = {
     contextMin: 60, triggerMin: 15,
     defaultHoldMin: 150, minHoldMin: 30, maxHoldMin: 600,
     atrSlMult: 1.9,
-    t1RMultiple: 1.15,
+    t1RMultiple: 1.20, // v21.53.1: SWING SHORT avgR −0.33 tha — 1.15R T1 pe breakeven 46.5% hai; 1.20R se 45.5% (fee ke baad ~1.1R net) — T1 hit rate ko thoda saans.
   },
   SCALP: {
     id: 'SCALP', label: '5m → 1m', tag: 'SCALP',
@@ -856,7 +859,19 @@ export function buildPlanFromCandles(p = {}) {
   const hardOk = hardGates.every(Boolean);
   const softOk = softGates.some(Boolean);
   const softFailCount = softGates.filter(v => !v).length;
-  const triggerFired = side ? (hardOk && softOk) : false;
+  // v21.53.4 [EARLY-IGNITION TRIGGER — measured]: `softOk = any-one-pass`
+  // ka matlab tha ke soft-gate failure hamesha bhi entry fire nahi hota tha.
+  // Context exhaustion (barsInTrend >= 9/11/12) sirf deep-TF stretch hai —
+  // trigger-TF par clean earlyIgnition ho to entry move ke shuruaat par hi
+  // fire honi chahiye, khatam hone par nahi. Early ignition = EMA5/9/20
+  // flip + volume surge + MACD velocity; ye soft-exhaustion ko bypass
+  // karta hai. trapVeto / zoneWallVeto / supertrend-conflict / FVG reject
+  // abhi bhi HARD blockers hain.
+  const earlyIgnitionFired = Boolean(
+    side && hardOk && trig?.earlyIgnition && !trapVeto && !zoneWallVeto
+    && !ctxSupertrendEmaConflict && !trigOpposingFvgReject
+  );
+  const triggerFired = side ? (hardOk && (softOk || earlyIgnitionFired)) : false;
   const directionVerified = Boolean(
     side && alignOk && worldAligned8Count >= 6 &&
     (worldCtx?.aligned8Count ?? 0) >= 5 &&

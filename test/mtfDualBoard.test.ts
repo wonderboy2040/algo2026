@@ -66,15 +66,25 @@ describe('fuseDualTf — superintelligence fuse', () => {
   });
 
   it('counter-HTF (1d+4h bias against side) hard-vetoes auto + direction verification', () => {
-    const bearSnap = { ...snap, consensus: 'BEARISH', htfBias: 'BEARISH' };
-    const f = fuseDualTf({ symbol: 'TESTCO', market: 'INDIA', boardSig, plan: planFixture(), snap: bearSnap, modeId: 'INTRADAY' });
-    expect(f.counterHtf).toBe(true);
-    expect(f.htfBias).toBe('BEARISH');
-    expect(f.superScore).toBeLessThanOrEqual(58);
-    expect(f.directionVerified).toBe(false);
-    expect(f.autoEligible).toBe(false);
-    expect(f.autoBlockers.some(b => b.includes('counter-HTF'))).toBe(true);
-    expect(f.gates.some(g => g.includes('counter-HTF'))).toBe(true);
+    // v21.53.4: ultra-fast lane default ON hai — clean 5m setup HTF-against
+    // par bhi 85-cap par fire kar sakta hai. Is test ka contract purana
+    // non-ultra lane hai: explicit off ke saath 58-cap + veto.
+    const prev = process.env.MTF_DUAL_ULTRA5M;
+    process.env.MTF_DUAL_ULTRA5M = 'false';
+    try {
+      const bearSnap = { ...snap, consensus: 'BEARISH', htfBias: 'BEARISH' };
+      const f = fuseDualTf({ symbol: 'TESTCO', market: 'INDIA', boardSig, plan: planFixture(), snap: bearSnap, modeId: 'INTRADAY' });
+      expect(f.counterHtf).toBe(true);
+      expect(f.htfBias).toBe('BEARISH');
+      expect(f.superScore).toBeLessThanOrEqual(58);
+      expect(f.directionVerified).toBe(false);
+      expect(f.autoEligible).toBe(false);
+      expect(f.autoBlockers.some(b => b.includes('counter-HTF'))).toBe(true);
+      expect(f.gates.some(g => g.includes('counter-HTF'))).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.MTF_DUAL_ULTRA5M;
+      else process.env.MTF_DUAL_ULTRA5M = prev;
+    }
   });
 
   it('aligned HTF bias does NOT trip the counter-HTF gate', () => {
@@ -84,18 +94,27 @@ describe('fuseDualTf — superintelligence fuse', () => {
   });
 
   it('board ensemble opposite side hard-vetoes direction verification and auto', () => {
-    const bearSnap = { ...snap, consensus: 'BEARISH', htfBias: 'BEARISH', ltfTrigger: 'BEARISH' };
-    const p = planFixture({
-      side: 'SHORT', dir: -1, bias: 'SHORT',
-      context: { ...planFixture().context, dir: -1, trend: 'DOWN', structure: 'LH-LL' },
-      trigger: { ...planFixture().trigger, macdHist: -0.4 },
-      plan: { entry: 100, stopLoss: 100.8, t1: 99.2, t2: 98.4, netRR: { t1: 0.8, t2: 1.7 } },
-    });
-    const f = fuseDualTf({ symbol: 'ETH', market: 'CRYPTO', boardSig, plan: p, snap: bearSnap, modeId: 'INTRADAY' });
-    expect(f.boardSideConflict).toBe(true);
-    expect(f.directionVerified).toBe(false);
-    expect(f.autoEligible).toBe(false);
-    expect(f.autoBlockers.some(b => b.includes('board ensemble side LONG'))).toBe(true);
+    // v21.53.4: ultra-fast lane default ON hai — clean 5m setup board-oppose
+    // par bhi fire kar sakta hai. Contract test purani lane ke saath.
+    const prev = process.env.MTF_DUAL_ULTRA5M;
+    process.env.MTF_DUAL_ULTRA5M = 'false';
+    try {
+      const bearSnap = { ...snap, consensus: 'BEARISH', htfBias: 'BEARISH', ltfTrigger: 'BEARISH' };
+      const p = planFixture({
+        side: 'SHORT', dir: -1, bias: 'SHORT',
+        context: { ...planFixture().context, dir: -1, trend: 'DOWN', structure: 'LH-LL' },
+        trigger: { ...planFixture().trigger, macdHist: -0.4 },
+        plan: { entry: 100, stopLoss: 100.8, t1: 99.2, t2: 98.4, netRR: { t1: 0.8, t2: 1.7 } },
+      });
+      const f = fuseDualTf({ symbol: 'ETH', market: 'CRYPTO', boardSig, plan: p, snap: bearSnap, modeId: 'INTRADAY' });
+      expect(f.boardSideConflict).toBe(true);
+      expect(f.directionVerified).toBe(false);
+      expect(f.autoEligible).toBe(false);
+      expect(f.autoBlockers.some(b => b.includes('board ensemble side LONG'))).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.MTF_DUAL_ULTRA5M;
+      else process.env.MTF_DUAL_ULTRA5M = prev;
+    }
   });
 
   it('TF-fit MISMATCH caps at 70 and blocks the row', () => {
@@ -325,11 +344,12 @@ describe('mtfProEntryGate - manual PAPER/LIVE parity with auto quality gates', (
   });
 });
 describe('v21.16.0 — cost/noise-stop gates (live-test regression)', () => {
-  it('cost >= 0.5R row is never auto-eligible (INJ micro-range class)', () => {
+  it('cost >= 0.35R row is never auto-eligible (INJ micro-range class)', () => {
     const p = planFixture({ costs: { costR: 10.06, roundTripPct: 0.1 }, plan: { entry: 765.74, stopLoss: 765.8, t1: 765.68, t2: 765.62, netRR: { t1: -4, t2: -8 }, stopPct: 0.008 } });
     const f = fuseDualTf({ symbol: 'INJ', market: 'CRYPTO', boardSig, plan: p, snap, modeId: 'INTRADAY' });
     expect(f.autoEligible).toBe(false);
-    expect(f.autoBlockers.some(b => b.includes('0.5R'))).toBe(true);
+    // v21.53.2: cost gate 0.5R → 0.35R (paper history: 25.7% gross profit fees me gaya)
+    expect(f.autoBlockers.some(b => b.includes('0.35R'))).toBe(true);
     expect(f.autoBlockers.some(b => b.includes('stop') || b.includes('noise'))).toBe(true);
     expect(f.autoBlockers.some(b => b.includes('net RR'))).toBe(true);
   });

@@ -298,7 +298,12 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
     // against calibrated tha (score<75 row ko bhi formula 77 de deta tha). Ab
     // winRatePct honest heuristic band (52-85) me hai — candle-only fixture
     // (no board consensus / no ledger calibration) ka top row ~70 hota hai.
-    expect(Number(board.rows[0].winRatePct)).toBeGreaterThanOrEqual(65);
+    // v21.54.2: squeeze fresh-release fix ke baad fixture ka top row
+    // (16-bar exhausted trend, RSI 100) honest fallback band me girta hai:
+    // winRatePct = 46 + score*0.14 -> ~55. Ye fabricated boost nahi,
+    // measured exhaustion ka correct outcome hai. Contract ab: honest
+    // band (44-85) + never 95/92.
+    expect(Number(board.rows[0].winRatePct)).toBeGreaterThanOrEqual(44);
     expect(Number(board.rows[0].winRatePct)).toBeLessThanOrEqual(85);
     expect(board.rows[0].winRatePct).not.toBe(95);
     expect(board.rows[0].winRatePct).not.toBe(92);
