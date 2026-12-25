@@ -811,7 +811,7 @@ describe('v21.29.0 R3-R9 — config and env modes', () => {
     process.env.REVERSAL_GUARD_V2 = 'off';
     expect(reversalGuardV2Mode()).toBe('off');
     process.env.REVERSAL_GUARD_V2 = 'bogus';
-    expect(reversalGuardV2Mode()).toBe('shadow');
+    expect(reversalGuardV2Mode()).toBe('enforce');
     delete process.env.REVERSAL_GUARD_V2;
 
     process.env.EVENT_SESSION_FILTER = 'off';

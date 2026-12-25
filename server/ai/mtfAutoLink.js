@@ -525,9 +525,13 @@ export const MTF_AUTO_DEFAULTS = {
   riskCapsAcknowledged: false,
   riskCapsAckPhrase: null,
   riskCapsAckAt: null,
-  // v21.29.0 [R3–R9] — ALL new behaviour defaults to observe-only. Enforce is
-  // an explicit operator decision after the R11 shadow gates are reviewed.
-  //   REVERSAL_GUARD_V2=shadow   tiered closed-bar reversal exit
+  // v21.29.0 [R3–R9] — new behaviour defaults to observe-only, EXCEPT
+  // REVERSAL_GUARD_V2 which is ENFORCE since the 2026-12-25 paper audit:
+  // 86 closed trades showed 2/33 CoinDCX trades ever trailed while every
+  // pakka reversal still waited for the far initial SL. RV2 tier>=3 needs
+  // 3 independent closed-bar/structure/board classes (see tradeGuards.js) so
+  // a routine pullback never cuts — it only ever tightens/exits EARLIER.
+  //   REVERSAL_GUARD_V2=enforce tiered closed-bar reversal exit
   //   EVENT_SESSION_FILTER=shadow macro-event blackout + session micro-windows
   //   REGIME_FILTER=shadow       no counter-regime / chop entries
   //   PERP_VETO=shadow           funding / long-short / basis extremes
@@ -535,7 +539,7 @@ export const MTF_AUTO_DEFAULTS = {
   //   SCORE_CALIBRATION=off      per-bucket settled win-rate gate
   //   RUNNER_AFTER_TP2=off       keep a runner after TP2 (paper first)
   //   STALL_EXIT=off             no-progress time stop
-  reversalGuardV2: 'shadow',
+  reversalGuardV2: 'enforce',
   eventSessionFilter: 'shadow',
   eventSessionFilterSessions: true,
   regimeFilter: 'shadow',
@@ -1010,7 +1014,7 @@ function _sanitizeCfg(cfg) {
     : cfg.leanEntryLane === true;
   // v21.29.0 [R3–R9] mode allowlist. Unknown/legacy values never silently
   // become enforce — each falls back to its documented default.
-  out.reversalGuardV2 = normalizeGuardMode(cfg.reversalGuardV2, 'shadow');
+  out.reversalGuardV2 = normalizeGuardMode(cfg.reversalGuardV2, 'enforce');
   out.eventSessionFilter = normalizeGuardMode(cfg.eventSessionFilter, 'shadow');
   out.regimeFilter = normalizeGuardMode(cfg.regimeFilter, 'shadow');
   out.perpVeto = normalizeGuardMode(cfg.perpVeto, 'shadow');
@@ -1987,7 +1991,7 @@ function _guardMode(key, envName, fallback) {
   if (env != null && String(env).trim() !== '') return normalizeGuardMode(env, fallback);
   return normalizeGuardMode(loadMtfAutoConfig()?.[key], fallback);
 }
-export function reversalGuardV2Mode() { return _guardMode('reversalGuardV2', 'REVERSAL_GUARD_V2', 'shadow'); }
+export function reversalGuardV2Mode() { return _guardMode('reversalGuardV2', 'REVERSAL_GUARD_V2', 'enforce'); }
 export function eventSessionFilterMode() { return _guardMode('eventSessionFilter', 'EVENT_SESSION_FILTER', 'shadow'); }
 export function regimeFilterMode() { return _guardMode('regimeFilter', 'REGIME_FILTER', 'shadow'); }
 export function perpVetoMode() { return _guardMode('perpVeto', 'PERP_VETO', 'shadow'); }

@@ -3838,3 +3838,40 @@ try {
 } catch (e) {
   console.error('[multi-bot] Failed to register routes:', e?.message || e);
 }
+
+// ============================================================
+// F&O FORWARD PAPER TRACKER (NIFTY 15m Donchian 20, A vs B)
+// ------------------------------------------------------------
+// Paper-only: forks scripts/fno-forward-donchian20.mjs once a
+// day after the 15:30 IST close (16:30 IST target, 5-min
+// interval check). No orders, no broker writes. Idempotent
+// checkpoint-merge — a re-run never double-counts. Verdict at
+// >=30 forward trades per variant.
+// ============================================================
+try {
+  let _fwdLastRunDay = null;
+  const _fwdTick = () => {
+    try {
+      const ist = new Date(Date.now() + 19800000);
+      const dayKey = ist.toISOString().slice(0, 10);
+      const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+      if (mins < 990 || _fwdLastRunDay === dayKey) return; // before 16:30 IST or already ran today
+      _fwdLastRunDay = dayKey;
+      const child = fork(path.join(__dirname, '..', 'scripts', 'fno-forward-donchian20.mjs'), [], {
+        stdio: 'inherit', detached: false,
+      });
+      child.on('error', (e) => console.warn('[fno-forward] tracker fork error:', e?.message || e));
+      child.on('exit', (code) => {
+        if (code) console.warn(`[fno-forward] tracker exited ${code}`);
+        else console.log('[fno-forward] NIFTY 15m Donchian20 paper tracker updated');
+      });
+    } catch (e) {
+      console.warn('[fno-forward] scheduler tick failed:', e?.message || e);
+    }
+  };
+  _fwdTick();
+  setInterval(_fwdTick, 5 * 60_000).unref?.();
+  console.log('[fno-forward] NIFTY 15m Donchian20 A/B paper tracker armed (daily 16:30 IST)');
+} catch (e) {
+  console.warn('[fno-forward] scheduler arm failed (non-fatal):', e?.message || e);
+}

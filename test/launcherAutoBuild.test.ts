@@ -415,7 +415,7 @@ describe('v20.8.3 frontend stale-build visibility', () => {
     const m = VERSION_TS.match(/APP_VERSION = '([^']+)'/);
     expect(m).toBeTruthy();
     expect(m![1]).toBe(PKG.version);
-    expect(PKG.version).toBe('21.51.0'); // package.json === src/version.ts parity
+    expect(PKG.version).toBe('21.54.0'); // package.json === src/version.ts parity
   });
 
   it('Watchdog bat: v21.46.1 stamps + auto-build line + NO stale version stamps', () => {

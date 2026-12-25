@@ -99,6 +99,7 @@ const MARKET_ALIASES = {
   crypto: 'CRYPTO',
   btc: 'CRYPTO',
   india: 'INDIA',
+  nse: 'INDIA', // NSE equity desk (fno/fnoboard stay separate commands)
   stocks: 'INDIA',
   metals: 'METALS',
   metal: 'METALS',

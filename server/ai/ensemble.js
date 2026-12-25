@@ -727,6 +727,7 @@ export function buildSignal({ symbol, market, ctx, votes, consensus, plan, aiNot
     //               from the mean + one-way candle run — the "signals
     //               direction galat" chase fix; see entryTiming.js)
     ...(consensus.signalAge ? { signalAge: consensus.signalAge } : {}),
+    ...(consensus.cryptoLabGate ? { cryptoLabGate: consensus.cryptoLabGate } : {}),
     ...(consensus.obOs ? { obOs: consensus.obOs } : {}),
     ...(consensus.freshFlip ? { freshFlip: consensus.freshFlip } : {}),
     ...(consensus.chasing ? { chasing: consensus.chasing } : {}),

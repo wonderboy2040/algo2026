@@ -140,6 +140,10 @@ import { getPremiumBacktest, getPreSessionRegime } from './premiumUpgrades.js';
 import {
   runFnoBacktest, runFnoBacktestDaily, loadFnoBacktestState, scheduleFnoBacktestDaily,
 } from './fnoBacktest.js';
+import { runCryptoBacktest, runAllCryptoLab, CRYPTO_LAB_SYMBOLS } from './cryptoBacktest.js';
+import { fetchNseMcpDaily, fetchNseMcpLiveIndex, nseMcpProbe, nseMcpHealth } from './nseMcp.js';
+import { subscribeCryptoLabLive, releaseCryptoLabLive, getCryptoLabLiveFrame, getCryptoLabLiveStatus } from './cryptoLabLive.js';
+import { loadJSON } from '../lib/store.js';
 import { saveJSON } from '../lib/store.js';
 import {
   nseFnoStatus,
@@ -2817,6 +2821,90 @@ export function registerAITradingRoutes(app, deps) {
     try {
       res.json(await runFnoBacktestDaily({ force: true }));
     } catch (e) { jsonError(res, 500, 'fno backtest daily failed', e); }
+  });
+
+  // ---------------- NSE MCP (official, keyless) ----------------
+  // Health of both public MCP servers.
+  app.get('/api/ai/nse-mcp/health', async (_req, res) => {
+    try { res.json({ ...(await nseMcpProbe()), ...nseMcpHealth() }); } catch (e) { jsonError(res, 500, 'nse mcp health failed', e); }
+  });
+  // Live index quote (cmmkt) — NIFTY 50 by default.
+  app.get('/api/ai/nse-mcp/live-index', async (req, res) => {
+    try {
+      const out = await fetchNseMcpLiveIndex(String(req.query.index || 'NIFTY 50'));
+      if (!out) return jsonError(res, 502, 'nse mcp live index unavailable');
+      res.json(out);
+    } catch (e) { jsonError(res, 500, 'nse mcp live index failed', e); }
+  });
+  // Daily history coverage probe (Bhavcopy) — returns only the
+  // window summary, never the full bars (the run fetches them).
+  app.get('/api/ai/nse-mcp/daily-coverage', async (req, res) => {
+    try {
+      const bars = await fetchNseMcpDaily(String(req.query.symbol || 'NIFTY').toUpperCase());
+      if (!bars) return jsonError(res, 404, 'no MCP daily history for symbol (BSE indices have no Bhavcopy coverage)');
+      res.json({
+        symbol: req.query.symbol || 'NIFTY', source: 'nse-mcp-bhavcopy',
+        bars: bars.length,
+        from: new Date(bars[0].time).toISOString().slice(0, 10),
+        to: new Date(bars.at(-1).time).toISOString().slice(0, 10),
+        years: Math.round((bars.at(-1).time - bars[0].time) / (365.25 * 86_400_000) * 100) / 100,
+      });
+    } catch (e) { jsonError(res, 500, 'nse mcp daily coverage failed', e); }
+  });
+
+  // ---------------- Crypto Lab: BTC / ETH / XAU / XAG backtest ----------------
+  // Latest persisted run — read-only, no recompute.
+  app.get('/api/ai/crypto-lab', (_req, res) => {
+    const latest = loadJSON('crypto-lab-latest.json', null);
+    if (!latest) {
+      return res.json({ ok: false, reason: 'no run yet — POST /api/ai/crypto-lab/run-all or GET /api/ai/crypto-lab/run?symbol=BTC', generatedAt: null, runs: [] });
+    }
+    res.json({ ...latest, ok: true });
+  });
+  // On-demand single-symbol run (data fetch only, never trades).
+  app.get('/api/ai/crypto-lab/run', async (req, res) => {
+    try {
+      const symbol = String(req.query.symbol || 'BTC').toUpperCase();
+      if (!CRYPTO_LAB_SYMBOLS.includes(symbol)) return jsonError(res, 400, `symbol must be one of ${CRYPTO_LAB_SYMBOLS.join('/')}`);
+      const out = await runCryptoBacktest({ symbol });
+      if (out.ok) {
+        const prev = loadJSON('crypto-lab-latest.json', null);
+        const runs = (prev?.runs || []).filter((r) => r.symbol !== symbol);
+        runs.push(out);
+        saveJSON('crypto-lab-latest.json', { generatedAt: new Date().toISOString(), runs });
+      }
+      res.json(out);
+    } catch (e) { jsonError(res, 500, 'crypto lab run failed', e); }
+  });
+  // All four symbols (~3–4 min). Persisted by runAllCryptoLab.
+  app.post('/api/ai/crypto-lab/run-all', async (_req, res) => {
+    try {
+      const runs = await runAllCryptoLab();
+      res.json({ generatedAt: new Date().toISOString(), runs });
+    } catch (e) { jsonError(res, 500, 'crypto lab run-all failed', e); }
+  });
+  // ---------------- Crypto Lab LIVE (CoinDCX futures WS) ----------------
+  // Demand-driven WS subscription for BTC/ETH (metals = REST-only,
+  // honest — no futures book row on CoinDCX WS).
+  app.post('/api/ai/crypto-lab/live/subscribe', (_req, res) => {
+    try {
+      res.json(subscribeCryptoLabLive(['BTC', 'ETH']));
+    } catch (e) { jsonError(res, 500, 'crypto lab subscribe failed', e); }
+  });
+  app.post('/api/ai/crypto-lab/live/unsubscribe', (_req, res) => {
+    try {
+      releaseCryptoLabLive();
+      res.json({ ok: true });
+    } catch (e) { jsonError(res, 500, 'crypto lab unsubscribe failed', e); }
+  });
+  // REST anchor + WS forming-bar overlay for one symbol/TF.
+  app.get('/api/ai/crypto-lab/live', async (req, res) => {
+    try {
+      res.json(await getCryptoLabLiveFrame(String(req.query.symbol || 'BTC').toUpperCase(), String(req.query.tf || '15m')));
+    } catch (e) { jsonError(res, 500, 'crypto lab live frame failed', e); }
+  });
+  app.get('/api/ai/crypto-lab/live/status', (_req, res) => {
+    try { res.json(getCryptoLabLiveStatus()); } catch (e) { jsonError(res, 500, 'crypto lab live status failed', e); }
   });
   // ---------------- Premium Candle Desk (Angel One premium candles) ----------------
   app.get('/api/ai/premium/board', async (req, res) => {

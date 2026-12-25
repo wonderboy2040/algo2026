@@ -11,7 +11,7 @@
 //   Donchian 20, Keltner break, NR7+ORB, Gap & Go,
 //   RSI2 dip, VWAP pullback, PDL sweep, RSI pullback.
 // ============================================================
-import { atr, emaSeries, rsi } from '../indicators.js';
+import { atr } from '../indicators.js';
 import { sessionFeatures, donchianChannel, keltnerBands, crossUpLevel, crossDownLevel } from '../sessionLevels.js';
 import { vote, round2, rrLevels } from './common.js';
 
@@ -27,9 +27,11 @@ function crossDownArr(arr, level) {
   return crossDownLevel(prevIdx(arr), lastIdx(arr), level);
 }
 
-function orbVoter(candles, { name, id, windowKey, weight }) {
+function orbVoter(candles, { name, id, windowKey, weight }, Fpre = null) {
   if (!need(candles, 20)) return null;
-  const F = sessionFeatures(candles);
+  // Fpre: precomputed sessionFeatures prefix (backtest hot path) —
+  // otherwise recompute for the whole prefix, as the live board does.
+  const F = Fpre || sessionFeatures(candles);
   const hi = lastIdx(F[windowKey + 'h']), lo = lastIdx(F[windowKey + 'l']);
   if (hi == null || lo == null) return vote({ id, name, family: 'breakout', dir: 0, strength: 0, reasons: [`${name} forming — window not closed`] });
   const close = lastIdx(candles.map((c) => c.close));
@@ -45,16 +47,16 @@ function orbVoter(candles, { name, id, windowKey, weight }) {
     meta: { hi: round2(hi), lo: round2(lo), mid: round2(mid) },
   });
 }
-export function orb15Strategy(candles) {
-  return orbVoter(candles, { id: 'monetery_orb15', name: 'ORB 15m', windowKey: 'or15', weight: 0.72 });
+export function orb15Strategy(candles, Fpre = null) {
+  return orbVoter(candles, { id: 'monetery_orb15', name: 'ORB 15m', windowKey: 'or15', weight: 0.72 }, Fpre);
 }
-export function orb30Strategy(candles) {
-  return orbVoter(candles, { id: 'monetery_orb30', name: 'ORB 30m', windowKey: 'or30', weight: 0.68 });
+export function orb30Strategy(candles, Fpre = null) {
+  return orbVoter(candles, { id: 'monetery_orb30', name: 'ORB 30m', windowKey: 'or30', weight: 0.68 }, Fpre);
 }
 
-export function pdhBreakStrategy(candles) {
+export function pdhBreakStrategy(candles, Fpre = null) {
   if (!need(candles, 20)) return null;
-  const F = sessionFeatures(candles);
+  const F = Fpre || sessionFeatures(candles);
   const pdh = lastIdx(F.pdh), pdl = lastIdx(F.pdl);
   const closes = candles.map((c) => c.close);
   const dir = pdh != null && crossUpArr(closes, pdh) ? 1 : pdl != null && crossDownArr(closes, pdl) ? -1 : 0;
@@ -70,9 +72,9 @@ export function pdhBreakStrategy(candles) {
   });
 }
 
-export function cprBreakStrategy(candles) {
+export function cprBreakStrategy(candles, Fpre = null) {
   if (!need(candles, 20)) return null;
-  const F = sessionFeatures(candles);
+  const F = Fpre || sessionFeatures(candles);
   const top = lastIdx(F.cprTop), bot = lastIdx(F.cprBot);
   const closes = candles.map((c) => c.close);
   const close = lastIdx(closes);
@@ -91,9 +93,9 @@ export function cprBreakStrategy(candles) {
   });
 }
 
-export function pivotR1Strategy(candles) {
+export function pivotR1Strategy(candles, Fpre = null) {
   if (!need(candles, 20)) return null;
-  const F = sessionFeatures(candles);
+  const F = Fpre || sessionFeatures(candles);
   const r1 = lastIdx(F.r1), s1 = lastIdx(F.s1);
   const closes = candles.map((c) => c.close);
   const dir = r1 != null && crossUpArr(closes, r1) ? 1 : s1 != null && crossDownArr(closes, s1) ? -1 : 0;
@@ -142,11 +144,11 @@ export function keltnerStrategy(candles) {
   });
 }
 
-export function nr7OrbStrategy(candles) {
+export function nr7OrbStrategy(candles, Fpre = null) {
   if (!need(candles, 20)) return null;
-  const F = sessionFeatures(candles);
+  const F = Fpre || sessionFeatures(candles);
   const nr7 = lastIdx(F.nr7);
-  const orb = orb15Strategy(candles);
+  const orb = orb15Strategy(candles, F);
   if (!orb || orb.dir === 0) return vote({ id: 'monetery_nr7_orb', name: 'NR7 + ORB', family: 'breakout', dir: 0, strength: 0, reasons: [nr7 ? 'NR7 day — waiting for ORB break' : 'No NR7 / ORB break'] });
   if (!nr7) return vote({ id: 'monetery_nr7_orb', name: 'NR7 + ORB', family: 'breakout', dir: 0, strength: 0, reasons: ['ORB break but no NR7 compression yesterday'] });
   return vote({
@@ -157,9 +159,9 @@ export function nr7OrbStrategy(candles) {
   });
 }
 
-export function gapAndGoStrategy(candles) {
+export function gapAndGoStrategy(candles, Fpre = null) {
   if (!need(candles, 12)) return null;
-  const F = sessionFeatures(candles);
+  const F = Fpre || sessionFeatures(candles);
   const gap = lastIdx(F.gapPct);
   const closes = candles.map((c) => c.close);
   // first bar of the day must be green, gap > 0.4%, close through first-bar high
@@ -180,29 +182,32 @@ export function gapAndGoStrategy(candles) {
   });
 }
 
-export function rsi2DipStrategy(candles) {
+export function rsi2DipStrategy(candles, Fpre = null) {
   if (!need(candles, 30)) return null;
-  const closes = candles.map((c) => c.close);
-  const e50 = emaSeries(closes, 50).at(-1);
+  // No EMA trend filter: an RSI2 washout (<10) sits ~150pts BELOW
+  // EMA20 by definition (measured: 0/12 washouts above EMA20 on
+  // NIFTY 5m/15m). Requiring close>EMA made the signal
+  // mathematically impossible — mean-reversion entries fire on
+  // washout + green confirmation bar only.
   // Previous bar's Wilder RSI(2) from the shared feature pack (no look-ahead)
-  const F = sessionFeatures(candles);
+  const F = Fpre || sessionFeatures(candles);
   const prevRsi2 = F.rsi2.at(-2) ?? null;
   const last = candles.at(-1);
-  const dir = prevRsi2 != null && prevRsi2 < 10 && last.close > last.open && e50 != null && last.close > e50 ? 1 : 0;
+  const dir = prevRsi2 != null && prevRsi2 < 10 && last.close > last.open ? 1 : 0;
   const a = atr(candles, 14);
   return vote({
     id: 'monetery_rsi2_dip', name: 'RSI2 Dip', family: 'meanReversion', dir,
     strength: dir === 1 ? 0.58 : 0,
-    reasons: [dir === 1 ? `RSI2 washout ${round2(prevRsi2)} < 10, turning up above EMA50` : `RSI2 ${round2(prevRsi2)} — no dip-buy`],
+    reasons: [dir === 1 ? `RSI2 washout ${round2(prevRsi2)} < 10, turning up` : `RSI2 ${round2(prevRsi2)} — no dip-buy`],
     levels: dir === 1 && a ? rrLevels({ dir: 1, entry: last.close, stop: last.close - 1.5 * a }) : null,
-    meta: { rsi2Prev: round2(prevRsi2), ema50: round2(e50) },
+    meta: { rsi2Prev: round2(prevRsi2) },
   });
 }
 
-export function vwapPullbackStrategy(candles) {
+export function vwapPullbackStrategy(candles, Fpre = null) {
   if (!need(candles, 20)) return null;
   // session VWAP on the IST trading day (volume-weighted; equal-weight fallback)
-  const F = sessionFeatures(candles);
+  const F = Fpre || sessionFeatures(candles);
   const lastDay = lastIdx(F.day);
   const sess = candles.filter((_, i) => F.day[i] === lastDay);
   let pv = 0, vol = 0;
@@ -224,9 +229,9 @@ export function vwapPullbackStrategy(candles) {
   });
 }
 
-export function pdlSweepStrategy(candles) {
+export function pdlSweepStrategy(candles, Fpre = null) {
   if (!need(candles, 20)) return null;
-  const F = sessionFeatures(candles);
+  const F = Fpre || sessionFeatures(candles);
   const pdl = lastIdx(F.pdl), pdh = lastIdx(F.pdh);
   const last = candles.at(-1);
   const dir = pdl != null && last.low < pdl && last.close > pdl ? 1 : pdh != null && last.high > pdh && last.close < pdh ? -1 : 0;
@@ -240,14 +245,38 @@ export function pdlSweepStrategy(candles) {
   });
 }
 
-export function rsiPullbackStrategy(candles) {
+// O(n) Wilder RSI(14) prefix series — same recurrence as `rsi()` (final
+// bar of each prefix), computed once instead of O(n) rsi() calls per
+// bar (which was O(n^2) per voter call → O(n^3) in the backtest).
+export function rsiSeries14(closes) {
+  const period = 14;
+  const out = new Array(closes.length).fill(null);
+  if (closes.length < period + 1) return out;
+  let gain = 0, loss = 0;
+  for (let i = 1; i <= period; i++) {
+    const d = closes[i] - closes[i - 1];
+    if (d >= 0) gain += d; else loss -= d;
+  }
+  let ag = gain / period, al = loss / period;
+  out[period] = al === 0 ? (ag === 0 ? 50 : 100) : 100 - 100 / (1 + ag / al);
+  for (let i = period + 1; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1];
+    ag = (ag * (period - 1) + Math.max(0, d)) / period;
+    al = (al * (period - 1) + Math.max(0, -d)) / period;
+    out[i] = al === 0 ? (ag === 0 ? 50 : 100) : 100 - 100 / (1 + ag / al);
+  }
+  return out;
+}
+
+export function rsiPullbackStrategy(candles, rsiArrPre = null) {
   if (!need(candles, 30)) return null;
   const closes = candles.map((c) => c.close);
-  const r = rsi(closes, 14);
+  // O(1) when the caller precomputed the prefix series (backtest);
+  // O(n) fallback recomputes the full series once, never per-bar.
+  const rsiArr = rsiArrPre || rsiSeries14(closes);
+  const r = rsiArr.at(-1) ?? null;
   if (r == null) return vote({ id: 'monetery_rsi_pullback', name: 'RSI Pullback', family: 'meanReversion', dir: 0, strength: 0, reasons: ['RSI unavailable'] });
   // previous 6-bar RSI min < 40 and current RSI crossing 50 up
-  const rsiArr = [];
-  for (let i = 0; i < closes.length; i++) rsiArr.push(rsi(closes.slice(0, i + 1), 14));
   const prevMin = Math.min(...rsiArr.slice(-7, -1).filter((v) => v != null));
   const prevRsi = rsiArr.at(-2) ?? null;
   const dir = prevRsi != null && prevRsi <= 50 && r > 50 && prevMin < 40 ? 1 : 0;
@@ -267,19 +296,28 @@ export function flagStrategy(candles) {
   const closes = candles.map((c) => c.close);
   const highs = candles.map((c) => c.high), lows = candles.map((c) => c.low);
   const a = atr(candles, 14);
-  if (!(a > 0)) return vote({ id: 'monetery_flag', name: 'Bull Flag', family: 'breakout', dir: 0, strength: 0, reasons: ['ATR unavailable'] });
-  const poleTop = closes.at(-6), poleBot = closes.at(-11);
+  if (!(a > 0)) return vote({ id: 'monetery_flag', name: 'Flag', family: 'breakout', dir: 0, strength: 0, reasons: ['ATR unavailable'] });
+  const poleTop = closes.at(-4), poleBot = closes.at(-8);
   if (poleTop == null || poleBot == null) return null;
   const pole = poleTop - poleBot;
-  const flagHigh = Math.max(...highs.slice(-5, -1));
-  const flagLow = Math.min(...lows.slice(-5, -1));
-  const ok = pole > 2 * a && (flagHigh - flagLow) < 0.8 * a && flagLow > poleBot + 0.5 * pole;
-  const dir = ok && closes.at(-1) > flagHigh ? 1 : 0;
+  // Flag = last 3 bars before the break bar. The old 5-bar window
+  // required range < 0.8×ATR over 5 bars — on index data a 5-bar
+  // range is ~1.4×ATR (measured), so the condition was
+  // mathematically unreachable (0 signals in 30 days).
+  const flagHigh = Math.max(...highs.slice(-3, -1));
+  const flagLow = Math.min(...lows.slice(-3, -1));
+  // Symmetric: bull flag (rising pole, tight flag above base) and
+  // bear flag (falling pole, tight flag below base). Long-only was
+  // 0-signal on 5d of NIFTY 1m (no 2×ATR pole in 5 days); bear
+  // flags fire on down-poles too — both need break of flag edge.
+  const upOk = pole > 1.5 * a && (flagHigh - flagLow) < 0.9 * a && flagLow > poleBot + 0.5 * pole;
+  const dnOk = pole < -1.5 * a && (flagHigh - flagLow) < 0.9 * a && flagHigh < poleTop - 0.5 * Math.abs(pole);
+  const dir = upOk && closes.at(-1) > flagHigh ? 1 : dnOk && closes.at(-1) < flagLow ? -1 : 0;
   return vote({
-    id: 'monetery_flag', name: 'Bull Flag', family: 'breakout', dir,
-    strength: dir === 1 ? 0.6 : 0,
-    reasons: [dir === 1 ? `Pole ${(pole / a).toFixed(1)}×ATR + tight flag break` : ok ? 'Flag formed — waiting for break' : 'No pole + tight flag'],
-    levels: dir === 1 ? rrLevels({ dir: 1, entry: closes.at(-1), stop: flagLow - 0.1 * a }) : null,
+    id: 'monetery_flag', name: 'Flag', family: 'breakout', dir,
+    strength: dir !== 0 ? 0.6 : 0,
+    reasons: [dir === 1 ? `Bull flag pole ${(pole / a).toFixed(1)}×ATR + tight flag break` : dir === -1 ? `Bear flag pole ${(-pole / a).toFixed(1)}×ATR + tight flag break` : (upOk || dnOk) ? 'Flag formed — waiting for break' : 'No pole + tight flag'],
+    levels: dir === 1 ? rrLevels({ dir: 1, entry: closes.at(-1), stop: flagLow - 0.1 * a }) : dir === -1 ? rrLevels({ dir: -1, entry: closes.at(-1), stop: flagHigh + 0.1 * a }) : null,
     meta: { poleAtr: round2(pole / a), flagHigh: round2(flagHigh), flagLow: round2(flagLow) },
   });
 }

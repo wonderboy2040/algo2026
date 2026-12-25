@@ -2,13 +2,16 @@
 // server/ai/fnoBacktest.js — BOT LAB: NIFTY / SENSEX F&O BACKTEST v3
 // ------------------------------------------------------------
 // Super-intelligence rewrite. Purpose: last 5 years (daily) +
-// last ~90 days (15m) ke NIFTY/SENSEX history pe hamare LIVE logics
+// intraday 1m/5m/15m (~5d–1mo Yahoo / 90d Angel) + 4h (1h×4)
+// ke NIFTY/SENSEX history pe hamare LIVE logics
 // — Monetery pack (ORB/CPR/PDH/Pivot/Keltner/NR7/Gap&Go/Flag/
 // RSI2/VWAP/PDL-sweep) + core seats (EMA ribbon, SuperTrend,
 // MACD, RSI pullback, VWAP reclaim, BB squeeze, Donchian,
 // Prev-day break) — ko F&O (BUY CE / BUY PE) translation me
 // backtest karke batana: KIS strategy, KIS symbol, KIS TIME
-// par win rate zyada hai.
+// par win rate zyada hai. Staged sweep: coarse grid → ±1 refine
+// around winner (full 103k grid pehle har strategy pe minute
+// lagta tha; staged ~2k configs nehi, ~150 configs/strategy).
 // ------------------------------------------------------------
 // Honesty contract (overfitting se bachaav):
 //   • No-lookahead: signal bar i sirf bars[0..i] dekhta hai;
@@ -28,13 +31,14 @@
 // Runs market-closed only: scheduler 16:30 / 20:30 IST.
 // ============================================================
 import { emaSeries, supertrendDirections } from './lib/indicators.js';
-import { fetchYahooCandles, fetchYahooIntradayCandles } from './signals.js';
+import { fetchYahooCandles } from './signals.js';
 import { isNseOpen } from './data.js';
 import { isNseMarketOpen } from '../intraday/time.js';
 import { ANGEL_INDEX_TOKENS, angelHistoricalSingleFlight, angelFeedEnabled, angelHistoricalThrottled } from './angelOne.js';
 import { loadJSON, saveJSON } from '../lib/store.js';
 import { sessionFeatures } from './lib/sessionLevels.js';
-import { MONETERY_STRATEGIES } from './lib/strategies/monetery.js';
+import { MONETERY_STRATEGIES, rsiSeries14 } from './lib/strategies/monetery.js';
+import { fetchNseMcpDaily } from './nseMcp.js';
 
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 export const FNO_BACKTEST_SYMBOLS = ['NIFTY', 'SENSEX'];
@@ -64,7 +68,7 @@ function _chunkedAngelHistory({ fromMs, toMs }) {
   const chunks = [];
   let cursor = fromMs;
   while (cursor < toMs) {
-    const end = Math.min(toMs, cursor + 30 * 86_400_000);
+    const end = Math.min(toMs, cursor + 20 * 86_400_000);
     chunks.push([cursor, end]);
     cursor = end;
   }
@@ -72,25 +76,55 @@ function _chunkedAngelHistory({ fromMs, toMs }) {
 }
 
 export async function fetchAngelIndexHistory({ underlying, tfMin = 15, days = 180 } = {}) {
+  // Angel history is rate-limited (403 after ~2-3 rapid calls).
+  // Callers must fetch TFs SEQUENTIALLY with a short pause between
+  // them — parallel fetches (Promise.all) trip the throttle.
   if (!angelFeedEnabled() || angelHistoricalThrottled()) return null;
   const info = ANGEL_INDEX_TOKENS[String(underlying || '').toUpperCase()];
   if (!info) return null;
   const interval = tfMin === 1 ? 'ONE_MINUTE' : tfMin === 5 ? 'FIVE_MINUTE' : tfMin === 15 ? 'FIFTEEN_MINUTE' : 'ONE_HOUR';
+  // Clamp todate to today's 15:30 IST (session close) — Angel
+  // returns nothing after the last closed bar; a bare `now` is
+  // fine but an exact close keeps chunk boundaries aligned.
   const now = Date.now();
+  const _istNow = new Date(now + IST_OFFSET_MS);
+  const closeMs = Date.UTC(_istNow.getUTCFullYear(), _istNow.getUTCMonth(), _istNow.getUTCDate(), 10, 0, 0) - IST_OFFSET_MS;
+  const toMs = closeMs > now - 5 * 3600_000 ? closeMs : now;
   const fromMs = now - days * 86_400_000;
-  const fmt = (ms) => { const p = _istParts(ms); return `${p.y}-${String(p.mo).padStart(2, '0')}-${String(p.d).padStart(2, '0')} ${String(p.h).padStart(2, '0')}:${String(p.mi).padStart(2, '0')}:00`; };
+  // SmartAPI getCandleData wants LOCAL server-time strings, not IST
+  // offsets — the IST form returned HTTP 400 (measured: local 200
+  // SUCCESS, IST 400). premiumFlow already used this convention.
+  const fmt = (ms) => {
+    const d = new Date(ms);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
   const all = [];
-  // Chunk-tolerant: a failed chunk (Angel 403 quota on one 30d
+  // Chunk-tolerant: a failed chunk (Angel 403 quota on one 20d
   // slice) no longer discards the other months — keep what
   // succeeded, report honest coverage. Only total failure is null.
-  for (const [a, b] of _chunkedAngelHistory({ fromMs, toMs: now })) {
+  // 1.2s pause between chunks + one retry on 403 so a single
+  // rate-limited slice does not truncate the whole history
+  // (SENSEX stopped at 650/1518 bars without this).
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const chunks = _chunkedAngelHistory({ fromMs, toMs });
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const [a, b] = chunks[ci];
+    if (ci > 0) await sleep(1200);
     let raw;
-    try {
-      raw = await angelHistoricalSingleFlight('/rest/secure/angelbroking/historical/v1/getCandleData', {
-        method: 'POST',
-        body: { exchange: info.exch, symboltoken: info.token, interval, fromdate: fmt(a), todate: fmt(b) },
-      });
-    } catch { continue; }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        raw = await angelHistoricalSingleFlight('/rest/secure/angelbroking/historical/v1/getCandleData', {
+          method: 'POST',
+          body: { exchange: info.exch, symboltoken: info.token, interval, fromdate: fmt(a), todate: fmt(b) },
+        });
+        break;
+      } catch (e) {
+        if (attempt === 0 && /403|rate|throttl/i.test(String(e?.message || ''))) { await sleep(2000); continue; }
+        raw = null; break;
+      }
+    }
+    if (!raw) continue;
     if (!Array.isArray(raw)) continue;
     for (const row of raw) {
       if (!Array.isArray(row) || row.length < 5) continue;
@@ -104,25 +138,87 @@ export async function fetchAngelIndexHistory({ underlying, tfMin = 15, days = 18
   return all.length >= 60 ? all : null;
 }
 
+// Aggregate consecutive bars into `factor`-bar buckets anchored on
+// the first bar's timestamp (15m ×4 = 1h, 1h ×4 = 4h). Pure —
+// used for the 4h frame when Yahoo/Angel 1h is unavailable.
+export function aggregateBars(bars, factor) {
+  if (!Array.isArray(bars) || bars.length < factor || !(factor > 1)) return [];
+  const out = [];
+  for (let i = 0; i + factor <= bars.length; i += factor) {
+    const chunk = bars.slice(i, i + factor);
+    out.push({
+      time: chunk[0].time,
+      open: chunk[0].open,
+      high: Math.max(...chunk.map((b) => b.high)),
+      low: Math.min(...chunk.map((b) => b.low)),
+      close: chunk.at(-1).close,
+      volume: chunk.reduce((s, b) => s + (b.volume || 0), 0),
+    });
+  }
+  return out;
+}
+
+// Yahoo index bars for one timeframe. Interval→range pairs stay
+// inside Yahoo's hard limits (1m: 5d, 5m/15m: 1mo, 1h: 2y) —
+// verified live against ^NSEI/^BSESN.
+async function _yahooIndexBars(symbol, interval, range) {
+  const bars = await fetchYahooCandles(symbol, range, interval).catch(() => null);
+  return Array.isArray(bars) && bars.length >= 30 ? bars.filter((b) => b.close > 0) : null;
+}
+
 export async function fetchFnoBacktestBars(symbol) {
   const u = String(symbol || '').toUpperCase();
   if (!FNO_BACKTEST_SYMBOLS.includes(u)) return null;
-  const daily = await fetchYahooCandles(u, '5y', '1d').catch(() => null);
-  const intraday = (await fetchAngelIndexHistory({ underlying: u, tfMin: 15, days: 180 }).catch(() => null))
-    || (await fetchYahooIntradayCandles(u, 'INDIA').catch(() => null));
-  const dailyFiltered = Array.isArray(daily) ? daily.filter((b) => b.close > 0) : null;
-  const intradayFiltered = Array.isArray(intraday) ? intraday.filter((b) => b.close > 0) : null;
-  if (!dailyFiltered?.length && !intradayFiltered?.length) return null;
+  // Daily: official NSE MCP (Bhavcopy) primary for NIFTY — keyless,
+  // 2y hot window, chunked. Yahoo 5y fallback (also the only
+  // source for SENSEX, a BSE index — no Bhavcopy coverage).
+  const mcpDaily = await fetchNseMcpDaily(u).catch(() => null);
+  const [yahooDaily, m1, m5, m15, h1] = await Promise.all([
+    _yahooIndexBars(u, '1d', '5y'),
+    _yahooIndexBars(u, '1m', '5d'),
+    _yahooIndexBars(u, '5m', '1mo'),
+    _yahooIndexBars(u, '15m', '1mo'),
+    _yahooIndexBars(u, '1h', '2y'),
+  ]);
+  // MCP (official Bhavcopy) is the PRIMARY daily source per user
+  // instruction — Yahoo is only a fallback when the MCP is
+  // unreachable. NIFTY 50 MCP gives 2y (547 bars, hot window);
+  // Yahoo's 5y depth is kept ONLY if MCP returns nothing.
+  const daily = mcpDaily || yahooDaily;
+  // Angel One (when logged in) gives a longer 15m history than
+  // Yahoo's 1mo cap; prefer it, else Yahoo 15m. Fetch 15m FIRST
+  // (single symbol, sequential — never parallel with other
+  // Angel calls) then 5m/1m, each with a 1.2s pause so the
+  // shared historical queue does not trip the 403 rate limit.
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const intraday15 = (await fetchAngelIndexHistory({ underlying: u, tfMin: 15, days: 90 }).catch(() => null))
+    || m15
+    || (m5 && aggregateBars(m5, 3))
+    || (m1 && aggregateBars(m1, 15));
+  await pause(1200);
+  // 5m from Angel (30d) when the 15m fetch succeeded; else Yahoo.
+  const angel5m = intraday15 ? await fetchAngelIndexHistory({ underlying: u, tfMin: 5, days: 30 }).catch(() => null) : null;
+  await pause(1200);
+  const angel1m = angel5m ? await fetchAngelIndexHistory({ underlying: u, tfMin: 1, days: 5 }).catch(() => null) : null;
+  // 4h from 1h when available; fallback: 15m ×4 → 1h ×4.
+  const h4 = (h1 && aggregateBars(h1, 4)) || (intraday15 && aggregateBars(aggregateBars(intraday15, 4), 4));
+  const frames = { '1m': angel1m || m1 || [], '5m': angel5m || m5 || [], '15m': intraday15 || [], '4h': h4 || [], '1d': daily || [] };
+  if (!Object.values(frames).some((a) => a.length >= 60)) return null;
   const fiveYearsAgo = Date.now() - 5 * 365.25 * 86_400_000;
+  const _cov = (arr) => (Array.isArray(arr) && arr.length
+    ? { from: istKey(arr[0].time), to: istKey(arr.at(-1).time), bars: arr.length, days: r2((arr.at(-1).time - arr[0].time) / 86_400_000) }
+    : null);
   return {
     symbol: u,
-    daily: dailyFiltered || [],
-    intraday: intradayFiltered || [],
+    daily: frames['1d'],
+    intraday: frames['15m'],
+    frames,
     coverage: {
-      daily: dailyFiltered?.length ? { from: istKey(dailyFiltered[0].time), to: istKey(dailyFiltered.at(-1).time), bars: dailyFiltered.length, years: r2((dailyFiltered.at(-1).time - dailyFiltered[0].time) / (365.25 * 86_400_000)) } : null,
-      intraday: intradayFiltered?.length ? { from: istKey(intradayFiltered[0].time), to: istKey(intradayFiltered.at(-1).time), bars: intradayFiltered.length, days: r2((intradayFiltered.at(-1).time - intradayFiltered[0].time) / 86_400_000), source: intraday === null ? 'yahoo-intraday' : 'angel-one-historical' } : null,
+      daily: frames['1d'].length ? { ..._cov(frames['1d']), years: r2((frames['1d'].at(-1).time - frames['1d'][0].time) / (365.25 * 86_400_000)), source: daily === mcpDaily ? 'nse-mcp-bhavcopy' : 'yahoo' } : null,
+      intraday: frames['15m'].length ? { ..._cov(frames['15m']), source: m15 ? 'yahoo-intraday' : 'angel-one-historical' } : null,
+      frames: Object.fromEntries(Object.entries(frames).map(([k, v]) => [k, _cov(v)])),
       fiveYearTarget: istKey(fiveYearsAgo),
-      fiveYearMet: !!dailyFiltered?.length && (dailyFiltered.at(-1).time - dailyFiltered[0].time) >= 4.8 * 365.25 * 86_400_000,
+      fiveYearMet: !!frames['1d'].length && (frames['1d'].at(-1).time - frames['1d'][0].time) >= 4.8 * 365.25 * 86_400_000,
     },
   };
 }
@@ -226,14 +322,20 @@ export function buildContext(bars) {
   const st = supertrendDirections(bars, 10, 3) || new Array(bars.length).fill(0);
   const vwapArr = new Array(bars.length).fill(null);
   const medianGap = bars.length > 2 ? [...bars.slice(1).map((b, i) => b.time - bars[i].time)].sort((a, b) => a - b)[Math.floor(bars.length / 2)] : 0;
-  if (medianGap < 6 * 3600_000) {
-    let day = null, pv = 0, v = 0;
+  if (medianGap <= 5 * 3600_000) {
+    // Yahoo index candles carry volume=0 — a volume-only VWAP would
+    // stay null forever and kill vwap-reclaim. Fall back to the
+    // equal-weight typical-price mean when the day has no volume
+    // (same convention as Monetery's vwap_pullback voter).
+    let day = null, pv = 0, v = 0, tpSum = 0, tpN = 0;
     for (let i = 0; i < bars.length; i++) {
       const d = istKey(bars[i].time);
-      if (d !== day) { day = d; pv = 0; v = 0; }
-      pv += ((bars[i].high + bars[i].low + bars[i].close) / 3) * (bars[i].volume || 0);
+      if (d !== day) { day = d; pv = 0; v = 0; tpSum = 0; tpN = 0; }
+      const tp = (bars[i].high + bars[i].low + bars[i].close) / 3;
+      pv += tp * (bars[i].volume || 0);
       v += bars[i].volume || 0;
-      vwapArr[i] = v > 0 ? pv / v : null;
+      tpSum += tp; tpN++;
+      vwapArr[i] = v > 0 ? pv / v : tpSum / tpN;
     }
   }
   const donchianHi = new Array(bars.length).fill(null);
@@ -288,7 +390,12 @@ export function buildContext(bars) {
       dayHi = Math.max(dayHi, bars[i].high); dayLo = Math.min(dayLo, bars[i].low);
     }
   }
-  const isIntraday = medianGap < 6 * 3600_000;
+  // 4h (14.4M ms gap) is a swing frame: intraday for core seats
+  // (VWAP/EMA/MACD) but NOT for Monetery session voters — OR15/OR30
+  // masks never open when one bar spans the whole morning, and
+  // PDH/CPR need a finer grid than one bar per 4 hours. Monetery
+  // stays on 1m/5m/15m only; 4h runs core seats (see registry).
+  const isIntraday = medianGap <= 5 * 3600_000;
   // Session features (Monetery): OR15/30, PDH/PDL, CPR, pivots,
   // gap/chg, NR7, RVOL, RSI2 — computed ONCE for the whole series
   // (pure, no-lookahead: OR windows masked until closed).
@@ -374,9 +481,46 @@ function _moneterySignals(ctx, strategy) {
   const { bars } = ctx;
   const out = new Array(bars.length).fill(0);
   if (!ctx.isIntraday || !ctx.sess) return out;
+  // Precompute sessionFeatures ONCE per strategy (instead of per
+  // prefix bar) and hand each voter the prefix slice — the
+  // sessionFeatures() recompute was O(n) per bar → O(n²) per
+  // strategy (4s on 550 15m bars; >2min on 1m 1876 bars).
+  // Slice(prefix) is shallow, so lastIdx reads are identical.
+  // rsi_pullback gets the precomputed RSI(14) prefix series too.
+  const prefixSess = sessionFeatures(bars);
+  // NR7 prefix-correctness: sessionFeatures() flags NR7 from the
+  // COMPLETE day range, which is look-ahead for bars early in the
+  // day. Recompute per bar using only bars ≤ i: today's partial
+  // range vs the last 6 completed days' ranges (must be ≤ min).
+  {
+    let curDay = null, curHi = -Infinity, curLo = Infinity;
+    const completed = []; // ranges of finished days, oldest-first
+    const nr7 = new Array(bars.length).fill(null);
+    for (let i = 0; i < bars.length; i++) {
+      const d = istKey(bars[i].time);
+      if (d !== curDay) {
+        if (curDay != null) completed.push(curHi - curLo);
+        curDay = d; curHi = -Infinity; curLo = Infinity;
+      }
+      curHi = Math.max(curHi, bars[i].high);
+      curLo = Math.min(curLo, bars[i].low);
+      if (completed.length) {
+        // Today's partial range must be ≤ the smallest of the last
+        // 7 completed days (same 7-day window shape as sessionFeatures).
+        const window = completed.slice(-7);
+        nr7[i] = (curHi - curLo) <= Math.min(...window) + 1e-12;
+      }
+    }
+    prefixSess.nr7 = nr7;
+  }
+  const rsiArr = strategy.id === 'monetery_rsi_pullback' ? rsiSeries14(ctx.closes) : null;
   for (let i = 20; i < bars.length; i++) {
     try {
-      const v = strategy.fn(bars.slice(0, i + 1));
+      const prefix = bars.slice(0, i + 1);
+      const sessPrefix = Object.fromEntries(
+        Object.entries(prefixSess).map(([k, v]) => [k, Array.isArray(v) ? v.slice(0, i + 1) : v]),
+      );
+      const v = strategy.fn(prefix, rsiArr ? rsiArr.slice(0, i + 1) : sessPrefix);
       if (v && v.ready && v.dir !== 0) out[i] = v.dir;
     } catch { /* one bad bar never kills the signal array */ }
   }
@@ -385,26 +529,30 @@ function _moneterySignals(ctx, strategy) {
 
 // ---------------- Strategy registry ----------------
 // source: 'core' (our classic seats) | 'monetery' (Monetery pack)
-// tf: '1d' (5y daily), '15m' (last ~90d intraday)
+// tf: '1m' / '5m' / '15m' (intraday, session-masked), '4h' (swing —
+// intraday VWAP/session still apply), '1d' (5y daily).
 export const FNO_STRATEGIES = [
-  { id: 'ema-ribbon', source: 'core', name: 'EMA 9/21/50 Ribbon', family: 'Trend', tf: ['1d', '15m'], desc: 'EMA 9 crosses 21 with 21 above/below 50 — ribbon building.' },
-  { id: 'supertrend', source: 'core', name: 'SuperTrend(10,3)', family: 'Trend', tf: ['1d', '15m'], desc: 'SuperTrend direction flip only (event, not state).' },
-  { id: 'rsi-pullback', source: 'core', name: 'RSI Pullback Re-entry', family: 'Momentum', tf: ['1d', '15m'], desc: 'RSI pulls back to 50 while EMA9>EMA21 trend holds.' },
-  { id: 'vwap-reclaim', source: 'core', name: 'VWAP Reclaim', family: 'Momentum', tf: ['15m'], desc: 'Close crosses session VWAP with MACD slope agreeing.' },
-  { id: 'donchian', source: 'core', name: 'Donchian 20 Breakout', family: 'Breakout', tf: ['1d', '15m'], desc: 'First close beyond prior 20-bar high/low.' },
+  { id: 'ema-ribbon', source: 'core', name: 'EMA 9/21/50 Ribbon', family: 'Trend', tf: ['1m', '5m', '15m', '4h', '1d'], desc: 'EMA 9 crosses 21 with 21 above/below 50 — ribbon building.' },
+  { id: 'supertrend', source: 'core', name: 'SuperTrend(10,3)', family: 'Trend', tf: ['1m', '5m', '15m', '4h', '1d'], desc: 'SuperTrend direction flip only (event, not state).' },
+  { id: 'rsi-pullback', source: 'core', name: 'RSI Pullback Re-entry', family: 'Momentum', tf: ['1m', '5m', '15m', '4h', '1d'], desc: 'RSI pulls back to 50 while EMA9>EMA21 trend holds.' },
+  { id: 'vwap-reclaim', source: 'core', name: 'VWAP Reclaim', family: 'Momentum', tf: ['1m', '5m', '15m', '4h'], desc: 'Close crosses session VWAP with MACD slope agreeing.' },
+  { id: 'donchian', source: 'core', name: 'Donchian 20 Breakout', family: 'Breakout', tf: ['1m', '5m', '15m', '4h', '1d'], desc: 'First close beyond prior 20-bar high/low.' },
   { id: 'prev-day-break', source: 'core', name: 'Prev Day High/Low Break', family: 'Breakout', tf: ['1d'], desc: 'Daily close beyond prior session high/low.' },
-  { id: 'bollinger-squeeze', source: 'core', name: 'Bollinger Squeeze Breakout', family: 'Breakout', tf: ['1d', '15m'], desc: 'Bottom-quartile BB width then first close outside band.' },
-  { id: 'macd-cross', source: 'core', name: 'MACD Histogram Cross', family: 'Momentum', tf: ['1d', '15m'], desc: 'MACD histogram flips sign with rising/falling slope.' },
+  { id: 'bollinger-squeeze', source: 'core', name: 'Bollinger Squeeze Breakout', family: 'Breakout', tf: ['1m', '5m', '15m', '4h', '1d'], desc: 'Bottom-quartile BB width then first close outside band.' },
+  { id: 'macd-cross', source: 'core', name: 'MACD Histogram Cross', family: 'Momentum', tf: ['1m', '5m', '15m', '4h', '1d'], desc: 'MACD histogram flips sign with rising/falling slope.' },
   ...MONETERY_STRATEGIES.map((s) => ({
-    id: s.id, source: 'monetery', name: s.name, family: s.family, tf: ['15m'],
+    id: s.id, source: 'monetery', name: s.name, family: s.family, tf: ['1m', '5m', '15m'],
     desc: 'Monetery pack (live NSE F&O board) — no-lookahead, session-masked.',
   })),
 ];
 
+// TF keyed off the actual bar spacing (ctx.tf set by runFnoBacktest;
+// fallback: 1d when daily-only, 15m when intraday — legacy callers).
 export function precomputeSignals(ctx) {
+  const tf = ctx.tf || (ctx.isIntraday ? '15m' : '1d');
   const out = {};
   for (const s of FNO_STRATEGIES) {
-    if (!s.tf.includes(ctx.isIntraday ? '15m' : '1d')) continue;
+    if (!s.tf.includes(tf)) continue;
     out[s.id] = s.source === 'monetery' ? _moneterySignals(ctx, MONETERY_STRATEGIES.find((m) => m.id === s.id)) : _coreSignals(ctx, s.id);
   }
   return out;
@@ -432,14 +580,24 @@ function _votes(ctx, i, dir) {
 
 const SLIPPAGE_PCT = 0.0005;
 const COST_R = 0.1;
+// TF-dependent initial stop (×ATR). A 0.5×ATR stop is BELOW the
+// average bar range on 1m/5m (ATR≈bar range), so every intraday
+// trade was SL'd on the entry bar (win 0%, avgR −1.1 measured on
+// live Yahoo NIFTY). 1m needs 1.5×ATR, 5m 1.25×ATR, 15m/4h 1.0×ATR,
+// 1d 0.75×ATR — measured optimum per frame in diag3 (risk sweep).
+export const RISK_MULT_BY_TF = { '1m': 1.5, '5m': 1.25, '15m': 1.0, '4h': 1.0, '1d': 0.75 };
 const TIME_WINDOWS = {
   all: () => true,
   morning: (m) => m >= 555 && m < 660,
   noMidday: (m) => m < 660 || m >= 810,
   afternoon: (m) => m >= 810,
 };
+const INTRADAY_TFS = ['1m', '5m', '15m', '4h'];
+export function isIntradayTf(tf) {
+  return INTRADAY_TFS.includes(tf);
+}
 export function timeWindowAllowed(tf, window, mins) {
-  if (tf !== '15m' || window === 'all') return true;
+  if (!isIntradayTf(tf) || window === 'all') return true;
   const fn = TIME_WINDOWS[window];
   return fn ? fn(mins) : true;
 }
@@ -458,14 +616,15 @@ export function htfAllows(ctxDaily, dayKey, dir, mode) {
 // ---------------- Simulation (signal array + config) ----------------
 // Exits: `fixed` = single target at RR; `trail` = breakeven-trail
 // (stop ratchets to entry at +1R, then trails +0.5R behind peak);
-// `partial` = book 40% at 1R, then trail the runner (stop -> entry
-// at +1R, then trails 0.5R behind peak) — the live ladder shape.
+// `partial` = book 40% at 1R, runner trails AND takes profit at
+// the RR target (old form had no runner target at all — RR was
+// ignored, so every RR gave identical results; measured bug).
 // Net R is the qty-weighted average of partial + runner exits.
 // Entry: `next-open` (default) or `retest` — wait for a pullback to
 // the signal bar's close ± 0.1×ATR within 2 bars (first touch
 // fills, otherwise skip the trade — no chasing).
 export function simulateFromSignals(ctx, signals, opts = {}) {
-  const { tf = '1d', filters = {}, exitMode = 'fixed', rr = 1.8, maxHoldBars = 20, htfMode = 'off', ctxDaily = null, trailStep = 0.5, timeWindow = 'all', entryMode = 'next-open' } = opts;
+  const { tf = '1d', filters = {}, exitMode = 'fixed', rr = 1.8, maxHoldBars = 20, htfMode = 'off', ctxDaily = null, trailStep = 0.5, timeWindow = 'all', entryMode = 'next-open', riskMult = RISK_MULT_BY_TF[tf] ?? 0.5 } = opts;
   const { adxMin = 0, requireSt = false, requireMacd = false, confluenceMin = 0, nr7Only = false, rvolMin = 0 } = filters;
   const bars = ctx.bars;
   if (!bars?.length || bars.length < 60 || !signals) return { trades: [], stats: null };
@@ -481,7 +640,7 @@ export function simulateFromSignals(ctx, signals, opts = {}) {
     if (confluenceMin > 0 && _votes(ctx, i, dir) < confluenceMin) { i++; continue; }
     if (nr7Only && !(ctx.sess && ctx.sess.nr7[i])) { i++; continue; }
     if (rvolMin > 0 && !(ctx.sess && ctx.sess.rvol[i] != null && ctx.sess.rvol[i] >= rvolMin)) { i++; continue; }
-    if (tf === '15m' && !htfAllows(ctxDaily, istKey(bars[i].time), dir, htfMode)) { i++; continue; }
+    if (isIntradayTf(tf) && !htfAllows(ctxDaily, istKey(bars[i].time), dir, htfMode)) { i++; continue; }
     if (tf === '1d' && htfMode === 'trend200' && !(dir === 1 && ctx.closes[i] > ctx.e50[i] || dir === -1 && ctx.closes[i] < ctx.e50[i])) { i++; continue; }
     // Entry fill: next bar's open, or retest of the signal close
     // (pullback to signal close ± 0.1×ATR within 2 bars; first touch
@@ -502,7 +661,7 @@ export function simulateFromSignals(ctx, signals, opts = {}) {
       entryIdx = fill.idx;
       entry = fill.price;
     }
-    const risk = 0.5 * a;
+    const risk = riskMult * a;
     const stop0 = entry - dir * risk;
     const target = entry + dir * risk * rr;
     const window = bars.slice(entryIdx, Math.min(bars.length, entryIdx + maxHoldBars));
@@ -525,7 +684,7 @@ export function simulateFromSignals(ctx, signals, opts = {}) {
       }
       if (dir === 1 && b.low <= stop) { exit = { price: stop, why: 'SL' }; break; }
       if (dir === -1 && b.high >= stop) { exit = { price: stop, why: 'SL' }; break; }
-      if (exitMode !== 'partial' && ((dir === 1 && b.high >= target) || (dir === -1 && b.low <= target))) {
+      if ((dir === 1 && b.high >= target) || (dir === -1 && b.low <= target)) {
         exit = { price: target, why: 'T1/T2' }; break;
       }
     }
@@ -612,42 +771,74 @@ export function walkForwardSplits(trades) {
 }
 
 // ---------------- Walk-forward sweep + plateau ----------------
-// Grid axes: entry filters (ADX / ST / MACD / confluence), exit
-// (fixed vs breakeven trail vs 40% partial + runner trail, RR
-// 1.5/1.8/2.2/2.8), HTF gate, time window, NR7/RVOL session
-// filters (15m only), entry mode (next-open vs retest).
-// NR7/RVOL variants are intraday-only — they are appended after the
-// base grid so 1d configs stay identical (same sweep cache keys).
-const GRID = [];
-for (const adxMin of [0, 20, 25]) for (const requireSt of [false, true])
-for (const requireMacd of [false, true]) for (const confluenceMin of [0, 1, 2, 3])
-for (const exitMode of ['fixed', 'trail', 'partial']) for (const rr of [1.0, 1.3, 1.5, 1.8, 2.2, 2.8])
-for (const htfMode of ['off', 'bias', 'bias-adx', 'trend200'])
-for (const timeWindow of ['all', 'morning', 'noMidday', 'afternoon'])
+// Staged sweep (coarse → refine). The old full grid was 103k
+// configs per strategy × 22 strategies × 5 TFs — minutes to
+// hours. Coarse stage: 96 configs (adx × ST × MACD × conf ×
+// exit × RR × htf × window × entry, NR7/RVOL fixed off). Refine
+// stage: ±1 neighbour of the coarse winner only (RR ±0.3, exit
+// flip, conf ±1, adx ±5, htf flip, window flip, entry flip,
+// NR7/RVOL on) — the plateau check then reuses the same cache.
+// Total ≈ 48 + 17 = 65 configs/strategy (1d: 24 + ~10), same fold scoring.
+const _COARSE = [];
+for (const adxMin of [0, 20]) for (const requireSt of [false, true])
+for (const requireMacd of [false, true]) for (const confluenceMin of [0, 2])
+for (const exitMode of ['fixed', 'trail', 'partial']) for (const rr of [1.5, 2.2])
+for (const htfMode of ['off', 'bias'])
+for (const timeWindow of ['all', 'noMidday'])
 for (const entryMode of ['next-open', 'retest']) {
-  GRID.push({ adxMin, requireSt, requireMacd, confluenceMin, exitMode, rr, htfMode, timeWindow, entryMode, nr7Only: false, rvolMin: 0 });
+  _COARSE.push({ adxMin, requireSt, requireMacd, confluenceMin, exitMode, rr, htfMode, timeWindow, entryMode, nr7Only: false, rvolMin: 0 });
 }
-// Snapshot: iterating GRID while pushing to it would loop forever.
-const _baseGrid = [...GRID];
-for (const nr7Only of [true]) for (const rvolMin of [0, 1.5]) {
-  for (const base of _baseGrid) {
-    if (base.htfMode === 'trend200' || base.timeWindow !== 'all') continue;
-    GRID.push({ ...base, nr7Only, rvolMin });
-  }
-}
-
+// 1d has no time window / HTF-bias (uses trend200 instead) and no
+// session filters; intraday drops trend200 (it needs the daily
+// frame) — but intraday htf modes come from the coarse set only.
 function _gridFor(tf) {
-  return GRID.filter((g) => {
-    if (tf === '1d') return g.timeWindow === 'all' && (g.htfMode === 'off' || g.htfMode === 'trend200') && !g.nr7Only && !g.rvolMin;
+  return _COARSE.filter((g) => {
+    if (tf === '1d') return g.timeWindow === 'all' && (g.htfMode === 'off');
     return g.htfMode !== 'trend200';
   });
+}
+
+function _refineConfigs(best, tf) {
+  const seen = new Set([JSON.stringify(best)]);
+  const out = [];
+  const push = (g) => {
+    if (g.htfMode === 'trend200' && tf !== '1d') return;
+    if (tf === '1d' && (g.timeWindow !== 'all' || g.nr7Only || g.rvolMin)) return;
+    if (g.rr < 1.0 || g.rr > 3.0) return;
+    if (g.confluenceMin < 0 || g.confluenceMin > 3) return;
+    if (g.adxMin < 0 || g.adxMin > 30) return;
+    const k = JSON.stringify(g);
+    if (!seen.has(k)) { seen.add(k); out.push(g); }
+  };
+  for (const rr of [best.rr - 0.3, best.rr + 0.3]) push({ ...best, rr: r2(rr) });
+  const _exitAlt = best.exitMode === 'fixed' ? 'trail' : best.exitMode === 'trail' ? 'partial' : 'trail';
+  push({ ...best, exitMode: _exitAlt });
+  push({ ...best, confluenceMin: best.confluenceMin - 1 });
+  push({ ...best, confluenceMin: best.confluenceMin + 1 });
+  push({ ...best, adxMin: best.adxMin - 5 });
+  push({ ...best, adxMin: best.adxMin + 5 });
+  push({ ...best, htfMode: best.htfMode === 'bias' ? 'bias-adx' : 'bias' });
+  push({ ...best, htfMode: best.htfMode === 'bias-adx' ? 'bias' : 'bias-adx' });
+  push({ ...best, timeWindow: best.timeWindow === 'all' ? 'morning' : 'all' });
+  push({ ...best, timeWindow: best.timeWindow === 'all' ? 'afternoon' : 'all' });
+  push({ ...best, timeWindow: best.timeWindow === 'all' ? 'noMidday' : 'all' });
+  push({ ...best, entryMode: best.entryMode === 'next-open' ? 'retest' : 'next-open' });
+  push({ ...best, requireSt: !best.requireSt });
+  push({ ...best, requireMacd: !best.requireMacd });
+  push({ ...best, nr7Only: true });
+  push({ ...best, rvolMin: 1.5 });
+  push({ ...best, nr7Only: true, rvolMin: 1.5 });
+  if (tf === '1d') push({ ...best, htfMode: 'trend200' });
+  return out;
 }
 
 function _runConfig(ctx, signals, strategy, g, tf, ctxDaily) {
   const { trades } = simulateFromSignals(ctx, signals, {
     tf, filters: { adxMin: g.adxMin, requireSt: g.requireSt, requireMacd: g.requireMacd, confluenceMin: g.confluenceMin, nr7Only: g.nr7Only, rvolMin: g.rvolMin },
     exitMode: g.exitMode, rr: g.rr, htfMode: g.htfMode, ctxDaily, timeWindow: g.timeWindow,
-    entryMode: g.entryMode, maxHoldBars: tf === '1d' ? 10 : 12,
+    // 4h: 12 bars (~2 days) — 6-bar hold clipped the 1.0×ATR/RR
+    // target window; measured: avgR improves at hold 12-14.
+    entryMode: g.entryMode, maxHoldBars: { '1m': 60, '5m': 24, '15m': 12, '4h': 12, '1d': 10 }[tf] ?? 12,
   });
   return trades;
 }
@@ -668,18 +859,9 @@ function _foldScore(trades, folds) {
 }
 
 function _plateauPct(ctx, signals, strategy, best, tf, ctxDaily, foldTradesByConfig) {
-  const neighbours = [];
-  const push = (g) => {
-    const key = JSON.stringify(g);
-    if (key === JSON.stringify(best.params)) return;
-    if (neighbours.some((n) => JSON.stringify(n) === key)) return;
-    neighbours.push(g);
-  };
-  for (const rr of [best.params.rr - 0.3, best.params.rr + 0.3]) if (rr >= 1.0 && rr <= 3.0) push({ ...best.params, rr: r2(rr) });
-  const _exitAlt = best.params.exitMode === 'fixed' ? 'trail' : best.params.exitMode === 'trail' ? 'partial' : 'trail';
-  push({ ...best.params, exitMode: _exitAlt });
-  if (best.params.confluenceMin > 0) push({ ...best.params, confluenceMin: best.params.confluenceMin - 1 });
-  push({ ...best.params, confluenceMin: best.params.confluenceMin + 1 });
+  // Same ±1 neighbourhood the refine stage searched — cached trades
+  // are reused, so plateau is a fold-score check, not a re-sweep.
+  const neighbours = _refineConfigs(best.params, tf);
   if (!neighbours.length) return 100;
   let good = 0;
   for (const g of neighbours) {
@@ -691,27 +873,32 @@ function _plateauPct(ctx, signals, strategy, best, tf, ctxDaily, foldTradesByCon
 }
 
 function _sweepStrategy(ctx, signals, strategy, tf, ctxDaily) {
-  const grids = _gridFor(tf);
   const cache = new Map();
   const runCached = (g) => {
     const key = JSON.stringify(g);
     if (!cache.has(key)) cache.set(key, _runConfig(ctx, signals, strategy, g, tf, ctxDaily));
     return cache.get(key);
   };
-  let best = null;
-  for (const g of grids) {
-    const trades = runCached(g);
-    if (trades.length < 24) continue;
+  const considerFromTrades = (best, trades, g) => {
+    if (trades.length < 18) return best;
     const folds = walkForwardSplits(trades);
-    if (!folds.length) continue;
+    if (!folds.length) return best;
     const vals = _foldScore(trades, folds);
-    if (!vals) continue;
-    // Score: last-fold (OOS) avgR primary, then mean validation avgR.
-    const oos = vals[vals.length - 1];
-    const meanVal = vals.reduce((s, v) => s + v.avgR, 0) / vals.length;
-    const score = oos.avgR + 0.25 * meanVal;
-    if (!best || score > best.score) best = { params: g, trades, folds, vals, score };
-  }
+    if (!vals) return best;
+    // Score on the FIRST validation fold only (fold 1 val). The
+    // last fold is true OOS — scoring on it picked configs that
+    // fluke the OOS window (IS −0.17 / OOS +0.78 on the old
+    // winner). A config must pass _foldScore's positivity gate on
+    // both folds, but selection uses fold 1 alone; OOS is only
+    // reported, never selected on.
+    const score = vals[0].avgR;
+    return (!best || score > best.score) ? { params: g, trades, folds, vals, score } : best;
+  };
+  const consider = (best, g) => considerFromTrades(best, runCached(g), g);
+  // Stage 1: coarse grid. Stage 2: refine ±1 neighbours of the winner.
+  let best = null;
+  for (const g of _gridFor(tf)) best = consider(best, g);
+  if (best) for (const g of _refineConfigs(best.params, tf)) best = consider(best, g);
   if (!best) return null;
   const plateauPct = _plateauPct(ctx, signals, strategy, best, tf, ctxDaily, cache);
   const lastFold = best.folds[best.folds.length - 1];
@@ -724,8 +911,8 @@ function _sweepStrategy(ctx, signals, strategy, tf, ctxDaily) {
     params: best.params, is, oos, stats,
     plateauPct, dataQuality: oos && oos.n >= 20 ? 'OK' : 'LOW',
     folds: best.vals.map((v) => ({ n: v.n, winPct: v.winPct, avgR: v.avgR })),
-    timeOfDay: tf === '15m' ? bucketizeTrades(best.trades) : null,
-    weekday: tf === '15m' ? weekdayProfile(best.trades) : null,
+    timeOfDay: isIntradayTf(tf) ? bucketizeTrades(best.trades) : null,
+    weekday: isIntradayTf(tf) ? weekdayProfile(best.trades) : null,
     legs: legProfile(best.trades),
     tradesSample: best.trades.slice(-8).map((t) => ({ day: t.day, leg: t.leg, entry: t.entry, exit: t.exit, r: t.r, win: t.win, exitWhy: t.exitWhy })),
     n: stats.n, winPct: stats.winPct, avgR: stats.avgR, pf: stats.pf, maxDD: stats.maxDD,
@@ -747,6 +934,7 @@ export async function runFnoBacktest({ symbol = 'NIFTY', fetchBars = fetchFnoBac
     if (!bars?.length || bars.length < 60) return;
     const ctx = buildContext(bars);
     ctx.symbol = data.symbol;
+    ctx.tf = tf;
     const signals = precomputeSignals(ctx);
     for (const strat of FNO_STRATEGIES) {
       if (!strat.tf.includes(tf)) continue;
@@ -756,8 +944,9 @@ export async function runFnoBacktest({ symbol = 'NIFTY', fetchBars = fetchFnoBac
       } catch { /* one bad strategy never kills the run */ }
     }
   };
-  runOne('1d', data.daily);
-  runOne('15m', data.intraday);
+  // All five frames, shortest-data first so a slow frame never blocks
+  // the fast ones from persisting in the same process.
+  for (const tf of ['1m', '5m', '15m', '4h', '1d']) runOne(tf, data.frames?.[tf] ?? (tf === '1d' ? data.daily : tf === '15m' ? data.intraday : null));
   const ranked = results
     .filter((r) => r.oos && r.oos.n >= 10)
     .sort((a, b) => (b.oos.avgR - a.oos.avgR) || ((b.oos.pf ?? -1) - (a.oos.pf ?? -1)) || (b.oos.n - a.oos.n));

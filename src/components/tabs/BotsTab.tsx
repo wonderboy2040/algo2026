@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   FlaskConical, RefreshCw, Trophy, Clock, CalendarDays, AlertTriangle,
-  TrendingUp, TrendingDown, CheckCircle2, ShieldCheck, Target, Timer,
+  TrendingUp, TrendingDown, CheckCircle2, ShieldCheck, Target, Timer, Plug,
 } from 'lucide-react';
 import { apiFetch, getProxyBase } from '../../utils/api';
 
@@ -39,6 +39,7 @@ type FnoBacktestRun = {
   coverage?: {
     daily: { from: string; to: string; bars: number; years: number } | null;
     intraday: { from: string; to: string; bars: number; days: number; source: string } | null;
+    frames?: Partial<Record<'1m' | '5m' | '15m' | '4h' | '1d', { from: string; to: string; bars: number; days: number } | null>>;
     fiveYearTarget: string; fiveYearMet: boolean;
   } | null;
   strategies: StrategyResult[]; best: StrategyResult | null;
@@ -160,7 +161,7 @@ export default function BotsTab() {
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState<string | null>(null);
   const [runResult, setRunResult] = useState<FnoBacktestRun | null>(null);
-  const [tfFilter, setTfFilter] = useState<'all' | '1d' | '15m'>('all');
+  const [tfFilter, setTfFilter] = useState<'all' | '1m' | '5m' | '15m' | '4h' | '1d'>('all');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'core' | 'monetery'>('all');
 
   const load = useCallback(async () => {
@@ -174,6 +175,27 @@ export default function BotsTab() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  // NSE official MCP (keyless) — health + live index + daily coverage.
+  const [mcpHealth, setMcpHealth] = useState<{ bhavcopy: boolean; cmmkt: boolean; ms: number; at: string } | null>(null);
+  const [mcpLive, setMcpLive] = useState<{ index: { indexName: string; last: number; change: number; percChange: number; open: number; high: number; low: number } } | null>(null);
+  const [mcpDaily, setMcpDaily] = useState<{ bars: number; from: string; to: string; years: number } | null>(null);
+  const loadMcp = useCallback(async () => {
+    try {
+      const [h, live, cov] = await Promise.all([
+        fetchJson<{ bhavcopy: boolean; cmmkt: boolean; ms: number; at: string }>('/api/ai/nse-mcp/health', 15000),
+        fetchJson<{ index: { indexName: string; last: number; change: number; percChange: number; open: number; high: number; low: number } }>('/api/ai/nse-mcp/live-index', 15000),
+        fetchJson<{ bars: number; from: string; to: string; years: number }>('/api/ai/nse-mcp/daily-coverage?symbol=NIFTY', 20000),
+      ]);
+      setMcpHealth(h); setMcpLive(live); setMcpDaily(cov);
+    } catch { /* MCP is an enhancement — the tab works without it */ }
+  }, []);
+
+  useEffect(() => {
+    loadMcp();
+    const id = setInterval(loadMcp, 60_000);
+    return () => clearInterval(id);
+  }, [loadMcp]);
 
   const runNow = useCallback(async (symbol: 'NIFTY' | 'SENSEX') => {
     setRunning(symbol);
@@ -267,6 +289,27 @@ export default function BotsTab() {
         </div>
       )}
 
+      {(mcpHealth || mcpLive || mcpDaily) && (
+        <div className="quantum-panel rounded-2xl p-4 space-y-2">
+          <h3 className="text-sm font-black text-white flex items-center gap-2"><Plug size={14} className="text-cyan-400" /> NSE Official MCP — keyless live data</h3>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-slate-300">
+            <span>Bhavcopy (history): <b className={mcpHealth?.bhavcopy ? 'text-emerald-400' : 'text-rose-400'}>{mcpHealth?.bhavcopy ? 'CONNECTED' : 'DOWN'}</b></span>
+            <span>Live market (cmmkt): <b className={mcpHealth?.cmmkt ? 'text-emerald-400' : 'text-rose-400'}>{mcpHealth?.cmmkt ? 'CONNECTED' : 'DOWN'}</b></span>
+            {mcpHealth && <span>ping {mcpHealth.ms}ms</span>}
+            {mcpDaily && <span>NIFTY 50 daily: {mcpDaily.bars} bars · {mcpDaily.from} → {mcpDaily.to} · {fmtNum(mcpDaily.years, 2)}y</span>}
+            {mcpLive?.index && (
+              <span>
+                <b className="text-slate-100">{mcpLive.index.indexName}</b> {fmtNum(mcpLive.index.last, 1)}
+                <span className={mcpLive.index.change >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                  {' '}{mcpLive.index.change >= 0 ? '+' : ''}{fmtNum(mcpLive.index.change, 1)} ({fmtNum(mcpLive.index.percChange, 2)}%)
+                </span>
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-500">Daily backtest ab NSE Bhavcopy MCP se (Yahoo fallback). SENSEX BSE index hai — Bhavcopy me nahi, Yahoo pe rehta hai. Intraday 1m/5m/15m/4h Angel One + Yahoo se.</p>
+        </div>
+      )}
+
       {symbolLeader.length > 0 && (
         <div className="quantum-panel rounded-2xl p-4 space-y-2">
           <h3 className="text-sm font-black text-white flex items-center gap-2"><Trophy size={14} className="text-amber-400" /> WINNER BOARD — OOS avg R (n≥20)</h3>
@@ -303,12 +346,12 @@ export default function BotsTab() {
                 {run.coverage.fiveYearMet ? ' ✓ 5y' : ` · target ${run.coverage.fiveYearTarget}`}
               </span>
             )}
-            {run.coverage?.intraday && (
-              <span className="text-[11px] font-mono text-slate-400">
-                15m: {run.coverage.intraday.from} → {run.coverage.intraday.to} · {run.coverage.intraday.bars} bars ({run.coverage.intraday.source})
+            {run.coverage?.frames && Object.entries(run.coverage.frames).filter(([, v]) => v).map(([tf, v]) => (
+              <span key={tf} className="text-[11px] font-mono text-slate-400">
+                {tf}: {v!.from} → {v!.to} · {v!.bars} bars
               </span>
-            )}
-            {!run.coverage?.intraday && <span className="text-[11px] font-mono text-amber-300">15m data unavailable — daily only</span>}
+            ))}
+            {!run.coverage?.frames && !run.coverage?.intraday && <span className="text-[11px] font-mono text-amber-300">intraday data unavailable — daily only</span>}
             {run.best && (
               <span className="ml-auto text-[11px] font-mono text-emerald-300">
                 Best (OOS-ranked): {run.best.name} · {run.best.timeframe} · win {fmtNum(run.best.winPct, 1)}% · avgR {fmtNum(run.best.avgR)}
@@ -346,7 +389,7 @@ export default function BotsTab() {
         <>
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-xs font-black text-slate-300">TF:</span>
-            {([['all', 'All'], ['1d', 'Daily (5y)'], ['15m', '15m intraday']] as const).map(([v, label]) => (
+            {([['all', 'All'], ['1m', '1m (5d)'], ['5m', '5m (1mo)'], ['15m', '15m (1mo)'], ['4h', '4h (2y)'], ['1d', 'Daily (5y)']] as const).map(([v, label]) => (
               <button key={v} onClick={() => setTfFilter(v)}
                 className={`px-2.5 py-1 rounded-lg text-[11px] font-black border ${tfFilter === v ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40' : 'bg-white/5 text-slate-400 border-white/10'}`}>
                 {label}

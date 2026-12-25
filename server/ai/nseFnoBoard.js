@@ -44,6 +44,7 @@ import {
 } from './lib/indicators.js';
 import { evaluateStrategies } from './lib/strategies/index.js';
 import { evaluateMoneteryStrategies } from './lib/strategies/monetery.js';
+import { promotionDelta } from './labPromotion.js';
 import { sessionFeatures, dailyContext } from './lib/sessionLevels.js';
 import { canonicalizeCandles as canonicalIndexBars } from './lib/candles.js';
 import { fetchYahooCandles, fetchYahoo5mCandles, fetchYahooIntradayCandles } from './signals.js';
@@ -552,6 +553,11 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
     topDrivers15: (mon15?.topDrivers || []).slice(0, 4),
     ready5: mon5?.readyCount ?? 0,
     ready15: mon15?.readyCount ?? 0,
+    // Lab→live promotion: fired strategy ids by direction (15m is
+    // the lab-validated frame for monetery winners).
+    fired15: (mon15?.votes || []).filter((v) => v.dir !== 0).map((v) => v.id),
+    // Promotion is direction-aware via dirById15 (id → dir ±1).
+    dirById15: Object.fromEntries((mon15?.votes || []).filter((v) => v.dir !== 0).map((v) => [v.id, v.dir])),
   };
 
   // -------- Build 10-Check Real-Time Trend-Follow Checklist --------
@@ -1481,12 +1487,20 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     return d;
   })();
   const extension = computeFnoExtensionRisk(marketLab, sideSign);
+  // LAB→LIVE PROMOTION (flag AI_LAB_PROMOTION): persisted live-ready
+  // winners from the latest Bot Lab backtest tilt the rank ±3 when
+  // their 15m signal aligns/opposes the card side. Soft only — never
+  // a hard block. Off (default) → delta 0, zero behavior change.
+  const promotion = promotionDelta({
+    symbol: card?.symbol, timeframe: '15m', sideSign,
+    dirById: marketLab?.moneteryStrategies?.dirById15 || null,
+  });
   // v21.54 [POP WEIGHT]: POP now also tilts the board rank directly (±6 pts
   // around neutral 45). Synthesized aiScore already carries 26% POP weight;
   // this keeps externally confirmed cards honest too. Missing POP = neutral.
   const popVal = Number(card?.pop);
   const popDelta = Number.isFinite(popVal) ? Math.max(-6, Math.min(6, (popVal - 45) * 0.15)) : 0;
-  const mlDelta = mlDeltaBase + popDelta - extension.penalty;
+  const mlDelta = mlDeltaBase + popDelta - extension.penalty + promotion.delta;
 
   let fusedScore = Math.max(10, Math.min(98, Math.round(baseScore + mlDelta)));
   if (!card?.liveChain || !card?.chainFresh) {
@@ -1605,6 +1619,10 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   if (extension.penalty > 0) {
     marketLabReasons.push(`Extension risk −${extension.penalty}pts: ${extension.parts.join(', ')}`);
   }
+  if (promotion.delta !== 0) {
+    const hits = promotion.hits.map((h) => `${h.strategy} (${h.timeframe}) ${h.relation}`).join(', ');
+    marketLabReasons.push(`Lab promotion ${promotion.delta > 0 ? '+' : ''}${promotion.delta}pts: ${hits} — backtest live-ready`);
+  }
   marketLabReasons.push(`Est cost ₹${cost.estCostPerLotINR}/lot (${cost.costR}R)`);
 
   return {
@@ -1635,6 +1653,7 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     htfOpposed,
     htfDailyOpposed,
     marketLabReasons,
+    labPromotion: promotion.delta !== 0 ? promotion : undefined,
     costEstimate: cost,
     gates,
     extensionRisk: extension,

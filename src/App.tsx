@@ -25,8 +25,8 @@ import { AiModeSwitch } from './components/AiModeSwitch';
 import { WifiOff, Bot, Landmark, Activity, Layers, Sun, Moon, LogOut, AlertTriangle, Loader } from 'lucide-react';
 import { APP_VERSION, APP_TITLE } from './version';
 
-type Desk = 'india' | 'nsefno' | 'crypto' | 'bots' | 'premium';
-const DESK_ORDER: Desk[] = ['india', 'nsefno', 'crypto', 'bots', 'premium'];
+type Desk = 'india' | 'nsefno' | 'crypto' | 'bots' | 'premium' | 'cryptolab';
+const DESK_ORDER: Desk[] = ['india', 'nsefno', 'crypto', 'bots', 'premium', 'cryptolab'];
 
 // Lazy desks with auto-recovery after deploys (stale hashed chunks
 // in the SW cache -> one forced reload instead of a broken screen).
@@ -63,6 +63,8 @@ const CoinDcxTab = lazyWithRetry(() => import('./components/tabs/CoinDcxTab'), '
 const BotsTab = lazyWithRetry(() => import('./components/tabs/BotsTab'), 'bots');
 // Premium Candle Desk — Angel One premium candles (NIFTY/SENSEX ATM CE/PE).
 const PremiumCandleTab = lazyWithRetry(() => import('./components/tabs/PremiumCandleTab'), 'premium');
+// Crypto Lab — BTC/ETH/XAU/XAG multi-TF backtest desk.
+const CryptoLabTab = lazyWithRetry(() => import('./components/tabs/CryptoLabTab'), 'cryptolab');
 
 const DESK_META: Record<Desk, { label: string; icon: 'landmark' | 'layers' | 'bot' | 'activity' }> = {
   india: { label: 'India Intraday', icon: 'landmark' },
@@ -70,6 +72,7 @@ const DESK_META: Record<Desk, { label: string; icon: 'landmark' | 'layers' | 'bo
   crypto: { label: 'CoinDCX', icon: 'bot' },
   bots: { label: 'Bot Lab', icon: 'activity' },
   premium: { label: 'Premium Candles', icon: 'activity' },
+  cryptolab: { label: 'Crypto Lab', icon: 'activity' },
 };
 
 // Desk icon — one lucide set, inherits the text color of its row
@@ -131,7 +134,7 @@ export default function App() {
     try {
       const t = new URLSearchParams(window.location.search).get('tab');
       const d = t === 'trading' ? 'india' : t === 'fno' ? 'nsefno' : t;
-      if (d === 'india' || d === 'nsefno' || d === 'crypto' || d === 'bots') setDesk(d);
+      if (d === 'india' || d === 'nsefno' || d === 'crypto' || d === 'bots' || d === 'premium' || d === 'cryptolab') setDesk(d);
     } catch { /* non-fatal */ }
   }, []);
 
@@ -172,6 +175,7 @@ export default function App() {
       if (e.key === '3') setDesk('crypto');
       if (e.key === '4') setDesk('bots');
       if (e.key === '5') setDesk('premium');
+      if (e.key === '6') setDesk('cryptolab');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -345,6 +349,7 @@ export default function App() {
             {desk === 'crypto' && <CoinDcxTab />}
             {desk === 'bots' && <BotsTab />}
             {desk === 'premium' && <PremiumCandleTab />}
+            {desk === 'cryptolab' && <CryptoLabTab />}
           </ErrorBoundary>
         </Suspense>
       </main>

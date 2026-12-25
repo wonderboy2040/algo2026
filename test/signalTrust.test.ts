@@ -168,6 +168,75 @@ describe('v12.4 applySignalTrustGuards — OB/OS hard guard', () => {
     expect(out.obOs).toMatchObject({ tag: 'OVERBOUGHT' });
   });
 
+describe('v21.52.0 applySignalTrustGuards — Crypto Lab gate (ADX + peak window)', () => {
+  it('flag OFF (default): CRYPTO signal untouched', () => {
+    const out = applySignalTrustGuards({
+      market: 'CRYPTO', symbol: 'BTC',
+      consensus: consensusOf({ confidence: 82, grade: 'STRONG' }),
+      ctx: { ltp: 60000, ind: { rsi: 55, adx: { adx: 12 } } },
+    })!;
+    expect(out.grade).toBe('STRONG');
+    expect(out.cryptoLabGate).toBeUndefined();
+  });
+
+  it('flag ON, ADX < 20: grade capped to WATCH, side preserved', () => {
+    process.env.AI_CRYPTO_LAB_GATE = '1';
+    try {
+      const out = applySignalTrustGuards({
+        market: 'CRYPTO', symbol: 'BTC',
+        consensus: consensusOf({ confidence: 82, grade: 'STRONG' }),
+        ctx: { ltp: 60000, ind: { rsi: 55, adx: { adx: 12 } } },
+      })!;
+      expect(out.grade).toBe('WATCH');
+      expect(out.side).toBe('LONG');
+      expect(out.cryptoLabGate).toMatchObject({ adx: 12, adxWeak: true });
+    } finally { delete process.env.AI_CRYPTO_LAB_GATE; }
+  });
+
+  it('flag ON, ADX >= 20 in peak window: untouched', () => {
+    process.env.AI_CRYPTO_LAB_GATE = '1';
+    try {
+      // T0 = 13:30 IST (outside peak) → move back 12h → 01:30 IST? no: 13:30-12h = 01:30 IST.
+      // Peak is 05:30–11:30 IST. Use T0 - 3h = 10:30 IST (inside peak).
+      vi.setSystemTime(T0 - 3 * 3600_000);
+      const out = applySignalTrustGuards({
+        market: 'CRYPTO', symbol: 'BTC',
+        consensus: consensusOf({ confidence: 82, grade: 'STRONG' }),
+        ctx: { ltp: 60000, ind: { rsi: 55, adx: { adx: 28 } } },
+      })!;
+      expect(out.grade).toBe('STRONG');
+      expect(out.cryptoLabGate).toBeUndefined();
+    } finally { delete process.env.AI_CRYPTO_LAB_GATE; }
+  });
+
+  it('flag ON, outside peak window (IST): capped even with ADX >= 20', () => {
+    process.env.AI_CRYPTO_LAB_GATE = '1';
+    try {
+      vi.setSystemTime(T0 + 12 * 3600_000); // 12h later → 20:30 IST, outside peak
+      const out = applySignalTrustGuards({
+        market: 'CRYPTO', symbol: 'BTC',
+        consensus: consensusOf({ confidence: 82, grade: 'STRONG' }),
+        ctx: { ltp: 60000, ind: { rsi: 55, adx: { adx: 28 } } },
+      })!;
+      expect(out.grade).toBe('WATCH');
+      expect(out.cryptoLabGate).toMatchObject({ inPeak: false, adxWeak: false });
+    } finally { delete process.env.AI_CRYPTO_LAB_GATE; }
+  });
+
+  it('flag ON but INDIA market: gate never applies', () => {
+    process.env.AI_CRYPTO_LAB_GATE = '1';
+    try {
+      const out = applySignalTrustGuards({
+        market: 'INDIA', symbol: 'NIFTY',
+        consensus: consensusOf({ confidence: 82, grade: 'STRONG' }),
+        ctx: { ltp: 24000, ind: { rsi: 55, adx: { adx: 12 } } },
+      })!;
+      expect(out.grade).toBe('STRONG');
+      expect(out.cryptoLabGate).toBeUndefined();
+    } finally { delete process.env.AI_CRYPTO_LAB_GATE; }
+  });
+});
+
   it('a NEUTRAL/low grade is never UPGRADED, and a WATCH LONG below the RSI guard is untouched grade-wise', () => {
     const out = applySignalTrustGuards({
       market: 'FUTURES', symbol: 'WLD',
@@ -176,6 +245,24 @@ describe('v12.4 applySignalTrustGuards — OB/OS hard guard', () => {
     })!;
     expect(out.grade).toBe('NEUTRAL'); // cap only ever TIGHTENS
     expect(out.obOs).toBeDefined();
+  });
+
+  it('buildSignal forwards cryptoLabGate', () => {
+    process.env.AI_CRYPTO_LAB_GATE = '1';
+    try {
+      const guarded = applySignalTrustGuards({
+        market: 'CRYPTO', symbol: 'BTC',
+        consensus: consensusOf({ confidence: 82, grade: 'STRONG' }),
+        ctx: { ltp: 60000, ind: { rsi: 55, adx: { adx: 12 } } },
+      })!;
+      const sig = buildSignal({
+        symbol: 'BTC', market: 'CRYPTO',
+        ctx: { ltp: 60000, changePct: 1, ind: { atr: 500 } },
+        votes: [], consensus: guarded, plan: null, aiNote: null, quality: null,
+      });
+      expect(sig.cryptoLabGate).toMatchObject({ adx: 12 });
+      expect(sig.grade).toBe('WATCH');
+    } finally { delete process.env.AI_CRYPTO_LAB_GATE; }
   });
 });
 

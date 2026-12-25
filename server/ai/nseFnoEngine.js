@@ -109,7 +109,7 @@ export const DEFAULT_NSE_FNO_CFG = {
   trailEnabled: true,
   sniperMode: true,             // 🎯 SNIPER ON — tick-by-tick Angel WS entry & fast exit monitor
   preTp1Trail: 'enforce',       // 🔒 SL-TRAIL ON — 'enforce' | 'off' (pre-TP1 no-loss + stepped profit trail)
-  adverseProtectiveExit: 'shadow', // ⚪ APX OFF ('shadow') | 🛡 APX ON ('enforce')
+  adverseProtectiveExit: 'enforce', // 🛡 APX ON ('enforce') | ⚪ shadow — 2026-12-25: paper audit, 17 FNO_GUARD + 1 APX_CUT ₹-thousands bleed from -1R bleed; enforce cuts confirmed-contra red trades at -0.35R/-0.22R never-green
   ucFlipReverse: true,          // 🔁 UC-FLIP ON — confirmed opposite Strong Signal flips & reverses
   profitBookPerLotINR: 600,     // 💰 Manual Profit Book ₹/lot (0 = OFF, default ₹600/lot in ₹500–700 zone)
 };
@@ -1505,7 +1505,10 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
     const today = todayIST();
     const closures = [];
     let dirty = false;
-    const boardSnap = _liveBoardForGuards(45_000) || (deps && (isNseMarketOpen() || isNseOpen())
+    // 2026-12-25: 45s board staleness meant a confirmed flip could sit
+    // un-cut for up to a full board rebuild; 25s matches the sniper tick
+    // freshness and still reuses the cached board (TTL 5-10s).
+    const boardSnap = _liveBoardForGuards(25_000) || (deps && (isNseMarketOpen() || isNseOpen())
       ? await buildNseFnoBoard(deps, { force: false }).catch(() => null)
       : null);
     if (boardSnap) _lastBoardSnapshot = boardSnap;

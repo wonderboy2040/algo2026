@@ -58,9 +58,9 @@ describe('fnoBacktest v3 engine', () => {
       expect(s.tf.length).toBeGreaterThan(0);
       expect(s).not.toHaveProperty('eval');
     }
-    expect(FNO_STRATEGIES.find((s) => s.id === 'vwap-reclaim')!.tf).toEqual(['15m']);
+    expect(FNO_STRATEGIES.find((s) => s.id === 'vwap-reclaim')!.tf).toEqual(['1m', '5m', '15m', '4h']);
     expect(FNO_STRATEGIES.find((s) => s.id === 'prev-day-break')!.tf).toEqual(['1d']);
-    expect(FNO_STRATEGIES.find((s) => s.id === 'monetery_orb15')!.tf).toEqual(['15m']);
+    expect(FNO_STRATEGIES.find((s) => s.id === 'monetery_orb15')!.tf).toEqual(['1m', '5m', '15m']);
   });
 
   it('precomputeSignals fires rarely (events, not states) on daily bars', () => {
@@ -160,7 +160,7 @@ describe('fnoBacktest v3 engine', () => {
     const ctx = buildContext(bars);
     const signals = new Array(bars.length).fill(0);
     signals[100] = -1;
-    const { trades } = simulateFromSignals(ctx, signals, { tf: '1d', exitMode: 'trail', rr: 2.2, maxHoldBars: 20 });
+    const { trades } = simulateFromSignals(ctx, signals, { tf: '1d', exitMode: 'trail', rr: 2.2, maxHoldBars: 20, riskMult: 0.5 });
     expect(trades).toHaveLength(1);
     expect(trades[0].leg).toBe('BUY PE');
     expect(trades[0].r).toBeGreaterThan(0);

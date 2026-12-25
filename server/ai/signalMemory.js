@@ -75,6 +75,11 @@ export const MEMORY_FILE = 'ai-signal-memory.json';
 
 const GRADE_RANK = { NEUTRAL: 0, WATCH: 1, ACTION: 2, STRONG: 3 };
 
+/** Crypto Lab gate flag — default OFF (rollback = flag off). */
+export function cryptoLabGateEnabled() {
+  return ['true', '1', 'on', 'yes'].includes(String(process.env.AI_CRYPTO_LAB_GATE || '').trim().toLowerCase());
+}
+
 // ---------------- the continuity store ----------------
 /** @type {Map<string, object>} `${MARKET}:${SYMBOL}` → record */
 const _mem = new Map();
@@ -339,6 +344,26 @@ export function applySignalTrustGuards({ market, symbol, consensus, ctx, ltf } =
       } else if (flipAgeMs < FLIP_SOFT_MS) {
         out.confidence = Math.max(5, (Number(out.confidence) || 0) - FLIP_SOFT_CONF_PENALTY);
         notes.push(`🔄 flip ${Math.round(flipAgeMs / 60000)}m pehle — light haircut`);
+      }
+    }
+
+    // ---- CRYPTO LAB GATE (v21.52.0): backtest-evidenced discipline ----
+    // Crypto Lab (BTC/ETH/XAU/XAG, 5y) se: har live-ready winner
+    // ADX >= 20 + fixed RR 2.2 use karta hai, aur sabse zyada
+    // profitable window 05:30–11:30 IST (00:00–06:00 UTC) hai.
+    // Isliye CRYPTO signals jo ADX<20 hain ya peak window se bahar
+    // hain, unhe WATCH cap kiya jata hai (sirf downgrade — side/conf
+    // preserve). Flag AI_CRYPTO_LAB_GATE=1/on (default OFF) —
+    // rollback = flag off. India/FUTURES/GLOBALFUTURES untouched.
+    if (String(market || '').toUpperCase() === 'CRYPTO' && cryptoLabGateEnabled()) {
+      const adx = Number(ctx?.ind?.adx?.adx ?? ltf?.adx?.adx);
+      const istMins = (() => { const d = new Date(now + 19800000); return d.getUTCHours() * 60 + d.getUTCMinutes(); })();
+      const inPeak = istMins >= 330 && istMins < 690; // 05:30–11:30 IST
+      const adxWeak = Number.isFinite(adx) && adx < 20;
+      if (adxWeak || !inPeak) {
+        out.cryptoLabGate = { adx: Number.isFinite(adx) ? Math.round(adx * 10) / 10 : null, inPeak, adxWeak };
+        if ((GRADE_RANK[out.grade] ?? 0) > GRADE_RANK.WATCH) out.grade = 'WATCH';
+        notes.push(`🧪 Crypto Lab gate: ${adxWeak ? `ADX ${out.cryptoLabGate.adx} < 20` : `outside 05:30–11:30 IST peak window`} — entry capped (backtest-evidenced)`);
       }
     }
 

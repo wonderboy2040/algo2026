@@ -195,7 +195,7 @@ describe('NSE F&O — 4 CoinDCX Guards + Manual Profit Book per Lot + Quota Fixe
     const def = loadNseFnoConfig();
     expect(def.sniperMode).toBe(true);
     expect(def.preTp1Trail).toBe('enforce');
-    expect(def.adverseProtectiveExit).toBe('shadow');
+    expect(def.adverseProtectiveExit).toBe('enforce');
     expect(def.ucFlipReverse).toBe(true);
     expect(def.profitBookPerLotINR).toBe(600);
 
@@ -394,5 +394,58 @@ describe('NSE F&O — 4 CoinDCX Guards + Manual Profit Book per Lot + Quota Fixe
     expect(fnoTabSrc).toContain('fno-ucflip-toggle');
     expect(fnoTabSrc).toContain('fno-profit-book-input');
     expect(fnoTabSrc).toContain('fno-profit-book-apply');
+  });
+
+  it('5) DEFAULT config (no explicit enforce) cuts a confirmed-contra red paper trade via APX before its initial SL', async () => {
+    // 2026-12-25 audit: persisted config had APX shadow + trail off + UC-FLIP
+    // off, so F&O trades bled to the -1R initial SL. This pins the DEFAULT
+    // posture: APX enforce by default, so a -0.45R never-green CE with a
+    // flipped (bearish) Market-Lab is cut at a bounded loss — never SL_HIT.
+    // __resetNseFnoEngineForTests() restores DEFAULT_NSE_FNO_CFG in beforeEach.
+    expect(loadNseFnoConfig().adverseProtectiveExit).toBe('enforce');
+    expect(loadNseFnoConfig().preTp1Trail).toBe('enforce');
+    expect(loadNseFnoConfig().trailEnabled).toBe(true);
+    expect(loadNseFnoConfig().ucFlipReverse).toBe(true);
+    // Flip-branch first: with a strong opposite PE on the board, UC-FLIP
+    // exits (and reverse-enters) before APX is even consulted. Disable the
+    // reverse entry so the SAME confirmed-contra red trade must fall through
+    // to the APX bounded-loss cut — proving APX alone, not just UC-FLIP.
+    updateNseFnoConfig({ ucFlipReverse: false });
+    mockPaperSummary.mockReturnValue({
+      open: [{
+        id: 903,
+        symbol: 'NIFTY24800CE',
+        underlying: 'NIFTY',
+        expiry: '2026-12-17',
+        strike: 24800,
+        optType: 'CE',
+        entry: 100,
+        stopLoss: 80,
+        initialStopLoss: 80,
+        target1: 140,
+        target2: 170,
+        qty: 1,
+        lotSize: 75,
+        lastPrice: 91, // -0.45R: above initial SL 80, must NOT be an SL hit
+        mfePrice: 101, // never green: peakR 0.05 < 0.12
+        assetKind: 'OPTION',
+        openedAt: new Date(Date.now() - 65_000).toISOString(),
+      }],
+      closedToday: [],
+    });
+    _mockBoard = {
+      ..._mockBoard,
+      indices: {
+        NIFTY: { spot: 24720, marketLab: { dir: -1, vwap: 24790, indicators: { superTrend5m: { dir: -1 } }, trendFollow: { dir: -1, isChop: false } } },
+      },
+      trades: [CARD_PE],
+    };
+    _angelTicks.set('NIFTY|2026-12-17|24800|CE', { ltp: 91, receivedAt: Date.now(), exchangeTime: Date.now() });
+    const closures = await watchNseFnoLivePositions();
+    expect(closures).toHaveLength(1);
+    expect(closures[0].reason).toContain('APX Guard cut');
+    expect(mockClosePaper).toHaveBeenCalledWith(903, expect.any(Object), 'APX_CUT');
+    // Never an SL hit: price 91 is well above the initial SL 80.
+    expect(mockClosePaper.mock.calls.some(c => c[2] === 'FNO_GUARD')).toBe(false);
   });
 });

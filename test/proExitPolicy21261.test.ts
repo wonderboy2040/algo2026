@@ -142,7 +142,11 @@ describe('v21.26.1 PRO ladder - pre-TP1 confirmed reversal = fee-safe scratch', 
     expect(ev.shouldBookProfitNow).toBe(true);
     expect(ev.shouldClose).toBe(true);
     expect(ev.exitReason).toBe('PRE_T1_REVERSAL_FEE_SAFE_SCRATCH');
-    expect(ev.trailedStopLoss).toBe(99); // scratch exit, never a tighter stop
+    // v21.31.0 PRE-TP1 NO-LOSS TRAIL (supersedes v21.26.1 initial-SL lock):
+    // at +0.2R the trail arms and locks fee-breakeven + vol buffer (99.45),
+    // so the scratch exit is at a no-loss stop, never the initial 99.
+    expect(ev.trailedStopLoss).toBeCloseTo(99.45, 2);
+    expect(ev.trailedStopLoss).toBeGreaterThan(99);
   });
 
   it('confirmed flip below fee-breakeven holds (no-loss is impossible there)', () => {
