@@ -270,6 +270,36 @@ const IndexStructureCard = memo(function IndexStructureCard({
             <span className="text-slate-400">ER {ml.indicators.efficiencyRatio5m}</span>
           )}
         </div>
+
+        {/* Tape Order Flow (Tredye port — display only, tick-rule approximation) */}
+        {(ml?.tapeFlow || ml?.volumeProfile) && (
+          <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono pt-0.5 border-t border-white/5">
+            <span className="text-slate-500">Tape Flow:</span>
+            {ml.tapeFlow && (
+              <>
+                <span title="Volume-at-price POC (tape, 5m session bars)" className={`px-1.5 py-0.5 rounded border ${spot != null && spot >= ml.tapeFlow.poc ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : 'bg-red-500/10 text-red-300 border-red-500/25'}`}>
+                  POC {fmtNum(ml.tapeFlow.poc, 0)} {spot != null && (spot >= ml.tapeFlow.poc ? '▲' : '▼')}
+                </span>
+                <span title="Tick-rule CVD (close vs open; OHLCV approximation, not aggressor CVD)" className={`px-1.5 py-0.5 rounded border ${ml.tapeFlow.cvd >= 0 ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : 'bg-red-500/10 text-red-300 border-red-500/25'}`}>
+                  CVD {ml.tapeFlow.cvd >= 0 ? '+' : ''}{ml.tapeFlow.cvd.toLocaleString('en-IN')} {ml.tapeFlow.cvd >= 0 ? '▲' : '▼'}
+                </span>
+                {ml.tapeFlow.buyPct != null && (
+                  <span className="px-1.5 py-0.5 rounded border border-white/10 bg-black/30 text-slate-300">
+                    Buy% {ml.tapeFlow.buyPct.toFixed(1)}%
+                  </span>
+                )}
+              </>
+            )}
+            {ml.volumeProfile && (
+              <span title="Session volume profile value area (70%)" className="px-1.5 py-0.5 rounded border border-white/10 bg-black/30 text-slate-300">
+                VA {fmtNum(ml.volumeProfile.val, 0)}–{fmtNum(ml.volumeProfile.vah, 0)}
+              </span>
+            )}
+            <span className="text-slate-600" title="Tape flow is an OHLCV approximation (tick rule); Angel mode-2 ticks carry no aggressor side.">
+              TAPE ≈
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Live 10-Check Institutional Indicator Checklist Grid */}

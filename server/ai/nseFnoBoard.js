@@ -41,6 +41,8 @@ import {
   rsi,
   stochastic,
   supertrend,
+  tapeFlowStats,
+  volumeProfile,
 } from './lib/indicators.js';
 import { evaluateStrategies } from './lib/strategies/index.js';
 import { evaluateMoneteryStrategies } from './lib/strategies/monetery.js';
@@ -366,6 +368,7 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
       avgRange20: null,
       vwap: null,
       vwapMode: null,
+      tapeFlow: null,
       ema21: null,
       ema50: null,
       htf,
@@ -403,6 +406,14 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
   const days = [...dayBuckets.keys()].sort();
   const activeDay = days.at(-1) || enriched.at(-1)._t.day;
   const sessionBars = dayBuckets.get(activeDay) || enriched.slice(-24);
+  // Tape order flow (Tredye port, display-only): POC/CVD/Buy% from the
+  // active session's 5m bars. CVD uses the tick rule (close vs open) —
+  // Angel mode-2 ticks carry no aggressor side, so this is an OHLCV
+  // approximation, never true aggressor CVD. No scoring gate reads it.
+  const tapeFlow = tapeFlowStats(sessionBars);
+  const sessionVolumeProfile = sessionBars.length >= 20
+    ? volumeProfile(sessionBars, { bins: 60, lookback: sessionBars.length })
+    : null;
   const priorDays = days.slice(0, -1);
   const prevDayKey = priorDays.at(-1) || null;
   const prevBars = prevDayKey ? (dayBuckets.get(prevDayKey) || []) : [];
@@ -966,6 +977,8 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
     pdlBreakdown,
     vwap,
     vwapMode,
+    tapeFlow,
+    volumeProfile: sessionVolumeProfile,
     ema9,
     ema21,
     ema50,
