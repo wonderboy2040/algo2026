@@ -136,11 +136,14 @@ import {
   getPremiumFlow, getOiSpurts, getPremiumCandles, getFnoHeatmap, getScalperV3,
 } from './premiumFlow.js';
 import { getPremiumBacktest, getPreSessionRegime } from './premiumUpgrades.js';
+import { getPremiumStrongBacktest } from './premiumStrongBacktest.js';
 // Bot Lab (rewrite): NIFTY/SENSEX F&O 5y backtest — market-closed only.
 import {
   runFnoBacktest, runFnoBacktestDaily, loadFnoBacktestState, scheduleFnoBacktestDaily,
 } from './fnoBacktest.js';
 import { runCryptoBacktest, runAllCryptoLab, CRYPTO_LAB_SYMBOLS } from './cryptoBacktest.js';
+import { scheduleLabHourly, runLabHourly, labHourlyStatus } from './labHourly.js';
+import { loadFeedbackLedger, computeStrategyFeedback, feedbackSummary } from './labFeedback.js';
 import { fetchNseMcpDaily, fetchNseMcpLiveIndex, nseMcpProbe, nseMcpHealth } from './nseMcp.js';
 import { subscribeCryptoLabLive, releaseCryptoLabLive, getCryptoLabLiveFrame, getCryptoLabLiveStatus } from './cryptoLabLive.js';
 import { loadJSON } from '../lib/store.js';
@@ -264,6 +267,7 @@ import { dhanConnect, dhanDisconnect, dhanConnected, dhanProfile, scripMasterSta
 import { isNseOpen, fetchYahooQuotes, fetchTVIndiaBatch } from './data.js';
 // v21.16.0 + v21.20.0 MTF SIGNALS BOARD (Dual-Timeframe) + AUTO-LINK engine
 import { getDualMtfBoard, buildDualRow, dualAutoCandidates, mtfProEntryGate, peekDualMtfBoards, TOP_DEEP_TREND_LIMIT, DEFAULT_DUAL_SYMBOLS } from './mtfDualBoard.js';
+import { getStrongBoard } from './strongBoard.js';
 import { futBookSnapshot } from './cxBookState.js';
 // v21.16.0 MTF DUAL-TF SIGNALS BOARD (confluence) — /api/ai/mtf-board
 // (MTFSignalsBoardPanel.tsx frontend caller; mtfBoard.js server engine)
@@ -1287,6 +1291,18 @@ export function registerAITradingRoutes(app, deps) {
     try {
       const market = normMarket(req.query.market);
       const cfg = loadMtfAutoConfig();
+      // v22.0 [SINGLE STRONG BOARD]: CRYPTO desk ab sirf ek STRONG board
+      // (15m context + 5m trigger, score >= 80) use karta hai. INDIA /
+      // METALS / GLOBALFUTURES purane dual board par rehte hain.
+      if (market === 'CRYPTO') {
+        const out = await getStrongBoard({
+          limit: req.query.limit != null ? Number(req.query.limit) : 6,
+          fresh: req.query.fresh === '1' || req.query.fresh === 'true',
+        });
+        res.set('Cache-Control', 'no-store');
+        res.json(out);
+        return;
+      }
       const deps = depsForSignals();
       // v21.25.3 [BOARD-SIGNAL COMPLETENESS]: board must see FUTURES +
       // METALS + GLOBALFUTURES signals; otherwise GOLD/SILVER and EQUITY SIM
@@ -2675,10 +2691,15 @@ export function registerAITradingRoutes(app, deps) {
         const on = market === 'INDIA' ? cfg.desks.india : cfg.desks.crypto;
         if (!on) continue;
         if (market === 'INDIA' && !isNseOpen()) continue;
-        const boardSigs = await boardSignalsForDesk(market, deps);
-        boards[market] = await getDualMtfBoard({
+        // v22.0 [SINGLE STRONG BOARD]: CRYPTO uses getStrongBoard; INDIA keeps dual.
+        // boardSigs = same canonical desk-merged main-board signals as /run —
+        // it was referenced here without being defined (ReferenceError → the
+        // preview endpoint 500'd whenever the INDIA desk was enabled).
+        boards[market] = market === 'CRYPTO'
+          ? await getStrongBoard({ limit: 6 })
+          : await getDualMtfBoard({
           market, mode: cfg.mode, holdMin: cfg.holdMin, minScore: cfg.minScore,
-          boardSigs, fx: await mtfLiveFx(),
+          boardSigs: await boardSignalsForDesk(market, deps), fx: await mtfLiveFx(),
         });
       }
       const status = mtfAutoStatus();
@@ -2718,7 +2739,9 @@ export function registerAITradingRoutes(app, deps) {
         // FUTURES + METALS + GLOBALFUTURES signals as the UI/60s/15s engine
         // paths — manual run cannot disagree with the board the user sees.
         const boardSigs = await boardSignalsForDesk(market, deps);
-        boards[market] = await getDualMtfBoard({ market, mode: cfg.mode, holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs, fx: fxLive });
+        boards[market] = market === 'CRYPTO'
+          ? await getStrongBoard({ limit: 6 })
+          : await getDualMtfBoard({ market, mode: cfg.mode, holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs, fx: fxLive });
       }
       const liveCtx = await mtfAutoLiveCtx(cfg);
       const out = await mtfAutoTick({
@@ -2906,6 +2929,22 @@ export function registerAITradingRoutes(app, deps) {
   app.get('/api/ai/crypto-lab/live/status', (_req, res) => {
     try { res.json(getCryptoLabLiveStatus()); } catch (e) { jsonError(res, 500, 'crypto lab live status failed', e); }
   });
+  // ---------------- Hourly lab loop + feedback ledger ----------------
+  // Read-only status: both desks' last hourly run + ledger summary.
+  // The hourly scheduler (scheduleLabHourly) re-runs both labs and
+  // ingests REAL closed trades (desk-isolated) every IST hour.
+  app.get('/api/ai/lab-hourly/status', (_req, res) => {
+    try {
+      const ledger = loadFeedbackLedger();
+      res.json({
+        ...labHourlyStatus(),
+        feedback: { updatedAt: ledger.updatedAt, entries: ledger.entries.length, summary: feedbackSummary(ledger.entries), strategies: computeStrategyFeedback(ledger.entries, { minN: 1 }).slice(0, 20) },
+      });
+    } catch (e) { jsonError(res, 500, 'lab hourly status failed', e); }
+  });
+  app.post('/api/ai/lab-hourly/run', async (_req, res) => {
+    try { res.json(await runLabHourly()); } catch (e) { jsonError(res, 500, 'lab hourly run failed', e); }
+  });
   // ---------------- Premium Candle Desk (Angel One premium candles) ----------------
   app.get('/api/ai/premium/board', async (req, res) => {
     try {
@@ -2956,6 +2995,16 @@ export function registerAITradingRoutes(app, deps) {
         interval: String(req.query.interval || '5'),
       }));
     } catch (e) { jsonError(res, e.status || 500, e.message || 'premium backtest failed', e); }
+  });
+  app.get('/api/ai/premium/strong-backtest', async (req, res) => {
+    try {
+      res.json(await getPremiumStrongBacktest({
+        symbol: String(req.query.symbol || 'NIFTY').toUpperCase(),
+        expiry: String(req.query.expiry || ''),
+        strike: Number(req.query.strike),
+        interval: String(req.query.interval || '5'),
+      }));
+    } catch (e) { jsonError(res, e.status || 500, e.message || 'premium strong-backtest failed', e); }
   });
   app.get('/api/ai/premium/regime', async (_req, res) => {
     try {
@@ -3440,6 +3489,14 @@ export function registerAITradingRoutes(app, deps) {
       if (port.mode === 'browser') {
         return jsonError(res, 400, 'EXEC_MODE=browser pe protection-first entry supported nahi hai (Phase 6 UI-SL pending) — api ya paper mode use karo, ya browser desk se SAPTA chalao');
       }
+      // Global kill switch (UI toggle) gates BOTH paper and api entries —
+      // canEnterNew() only sees the reconciler's own killLevel, so a
+      // UI kill-switch press must block here too.
+      try {
+        if (loadConfig()?.killSwitch === true) {
+          return res.status(423).json({ ok: false, error: 'Global kill switch ON — entries blocked' });
+        }
+      } catch { /* config unreadable — fail open only here; canEnterNew() below still gates */ }
       const { signal, plan } = req.body || {};
       const symbol = String(signal?.symbol || '').trim().toUpperCase();
       const side = String(signal?.side || '').trim().toUpperCase();
@@ -4907,7 +4964,9 @@ export function registerAITradingRoutes(app, deps) {
         // boardSig missing rehte the → even ELITE rows "main AI-BOARD ensemble
         // signal unavailable" me reject hote the, jabki UI unhe ready dikhata tha.
         const boardSigs = await boardSignalsForDesk(market, deps);
-        boards[market] = await getDualMtfBoard({ market, mode: cfg.mode, holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs, fx: fxLive });
+        boards[market] = market === 'CRYPTO'
+          ? await getStrongBoard({ limit: 6 })
+          : await getDualMtfBoard({ market, mode: cfg.mode, holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs, fx: fxLive });
       }
       await mtfAutoTick({
         boards,
@@ -5247,7 +5306,9 @@ export function registerAITradingRoutes(app, deps) {
           // 60s sweep. Missing metals/equity boardSig made the fastest entry
           // path reject even ELITE rows with "ensemble signal unavailable".
           const boardSigs = await boardSignalsForDesk(market, depsForSignals());
-          boards[market] = await getDualMtfBoard({ market, mode: cfg.mode, holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs, fx: fxLive }).catch(() => null);
+          boards[market] = market === 'CRYPTO'
+            ? await getStrongBoard({ limit: 6 }).catch(() => null)
+            : await getDualMtfBoard({ market, mode: cfg.mode, holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs, fx: fxLive }).catch(() => null);
         }
         await mtfAutoTick({
           boards,
@@ -5301,7 +5362,7 @@ export function registerAITradingRoutes(app, deps) {
       const fxLive = await mtfLiveFx();
       const deps = depsForSignals();
       const outBoards = [];
-      const cryptoB = await getDualMtfBoard({ market: 'CRYPTO', mode: cfg.mode || 'INTRADAY', holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs: await boardSignalsForDesk('CRYPTO', deps), fx: fxLive }).catch(() => null);
+      const cryptoB = await getStrongBoard({ limit: 6 }).catch(() => null);
       if (cryptoB) outBoards.push(cryptoB);
       if (isNseOpen()) {
         const indiaB = await getDualMtfBoard({ market: 'INDIA', mode: cfg.mode || 'INTRADAY', holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs: await boardSignalsForDesk('INDIA', deps), fx: fxLive }).catch(() => null);
@@ -5582,4 +5643,9 @@ export function registerAITradingRoutes(app, deps) {
   // Bot Lab scheduler: NIFTY/SENSEX F&O backtest, market-closed only,
   // ~16:30 and ~20:30 IST (daily max 2 runs, guarded inside).
   try { scheduleFnoBacktestDaily(); } catch { /* scheduler is non-fatal */ }
+
+  // Hourly lab loop: every IST hour both labs re-run + ingest the
+  // previous hour's REAL closed trades into the feedback ledger.
+  // Desk-isolated: F&O ← nse-fno-state, CoinDCX ← mtf-auto book.
+  try { scheduleLabHourly(); } catch { /* scheduler is non-fatal */ }
 }

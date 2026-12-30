@@ -56,7 +56,7 @@ function boardFixture(over: Record<string, unknown> = {}) {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
+      plan: { entry: 100, stopLoss: 97.5, t1: 102.5, t2: 104 },
       ...over,
     }],
   };
@@ -125,7 +125,7 @@ describe('MTF TP1 fix — sizing preserves planner reward geometry', () => {
       ok: true, symbol: 'XAU', market: 'METALS', mode: 'PRIMARY_5M',
       superScore: 91, tier: 'ELITE', side: 'SHORT', dir: -1,
       context: { volClass: 'LOW', atrPct: 0.65 },
-      plan: { entry: 3594.67, stopLoss: 3623.36, t1: 3564.55, t2: 3521.51 },
+      plan: { entry: 3594.67, stopLoss: 3684.54, t1: 3500.31, t2: 3365.50 },
     } as never, { totalWalletINR: 10000, userMaxDeployPct: 45 });
     expect(preview.rrT1).toBeCloseTo(1.05, 2);
     expect(preview.rrT2).toBeCloseTo(2.55, 2);

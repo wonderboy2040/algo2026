@@ -229,7 +229,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
             side: 'LONG',
             grade: 'STRONG',
             confidence: 88,
-            plan: { entry: 65000, stopLoss: 64200, target1: 66200, target2: 67500 },
+            plan: { entry: 65000, stopLoss: 63375, target1: 66200, target2: 67500 },
           },
         ],
       }),
@@ -327,7 +327,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
           winRatePct: 95,
           worldIndicators: { alignedCount: 9 },
           aiGuard: { verdict: '3/3 FREELMAPI AI LOCK' },
-          plan: { entry: 67500, stopLoss: 66800, t1: 68400, t2: 69500 },
+          plan: { entry: 67500, stopLoss: 65812.5, t1: 68400, t2: 69500 },
         },
       ],
       metalsRows: [
@@ -340,7 +340,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
           winRatePct: 95,
           worldIndicators: { alignedCount: 9 },
           aiGuard: { verdict: '3/3 FREELMAPI AI LOCK' },
-          plan: { entry: 2745, stopLoss: 2730, t1: 2765, t2: 2790 },
+          plan: { entry: 2745, stopLoss: 2676.38, t1: 2765, t2: 2790 },
         },
       ],
       equitySimRows: [
@@ -353,7 +353,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
           winRatePct: 92,
           worldIndicators: { alignedCount: 8 },
           aiGuard: { verdict: '2/3 FREELMAPI AI STRONG' },
-          plan: { entry: 138.5, stopLoss: 136.2, t1: 141.0, t2: 144.5 },
+          plan: { entry: 138.5, stopLoss: 135.037, t1: 141.0, t2: 144.5 },
         },
       ],
     });
@@ -372,13 +372,11 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
     expect(tgDmTxt).toContain('95% deploy');
     expect(inferDesk('XAU gold perp signal batao')).toBe('crypto');
 
+    // IndiaIntradayTab merged into CoinDcxTab — assert the surviving tab.
     const cxSrc = fs.readFileSync(path.resolve('src/components/tabs/CoinDcxTab.tsx'), 'utf8');
-    const inSrc = fs.readFileSync(path.resolve('src/components/tabs/IndiaIntradayTab.tsx'), 'utf8');
     // v21.23.3 HONESTY: "95% Win-Rate Target" header claim hataya — ab ledger-calibrated
     expect(cxSrc).toContain('10 World Top Indicators (Ledger-Calibrated Win-Rate)');
-    expect(inSrc).toContain('10 World Top Indicators (Ledger-Calibrated Win-Rate)');
     expect(cxSrc).not.toContain('95% Win-Rate');
-    expect(inSrc).not.toContain('95% Win-Rate');
   });
 
   it('8) All 8 Institutional Top Indicators (SMC, Liquidity Sweep/Trap, Volume Profile, FVG, ICT, EMA, Supply/Demand, Price Action) & Pakka LONG/SHORT Direction Lock work with Trap Veto', async () => {
@@ -456,7 +454,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
       worldIndicators: worldOnTrapLong,
       context: { dir: 1, score: 80, trend: 'UP', structure: 'HH-HL', adx: 25, rsi: 58 },
       trigger: { dir: -1, score: 50, broke: false, opposingFlow: true, reversalRisk: true },
-      plan: { entry: 100, stopLoss: 98.5, t1: 101.5, t2: 103, stopPct: 1.5, netRR: { t1: 0.85, t2: 1.75 } },
+      plan: { entry: 100, stopLoss: 97.5, t1: 101.5, t2: 103, stopPct: 1.5, netRR: { t1: 0.85, t2: 1.75 } },
       tfFit: { verdict: 'GOOD', ratioT1: 1.5, note: 'good' },
       costs: { costR: 0.1, roundTripPct: 0.1 },
     };
@@ -544,7 +542,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
             counterTrend: false,
             grade: 'A',
             costR: 0.1,
-            plan: { entry: 150, stopLoss: 147, t1: 154.5, t2: 159 },
+            plan: { entry: 150, stopLoss: 146.25, t1: 154.5, t2: 159 },
           }],
         },
       },
@@ -683,12 +681,11 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
     expect(falseCloseCalled).toBe(false);
     expect(mtfAutoStatus().deepMonitor.activeCount).toBe(1);
 
-    // 3. Verify permanent removal of the 4 sections from both CoinDcxTab.tsx and IndiaIntradayTab.tsx
+    // 3. Verify permanent removal of the 4 sections from CoinDcxTab.tsx
+    // (IndiaIntradayTab merged into CoinDcxTab).
     const cxSrc = fs.readFileSync(path.resolve('src/components/tabs/CoinDcxTab.tsx'), 'utf8');
-    const inSrc = fs.readFileSync(path.resolve('src/components/tabs/IndiaIntradayTab.tsx'), 'utf8');
     for (const removed of ['ExpertPicksPanel', 'TopPicksPanel', 'ManualTradeMonitor', 'ReversalPanel', 'cx-expert', 'cx-top5', 'cx-manual', 'cx-reversal', 'in-expert', 'in-top5', 'in-manual']) {
       expect(cxSrc).not.toContain(removed);
-      expect(inSrc).not.toContain(removed);
     }
   });
 
@@ -800,7 +797,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
           grade: 'A',
           autoEligible: true,
           autoBlockers: [],
-          plan: { entry: 150, stopLoss: 147, t1: 154, t2: 158 },
+          plan: { entry: 150, stopLoss: 146.25, t1: 154, t2: 158 },
         },
         {
           ok: true,
@@ -823,7 +820,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
           grade: 'A',
           autoEligible: true,
           autoBlockers: [],
-          plan: { entry: 2500, stopLoss: 2540, t1: 2450, t2: 2400 },
+          plan: { entry: 2500, stopLoss: 2562.5, t1: 2450, t2: 2400 },
         },
       ],
     };
@@ -1250,7 +1247,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
               autoBlockers: [],
               rr: 2.2,
               holdMin: 60,
-              plan: { entry: 20.0, stopLoss: 19.6, t1: 20.6, t2: 21.0, rr: 2.2, tfFit: 'GOOD' },
+              plan: { entry: 20.0, stopLoss: 19.5, t1: 20.6, t2: 21.0, rr: 2.2, tfFit: 'GOOD' },
             },
           ],
         },
@@ -1315,7 +1312,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
               trapVeto: false,
               zoneWallVeto: false,
               reversalRisk: false,
-              plan: { entry: 75000, stopLoss: 74200, t1: 76200, t2: 77500 },
+              plan: { entry: 75000, stopLoss: 73125, t1: 76200, t2: 77500 },
             },
           ],
           metalsRows: [
@@ -1331,7 +1328,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
               trapVeto: false,
               zoneWallVeto: false,
               reversalRisk: false,
-              plan: { entry: 2950, stopLoss: 2925, t1: 2985, t2: 3020 },
+              plan: { entry: 2950, stopLoss: 2876.25, t1: 2985, t2: 3020 },
             },
           ],
           equitySimRows: [
@@ -1347,7 +1344,7 @@ describe('v21.22.0 — 9-Point Superintelligence Upgrade', () => {
               trapVeto: false,
               zoneWallVeto: false,
               reversalRisk: false,
-              plan: { entry: 140, stopLoss: 143, t1: 136, t2: 132 },
+              plan: { entry: 140, stopLoss: 143.5, t1: 136, t2: 132 },
             },
           ],
         },

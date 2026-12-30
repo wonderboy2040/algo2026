@@ -45,6 +45,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isNseMarketOpen, freshEntriesAllowedFor, dayKeyFor, istDayKey } from '../intraday/time.js';
 import { dualAutoCandidates, closedCandlesFor, ensureMtfLedgerHydrated } from './mtfDualBoard.js';
+import { strongAutoCandidates } from './strongBoard.js';
 import { PLAN_MODES } from './tradePlanner.js';
 // v21.55.1 [TF-KEYED CLOSED CANDLE CACHE]: a closed-bar set is only valid
 // for the TF it was fetched on — a 15m series must never feed a 5m
@@ -110,7 +111,7 @@ import {
 import {
   normalizeGuardMode, evaluateEntryGuards, evaluateReversalGuardV2,
   evaluateRunnerAfterTp2, evaluateStallExit, buildScoreCalibration,
-  evaluateAdverseProtectiveExit, classifyPullbackVsReversal,
+  evaluateAdverseProtectiveExit, classifyPullbackVsReversal, classifyPullbackPhase,
 } from './tradeGuards.js';
 // v21.29.0 [R11 VALIDATION HARNESS] — shadow evidence + acceptance gates.
 import { recordShadowDecision, shadowHarnessView } from './shadowHarness.js';
@@ -238,6 +239,20 @@ export const MTF_AUTO_DEFAULTS = {
   maxLeverage: 0,                  // 0 = wallet-tier leverage as-is; >0 = hard cap
   maxWalletDeployPct: 0,           // 0 = config walletDeployPct as-is; >0 = hard cap
   dailyLossPct: 0,                 // 0 = off; >0 = new-entry stop after -X% day
+  // v21.55.0 [FIXED ₹ DAILY PROFIT-BOOK + LOSS CAP — CoinDCX paper & live]:
+  // user spec: wallet amount set karo, phir FIXED ₹ profit-book target aur
+  // FIXED ₹ today-loss cap; dono me se koi bhi hit hote hi NAYI entries
+  // (auto + manual + UC flip) band — khule positions ka deep monitor/SL
+  // management chalta rehta hai (jo profit/loss pehle se pakka ho raha hai).
+  // 0 = off (legacy % cap / no target). PAPER aur LIVE alag-alag ledger:
+  // paper caps sirf paper rows (virtual wallet), live caps sirf LIVE rows.
+  // P&L hamesha ₹ me convert hota hai (USDT/USDC rows: pnl × fxUsed).
+  dailyProfitBookINR: 0,           // 0 = off; >0 = target profit ₹ (day hit → stop)
+  dailyLossCapINR: 0,              // 0 = off; >0 = fixed today-loss ₹ (hit → stop)
+  paperDailyProfitBookINR: 0,       // PAPER (virtual wallet) target, 0 = shared dailyProfitBookINR
+  paperDailyLossCapINR: 0,         // PAPER loss cap, 0 = shared dailyLossCapINR
+  liveDailyProfitBookINR: 0,       // LIVE target, 0 = shared dailyProfitBookINR
+  liveDailyLossCapINR: 0,          // LIVE loss cap, 0 = shared dailyLossCapINR
   mode: 'PRIMARY_5M',           // 5m → 5m primary (both context + trigger on 5m)
   holdMin: null,                // null → mode ka default (PRIMARY_5M 30 / INTRADAY 45 / SWING 120 / SCALP 25)
   // v21.51.0 [LIQUID-UNIVERSE + PAKKA FILTER — CONFIG-PLUMBED]: dono keys pehle
@@ -254,11 +269,15 @@ export const MTF_AUTO_DEFAULTS = {
   superSizingEnabled: false,        // CoinDCX MTF Board UI arms true; legacy tests keep false unless set
   paperWalletAmountINR: null,       // Manual Virtual Paper Wallet INR (null = fallback to walletAmountINR)
   mtfStrictFilter: true,
-  minScore: 75,                    // user spec: 75+ ACTION/STRONG
+  minScore: 65,                    // operator-tunable floor (ACTION 65+); lowered from 80
   // v21.41.0 [STRONG/ELITE-ONLY AUTO]: default ON — auto entries (paper AND
   // live) require tier STRONG/ELITE (or superScore >= 80). `false` restores
   // the legacy floor-only eligibility (env MTF_AUTO_STRONG_ONLY=0 window).
-  autoStrongOnly: true,
+  autoStrongOnly: false,           // operator: ACTION-tier (65+) rows tradeable when minScore allows
+  // v21.57+ [FUTURES STOP-DISTANCE GATE]: dualAutoCandidates blocks FUTURES
+  // rows whose stop is < this % of entry (ledger: tight stops = dominant
+  // STOP-LOSS loss source). Default 2.0; 0 disables. FUTURES only.
+  futuresStopMinPct: 2.0,
   // v21.44.2 [LEAN ENTRY LANE] (operator decision 2026-11-24): one switch that
   // simplifies the auto-trade entry lane — the measured over-blocking was
   // concentrated in the candidate AND-bar (aiGuard/trap/zone/counterTrend
@@ -281,6 +300,9 @@ export const MTF_AUTO_DEFAULTS = {
   // quality gate (negative MC EV, counter-HTF fidelity, structure-break,
   // late-wave) and let weak entries through to SL. Now opt-in only
   // (`leanEntryLane: true` or MTF_LEAN_ENTRY_LANE=1 re-enables it).
+  // v21.56+ [SINGLE-LANE]: lean no longer shadows quality gates (see
+  // resolveLeanLaneModes), so default stays OFF — a single unified lane:
+  // 80+ floor, STRONG/ELITE tier, all gates at operator mode.
   leanEntryLane: false,
   riskPerTradeINR: 2000,           // per-trade risk budget (qty = risk ÷ |entry−SL|)
   maxPositionsINR: 100000,         // total OPEN notional budget (linked trades)
@@ -330,6 +352,7 @@ export const MTF_AUTO_DEFAULTS = {
   // never trade quality. Safe default OFF.
   universalTradeAll: false,
   cooldownMin: 30,                 // per symbol
+  flipPauseMin: 10,                // v21.58: trend-flip pause (STRONG board) — 0 = OFF
   desks: { india: true, crypto: true },
   timeStopEnabled: true,
   // v21.17.0: crypto rows ab USDT domain me hain (MTF board fix) — risk ₹
@@ -571,7 +594,13 @@ export const MTF_AUTO_DEFAULTS = {
   adverseProtectiveThresholdR: -0.35,
   adverseProtectiveNeverGreenR: -0.20,
   adverseProtectiveFloorR: -1.0,
-  adverseProtectivePeakRMax: 1.0,
+  adverseProtectivePeakRMax: 0.5,
+  // v21.56+ [APX VELOCITY GEAR]: super-agent 12s-window adverse velocity
+  // relaxes the APX cut line one gear (default −0.18R) instead of waiting
+  // for board/RV2 contra-signal. Opt-out via `false`; threshold must stay
+  // earlier (less negative) than adverseProtectiveThresholdR.
+  adverseProtectiveVelocityGear: true,
+  adverseProtectiveVelocityThresholdR: -0.18,
   // v21.52.0 [SUPERINTEL PROFITABILITY TUNING]: opt-in pre-TP1 arm/buffer/
   // age/cushion overrides + runner time-stop shield + entry fee-cost cap.
   // Neutral defaults keep pure unit-test baselines untouched; runtime config
@@ -581,6 +610,11 @@ export const MTF_AUTO_DEFAULTS = {
   preTp1BufferRFloor: 0,
   preTp1MinAgeMs: 0,
   preTp1MinCushionR: 0,
+  // v21.56+ [FEE-COVER NET CUSHION]: capped trail stops must clear
+  // feeFloor + this R (default 0.08) — below it the exit donates both
+  // taker fees for a dust gross profit (live evidence: 14 TRAILED_SL
+  // exits, fee ate 54% of gross). Set 0 to restore legacy behavior.
+  preTp1MinNetCushionR: 0.08,
   // v21.53.0 [SMART 2-LAYER SL TRAIL] — user-approved 5-point design. Separate
   // flag from legacy `preTp1Trail` (stays untouched): hard catastrophic SL +
   // closed-candle soft trail with pullback structure-hold, noise band /
@@ -627,6 +661,11 @@ export const MTF_AUTO_DEFAULTS = {
   // Scope `live` keeps paper/site behaviour and backtests byte-identical;
   // `all` applies it to paper too. Env: SIGNAL_FIDELITY / SIGNAL_FIDELITY_SCOPE.
   signalFidelity: 'enforce',
+  // v21.56+ [FIDELITY HARD ENFORCE]: when true, a fidelity wouldBlock is
+  // a FORCE veto — it blocks entry ALONE (even under leanEntryLane, which
+  // otherwise forces every quality gate to measure-only shadow). Set
+  // false to restore lean/consensus behavior (fidelity votes only).
+  fidelityGateEnforce: false,
   signalFidelityScope: 'live',
   signalFidelityMinSoft: 1,
   signalFidelityAdxFloor: 20,
@@ -659,13 +698,22 @@ const UC_FLIP_MAX_PER_SYMBOL_PER_DAY = 4;
 const UC_FLIP_MIN_AGE_MS_LIVE = 60_000;   // LIVE: order-fill latency + instant noise guard
 const UC_FLIP_MIN_AGE_MS_PAPER = 30_000;  // paper: thoda kam strict
 const CLAMPS = {
-  minScore: [Number(SUPER_TIERS.ACTION), 95],
+  // Score floor is operator-tunable down to ACTION (65): 65-79 ACTION
+  // rows can be auto-tradeable when the operator lowers minScore.
+  // (Was clamped to STRONG 80 — lowered by operator request.)
+  minScore: [Number(SUPER_TIERS.ACTION) || 65, 95],
   riskPerTradeINR: [100, 25000],
   riskPerTradePct: [0, 2],
   maxRiskPerTradePct: [0.1, 2],
   maxLeverage: [0, 20],
   maxWalletDeployPct: [0, 100],
   dailyLossPct: [0, 10],
+  dailyProfitBookINR: [0, 10000000],
+  dailyLossCapINR: [0, 10000000],
+  paperDailyProfitBookINR: [0, 10000000],
+  paperDailyLossCapINR: [0, 10000000],
+  liveDailyProfitBookINR: [0, 10000000],
+  liveDailyLossCapINR: [0, 10000000],
   maxPositionsINR: [1000, 1000000],
   maxNotionalPerTradeINR: [1000, 500000],
   maxTradesPerDay: [0, 25],         // 0 = unlimited (user spec)
@@ -675,6 +723,7 @@ const CLAMPS = {
   metalsWalletDeployPct: [10, 100], // v21.36.9: per-metals-trade wallet split
   universalLiveFloor: [50, 95],      // v21.35.7: 50 = all board signals eligible; 95 = elite-only
   cooldownMin: [5, 720],
+  flipPauseMin: [0, 60],
   inrPerUsdt: [40, 150],
   walletAmountINR: [500, 10000000],
   walletDeployPct: [5, 100],
@@ -682,10 +731,13 @@ const CLAMPS = {
   aboveTenKLeverage: [1, 20],
   postSuccessCooldownMin: [0, 120],   // v21.23.6: 0 = cooldown OFF; max 2h
   superAgentMinLossR: [-0.90, -0.10], // v21.26.0: confirmed adverse par minimal-loss line
+  futuresStopMinPct: [0, 10], // v21.55: 0 = stop-distance gate OFF; default 2.0 (dualAutoCandidates)
   adverseProtectiveThresholdR: [-0.90, -0.10],
   adverseProtectiveNeverGreenR: [-0.85, -0.05],
+  adverseProtectiveVelocityThresholdR: [-0.40, -0.05],
   preTp1ArmRFloor: [0, 1.5],
   preTp1BufferRFloor: [0, 0.6],
+  preTp1MinNetCushionR: [0, 0.4],
   preTp1MinAgeMs: [0, 600_000],
   preTp1MinCushionR: [0, 0.8],
   smartSlArmR: [0.30, 2.0],
@@ -1024,6 +1076,7 @@ function _sanitizeCfg(cfg) {
   out.stallExit = normalizeGuardMode(cfg.stallExit, 'off');
   // v21.46.x [ADVERSE-PROTECTIVE EXIT] — shadow baseline; runtime config enables 'enforce'.
   out.adverseProtectiveExit = normalizeGuardMode(cfg.adverseProtectiveExit, 'shadow');
+  out.adverseProtectiveVelocityGear = cfg.adverseProtectiveVelocityGear !== false;
   // v21.46.x [FAST-EXIT TRIPWIRE] — shadow default (detect-only, no early close).
   out.fastExitLane = normalizeGuardMode(cfg.fastExitLane, 'shadow');
   // v21.46.x [PULLBACK-vs-REVERSAL DISCRIMINATOR] — ENFORCE default (the
@@ -1050,6 +1103,7 @@ function _sanitizeCfg(cfg) {
   // allowlist: unknown/legacy values fall back to `live`, so paper and the
   // site's manual lane can never be blocked by accident.
   out.signalFidelity = normalizeGuardMode(cfg.signalFidelity, 'enforce');
+  out.fidelityGateEnforce = cfg.fidelityGateEnforce === true;
   out.signalFidelityScope = String(cfg.signalFidelityScope || 'live').trim().toLowerCase() === 'all' ? 'all' : 'live';
   out.lossChurnLock = normalizeGuardMode(cfg.lossChurnLock, 'enforce');
   out.lossChurnScope = String(cfg.lossChurnScope || 'live').trim().toLowerCase() === 'all' ? 'all' : 'live';
@@ -1148,13 +1202,14 @@ export function metalsLeverageFor(cfg = MTF_AUTO_DEFAULTS, symbol = '') {
 }
 
 /**
- * Exact user gate: PAKKA + triggerFired + superScore ≥ minScore (75).
+ * Exact user gate: PAKKA + triggerFired + superScore ≥ minScore (80+).
  * PAKKA = directionVerified && no trap/zone-wall/side-conflict veto.
  * Returns reasons for the UI/lastTick near-miss line.
  */
 export function metalsEntryGate(row, cfg = MTF_AUTO_DEFAULTS) {
   const score = Number(row?.superScore);
-  const minScore = Math.max(75, Number(cfg?.minScore) || 75);
+  // Operator-tunable floor: cfg.minScore (clamped to ACTION 65+ in CLAMPS).
+  const minScore = Math.max(65, Number(cfg?.minScore) || 80);
   const side = String(row?.side || '').toUpperCase();
   const pakka = (side === 'LONG' || side === 'SHORT')
     && row?.directionVerified === true
@@ -1272,6 +1327,21 @@ export function computeEffectiveRiskCaps(cfg = MTF_AUTO_DEFAULTS, walletINR = nu
 
   const dailyLossPct = clampN(cfg?.dailyLossPct, 0, 10, 0);
   const dailyLossCapINR = dailyLossPct > 0 ? Math.round(wallet * dailyLossPct) / 100 : null;
+  // v21.55.0: fixed ₹ caps — wallet % se independent. Lane-specific value
+  // (live*/paper*) set ho to wahi; warna shared daily* value dono lanes ko.
+  const dailyProfitBookINR = clampN(cfg?.dailyProfitBookINR, 0, 10000000, 0) || null;
+  const fixedDailyLossCapINR = clampN(cfg?.dailyLossCapINR, 0, 10000000, 0) || null;
+  const laneFixed = (lane) => {
+    const profit = lane === 'live'
+      ? (clampN(cfg?.liveDailyProfitBookINR, 0, 10000000, 0) || dailyProfitBookINR)
+      : (clampN(cfg?.paperDailyProfitBookINR, 0, 10000000, 0) || dailyProfitBookINR);
+    const loss = lane === 'live'
+      ? (clampN(cfg?.liveDailyLossCapINR, 0, 10000000, 0) || fixedDailyLossCapINR)
+      : (clampN(cfg?.paperDailyLossCapINR, 0, 10000000, 0) || fixedDailyLossCapINR);
+    return { profit: profit || null, loss: loss || null };
+  };
+  const laneFixedPaper = laneFixed('paper');
+  const laneFixedLive = laneFixed('live');
 
   return {
     walletINR: +wallet.toFixed(2),
@@ -1289,6 +1359,88 @@ export function computeEffectiveRiskCaps(cfg = MTF_AUTO_DEFAULTS, walletINR = nu
     effectiveWalletDeployPct,
     dailyLossPct,
     dailyLossCapINR,
+    dailyProfitBookINR,
+    fixedDailyLossCapINR,
+    paperDailyProfitBookINR: laneFixedPaper.profit,
+    paperDailyLossCapINR: laneFixedPaper.loss,
+    liveDailyProfitBookINR: laneFixedLive.profit,
+    liveDailyLossCapINR: laneFixedLive.loss,
+  };
+}
+
+/** Convert a book row's realized pnl (native ccy) to ₹. USDT/USDC rows
+ *  carry `fxUsed` (₹ per USDT at entry); INR rows are already ₹. */
+export function bookPnlToINR(b) {
+  if (b?.pnl == null || !Number.isFinite(Number(b.pnl))) return 0; // unknown pnl → no contribution
+  const pnl = Number(b.pnl);
+  const ccy = String(b?.ccy || '').toUpperCase();
+  if (ccy === 'USDT' || ccy === 'USDC') {
+    const fx = Number(b?.fxUsed) > 0 ? Number(b.fxUsed) : (Number(b?.fxRate) > 0 ? Number(b.fxRate) : null);
+    return fx ? pnl * fx : null; // unknown fx → exclude, never fabricate ₹
+  }
+  return pnl;
+}
+
+/** v21.55.0: CLOSED rows ka ₹ realized P&L — session-aware, desk-day aware.
+ *  PAPER ledger = non-LIVE rows; LIVE ledger = isLiveSessionEntry rows.
+ *  Open rows kabhi count nahi hote (realized hi cap lagata hai — unrealized
+ *  profit pe entry band karna premature hota, loss pe bhi sirf booked loss). */
+function _dailyRealizedPnlINRForSession({ liveOnly = false, now = Date.now(), excludeRow = null } = {}) {
+  let sum = 0;
+  for (const b of _loadState().book || []) {
+    if (String(b?.status || '').toUpperCase() !== 'CLOSED') continue;
+    if (liveOnly && !isLiveSessionEntry(b)) continue;
+    if (!liveOnly && isLiveSessionEntry(b)) continue;
+    if (b.dayKey !== dayKeyFor(b.market, new Date(now))) continue;
+    // v21.56+ [FLIP CLOSE-AWARE]: the just-closed protective-exit row is
+    // excluded by identity when a flip-reverse asks "am I over the cap?"
+    // — its loss is what justified the flip, not a fresh entry risk.
+    if (excludeRow && excludeRow.paperId != null && b.paperId != null && String(b.paperId) === String(excludeRow.paperId)) continue;
+    if (excludeRow && Number(excludeRow.openedAt) > 0 && String(b.symbol || '').toUpperCase() === String(excludeRow.symbol || '').toUpperCase() && Number(b.openedAt) === Number(excludeRow.openedAt)) continue;
+    const inr = bookPnlToINR(b);
+    if (inr == null) continue;
+    sum += inr;
+  }
+  return Math.round(sum * 100) / 100;
+}
+
+/** v21.55.0: daily caps state for one lane. `caps` = computeEffectiveRiskCaps
+ *  output (already lane-agnostic fixed values); lane picked by caller.
+ *  Returns null when neither fixed ₹ cap nor % loss cap is set.
+ *  `stopped` = profit target hit OR loss cap hit (either stops NEW entries). */
+export function evaluateDailyCaps(cfg = loadMtfAutoConfig(), { liveOnly = false, now = Date.now(), excludeRow = null } = {}) {
+  const wallet = liveOnly
+    ? (Number(cfg?.walletAmountINR) > 0 ? Number(cfg.walletAmountINR) : 10000)
+    : (Number(cfg?.paperWalletAmountINR) > 0 ? Number(cfg.paperWalletAmountINR) : (Number(cfg?.walletAmountINR) > 0 ? Number(cfg.walletAmountINR) : 10000));
+  const caps = computeEffectiveRiskCaps(cfg, wallet);
+  const profitTarget = liveOnly ? caps.liveDailyProfitBookINR : caps.paperDailyProfitBookINR;
+  const fixedLossCap = liveOnly ? caps.liveDailyLossCapINR : caps.paperDailyLossCapINR;
+  const pctLossCap = liveOnly ? caps.dailyLossCapINR : null; // % cap is a LIVE-wallet concept
+  if (profitTarget == null && fixedLossCap == null && pctLossCap == null) return null;
+  const realizedINR = _dailyRealizedPnlINRForSession({ liveOnly, now, excludeRow });
+  const profitHit = profitTarget != null && realizedINR >= profitTarget;
+  const fixedLossHit = fixedLossCap != null && realizedINR <= -fixedLossCap;
+  const pctLossHit = pctLossCap != null && realizedINR <= -pctLossCap;
+  const lossHit = fixedLossHit || pctLossHit;
+  const stopped = profitHit || lossHit;
+  return {
+    liveOnly: !!liveOnly,
+    dayKey: dayKeyFor('CRYPTO', new Date(now)),
+    walletINR: wallet,
+    realizedINR,
+    profitTargetINR: profitTarget,
+    fixedLossCapINR: fixedLossCap,
+    pctLossCapINR: pctLossCap,
+    profitHit,
+    lossHit,
+    fixedLossHit,
+    pctLossHit,
+    stopped,
+    reason: profitHit
+      ? `profit-book target hit (₹${realizedINR.toFixed(2)} >= ₹${profitTarget})`
+      : lossHit
+        ? `daily loss cap hit (₹${realizedINR.toFixed(2)} <= -₹${fixedLossHit ? fixedLossCap : pctLossCap})`
+        : null,
   };
 }
 
@@ -1448,7 +1600,8 @@ export function evaluateManualEntryGates({
   if (row?.trendFollowConflict === true || (row?.trendFollow?.available && sideNorm && row.trendFollow.dir !== 0 && ((sideNorm === 'LONG' && row.trendFollow.dir === -1) || (sideNorm === 'SHORT' && row.trendFollow.dir === 1)))) {
     blockers.push(`real-time trend-follow opposite (${row?.trendFollow?.verdict || 'conflict'} vs ${sideNorm})`);
   }
-  if (row?.trendFollow?.isChop === true) {
+  // PAPER: chop is a regime flag, not a hard veto (live keeps it hard).
+  if (row?.trendFollow?.isChop === true && isLiveLane) {
     blockers.push('sideways chop regime (low ER/ADX) — wait for clean breakout');
   }
   if (row?.trendFollow?.counterAnchor === true || row?.trendFollow?.entryTiming?.action === 'WAIT_ANCHOR') {
@@ -1552,6 +1705,16 @@ export function evaluateManualEntryGates({
       telemetry.lossPause = pause;
       if (pause.blocked) blockers.push(pause.reason);
     } catch { /* fail-open */ }
+  }
+
+  // 0) v21.55.0 DAILY PROFIT-BOOK / LOSS-CAP — manual clicks bhi nayi entry
+  //    hain: fixed ₹ target ya loss cap hit ho to manual PAPER/LIVE dono
+  //    band. (Auto tick ke 1a gate jaisa hi, lane = click ki lane.)
+  {
+    const cap = evaluateDailyCaps(c, { liveOnly: isLiveLane, now });
+    if (cap?.stopped) {
+      blockers.push(`daily ${laneLbl} stop: ${cap.reason} — no new entries today (${cap.dayKey})`);
+    }
   }
 
   // 6) Concurrency cap — manual PAPER clicks respect the same book cap the
@@ -1873,6 +2036,51 @@ const _entryDedupStore = (() => {
   return s;
 })();
 const BOARD_ROW_SNAPSHOT_TTL_MS = 120_000;
+// v21.56+ [APX VELOCITY GEAR — SWEEP LANE]: record one fresh quote per open
+// position per sweep tick, then test whether the last 60s moved against
+// the trade's side with the same hard/soft+consecutive shape the super-agent
+// uses on its 12s window (hard 0.35% outright, or 0.18% + ≥3 consecutive
+// adverse steps over ≥30s). The gear only RELAXES the APX cut line one
+// notch (−0.20R → velocityThresholdR) — never a standalone exit, and only
+// when cfg.adverseProtectiveVelocityGear !== false.
+function _recordSweepVelocitySample(market, symbol, price, now) {
+  if (!(Number(price) > 0) || !Number.isFinite(Number(now))) return;
+  const key = `${String(market || '').toUpperCase()}|${String(symbol || '').toUpperCase()}`;
+  const arr = _sweepPriceHistory.get(key) || [];
+  arr.push({ at: Number(now), price: Number(price) });
+  while (arr.length > SWEEP_VELOCITY_MAX_SAMPLES) arr.shift();
+  while (arr.length > 2 && now - arr[0].at > SWEEP_VELOCITY_WINDOW_MS) arr.shift();
+  _sweepPriceHistory.set(key, arr);
+  if (_sweepPriceHistory.size > 64) {
+    const firstKey = _sweepPriceHistory.keys().next().value;
+    if (firstKey !== undefined) _sweepPriceHistory.delete(firstKey);
+  }
+}
+function _sweepVelocityAdverse(market, symbol, side, now) {
+  const arr = _sweepPriceHistory.get(`${String(market || '').toUpperCase()}|${String(symbol || '').toUpperCase()}`);
+  if (!arr || arr.length < 3) return false;
+  const recent = arr.filter(s => now - s.at <= SWEEP_VELOCITY_WINDOW_MS);
+  if (recent.length < 3) return false;
+  const first = recent[0];
+  const last = recent[recent.length - 1];
+  if (!(first.price > 0)) return false;
+  const spanMs = last.at - first.at;
+  if (spanMs < SWEEP_VELOCITY_MIN_SPAN_MS) return false;
+  const isLong = String(side || '').toUpperCase() === 'LONG';
+  const movePct = isLong
+    ? (first.price - last.price) / first.price
+    : (last.price - first.price) / first.price;
+  if (!(movePct > 0)) return false;
+  if (movePct >= SWEEP_VELOCITY_HARD_MOVE_PCT) return true;
+  if (movePct < SWEEP_VELOCITY_MIN_MOVE_PCT) return false;
+  let consecutive = 0;
+  for (let i = recent.length - 1; i > 0; i--) {
+    const adverseStep = isLong ? recent[i].price < recent[i - 1].price : recent[i].price > recent[i - 1].price;
+    if (!adverseStep) break;
+    consecutive++;
+  }
+  return consecutive >= SWEEP_VELOCITY_CONSECUTIVE;
+}
 // v21.26.0 AI SUPER AGENT runtime (memory only — never persisted):
 //   • exit locks stop the 15s/60s deep-monitor sweep from double-closing a
 //     position while the tick agent is already mid-close;
@@ -1881,6 +2089,18 @@ const BOARD_ROW_SNAPSHOT_TTL_MS = 120_000;
 const _superAgentExitLocks = new Set();
 const _superAgentRuntime = new Map();
 let _superAgentLastPersistAt = 0;
+// v21.56+ [APX VELOCITY GEAR — SWEEP LANE]: per-symbol price history for the
+// 15s sweep's velocity confirmation (the super-agent's 12s rolling window
+// does not exist on this lane — each sweep tick only sees ONE fresh quote).
+// Bounded: newest sample per (market|symbol), FIFO-pruned to the window.
+// Memory only — never persisted, reset with the module state on restart.
+const _sweepPriceHistory = new Map(); // `${market}|${symbol}` → [{ at, price }]
+const SWEEP_VELOCITY_WINDOW_MS = 60_000; // 15s sweep ⇒ ~4 samples per window
+const SWEEP_VELOCITY_MIN_SPAN_MS = 30_000; // need ≥2 intervals of evidence
+const SWEEP_VELOCITY_MIN_MOVE_PCT = 0.0018; // 0.18% adverse (matches super-agent)
+const SWEEP_VELOCITY_HARD_MOVE_PCT = 0.0035; // 0.35% adverse = confirmed outright
+const SWEEP_VELOCITY_CONSECUTIVE = 3; // ≥3 consecutive adverse steps
+const SWEEP_VELOCITY_MAX_SAMPLES = 8;
 function _rememberBoardRow(symbol, row, now) {
   const key = String(symbol || '').toUpperCase();
   if (!key || !row) return;
@@ -2086,16 +2306,29 @@ export function resolveLeanLaneModes(cfg = {}) {
   const lean = leanEnv
     ? !['0', 'false', 'off', 'no', 'disabled'].includes(leanEnv)
     : c.leanEntryLane === true;
-  const metals = c.metalsOnly === true;
-  const consensusMode = lean ? 'shadow' : entryQualityConsensusMode();
-  const mcMode = (lean || metals) ? 'shadow' : mcOddsGateMode();
-  const boMode = (lean || metals) ? 'shadow' : breakoutConfirmGateMode();
-  const lwMode = (lean || metals) ? 'shadow' : lateWaveGateMode();
-  const fidMode = lean ? 'shadow' : signalFidelityMode();
+  // (metalsOnly is read directly by callers via cfg.metalsOnly; no derived
+  // flag is needed here.)
+  // v21.56+ [SINGLE-LANE]: gate modes come from operator config only.
+  // `lean` still widens the candidate floor and relaxes the tier gate;
+  // it no longer turns quality gates measure-only.
+  const consensusMode = entryQualityConsensusMode();
+  const mcMode = mcOddsGateMode();
+  const boMode = breakoutConfirmGateMode();
+  const lwMode = lateWaveGateMode();
+  // v21.56+ [SINGLE-LANE SIMPLIFICATION]: lean no longer shadows gates.
+  // Every quality gate (fidelity / MC / breakout / late-wave / liquidity)
+  // runs at its operator mode; consensusMode is always the configured
+  // mode (default 'consensus'). Hard-enforce fidelity bypasses the
+  // consensus soft-min via force-veto (see fidelityGateEnforce).
+  const fidelityHardEnforce = c.fidelityGateEnforce === true;
+  const fidMode = signalFidelityMode();
+  // v21.56+ [80+ FLOOR]: lean widens the live floor to STRONG (80), not
+  // ACTION (75) — lean's candidate bar is now identical to the stored
+  // minScore default, so ACTION-tier rows never become candidates.
   const leanFloor = lean
-    ? Math.min(effectiveLiveFloor(c, true), 75)
+    ? Math.min(effectiveLiveFloor(c, true), Number(SUPER_TIERS.STRONG) || 80)
     : null;
-  return { lean, consensusMode, mcMode, boMode, lwMode, fidMode, leanFloor };
+  return { lean, consensusMode, mcMode, boMode, lwMode, fidMode, leanFloor, fidelityHardEnforce };
 }
 
 /**
@@ -2456,6 +2689,14 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
   // Explicitly passing proExitPolicy:false keeps the legacy v1/v2 stage
   // engine available for diagnostics/tests.
   const proExitPolicy = (liveCtx.proExitPolicy ?? trade.proExitPolicy ?? true) !== false;
+  // v21.56+ [PULLBACK-PHASE]: name the excursion phase (FLAT/EXPANSION/
+  // PULLBACK/RETEST/CONFIRMED) from the last closed bars. The trail widens
+  // giveback in PULLBACK/RETEST (normal retest, not an exit) and the exit
+  // guards only cut in CONFIRMED. Missing candles -> FLAT (conservative).
+  const _pullbackPhase = classifyPullbackPhase({
+    side, entry, stopLoss: initialSl, ltp, peakPrice,
+    closedCandles: liveCtx.closedCandles || null,
+  });
   const tp2Span = t2Base > 0 ? (isLong ? (t2Base - entry) : (entry - t2Base)) : 0;
   // v21.26.2: "TP2 ke karib aate hi SL TP1 par" — approach is measured on the
   // FAVOURABLE EXTREME, not the current tick. A spike to >=80% followed by a
@@ -2668,6 +2909,12 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
         minBufferR: liveCtx.minBufferR ?? _guardCfg?.preTp1BufferRFloor ?? 0,
         minAgeMs: liveCtx.minAgeMs ?? _guardCfg?.preTp1MinAgeMs ?? 0,
         minCushionR: liveCtx.minCushionR ?? _guardCfg?.preTp1MinCushionR ?? 0,
+        // v21.56+ [FEE-COVER NET CUSHION]: default 0.08R from config;
+        // evaluator defaults to 0.08 when unset (explicit 0 = legacy).
+        minNetCushionR: liveCtx.minNetCushionR ?? _guardCfg?.preTp1MinNetCushionR ?? 0.08,
+        // v21.56+ [PULLBACK-PHASE]: widen giveback in PULLBACK/RETEST —
+        // a normal retest gets room; only CONFIRMED keeps the tight band.
+        pullbackPhase: liveCtx.pullbackPhase ?? _pullbackPhase.phase,
       });
       const _preSl = preTp1Telemetry.proposedSl ?? preTp1Telemetry.wouldApplySl;
       if (preTp1Mode === 'enforce' && preTp1Telemetry.applied && preTp1Telemetry.proposedSl > 0) {
@@ -2952,7 +3199,11 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
   const effectiveTp2Close = Boolean(tp2Touched && !runnerHold);
   const shouldRunnerExit = Boolean(runnerAfterTp2.shouldClose);
   const shouldReversalGuardClose = Boolean(reversalGuardV2.shouldExit);
-  const shouldStallExit = Boolean(stallExit.shouldExit);
+  // v21.56+ [PULLBACK-PHASE]: stall only when the phase is FLAT/CONFIRMED —
+  // a PULLBACK/RETEST trade is still working (pullback is normal), so a
+  // stall cut on it would kill a retest mid-recovery.
+  const shouldStallExit = Boolean(stallExit.shouldExit)
+    && !['PULLBACK', 'RETEST'].includes(String(_pullbackPhase.phase || '').toUpperCase());
 
   // PRO: pre-TP1 only a CONFIRMED reversal (board flip / explicit confirmation)
   // can scratch the trade, and only AFTER round-trip fees are covered. A
@@ -3121,6 +3372,8 @@ export function evaluateActiveTradeDeepMonitor(trade = {}, liveCtx = {}) {
     shouldReversalGuardClose,
     shouldRunnerExit,
     shouldStallExit,
+    // v21.56+ [PULLBACK-PHASE]: phase + evidence for APX/UC-flip/stall gates.
+    pullbackPhase: _pullbackPhase,
     reversalGuardV2,
     runnerAfterTp2,
     stallExit,
@@ -3274,6 +3527,9 @@ function _loadState() {
     day: raw.day || null,
     dayCount: Number(raw.dayCount) || 0,
     perSymbolLast: raw.perSymbolLast && typeof raw.perSymbolLast === 'object' ? raw.perSymbolLast : {},
+    // v21.58: trend-flip pause stamps { SYM: untilMs } — set by
+    // strongAutoCandidates consumers when a flip is detected.
+    flipPauses: raw.flipPauses && typeof raw.flipPauses === 'object' ? raw.flipPauses : {},
     // v21.23.10 [THRASH-CURE]: failed-LIVE-attempt per-symbol backoff map
     // { SYM: { at, count, reason } } — pehle reject hone par KOI bhi
     // cooldown/backoff stamp nahi hota tha (perSymbolLast sirf SUCCESS par
@@ -3356,6 +3612,7 @@ function _rollDayIfNeeded() {
     st.day = key;
     st.dayCount = 0;
     st.perSymbolLast = {};
+    st.flipPauses = {};
     st.failedLiveAttempts = {}; // v21.23.10: naya din = naya backoff episode
     // v21.35.0 [F-6 BOOK BLOAT]: st.book runtime me kabhi trim NAHI hota tha
     // (sirf disk-load par slice(-100) — v21.25 pehle ka) aur har _logEvent
@@ -4138,10 +4395,29 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
     // opposite row, but a NEW reverse position must clear the same hard
     // readiness gates as a manual/auto entry. Unverified / ensemble-warming /
     // counter-trend / vetoed rows can exit the old trade but never open one.
-    // v21.37.0: a reverse entry also needs a confirmed trigger OR a score at
-    // the >=75 evidence floor, and must not sit on an explicitly unstable
-    // closed bar (unknown stability stays fail-open).
-    const reverseScoreFloor = Math.max(75, Number(cfg?.minScore) || 75);
+    // v21.56+ [FLIP FLOOR ALIGNMENT]: the exit confirmation
+    // (classifyPullbackVsReversal) fires on a PAKKA opposing score >=
+    // pullbackReversalMinScore (default 65) + HTF/trendFollow evidence — but
+    // the reverse entry demanded triggerFired OR score >= 80 AND a set of
+    // extra terms, so every confirmed flip exited and never reversed (live:
+    // 4 UC_FLIP exits, 0 flipEntry opens). The reverse entry now uses the
+    // SAME evidence floor as the exit that justified it: triggerFired OR
+    // score >= pullbackReversalMinScore (clamped >= 65). All structural
+    // gates below (directionVerified, ensemble, counter-trend, trap/zone
+    // vetoes, opposing flow, trendFollow chop/anchor, late/exhausted) stay
+    // hard — only the floor and the forming-vs-closed stability veto moved.
+    // v21.56+ [STABILITY VETO REMOVED]: `unstable()` / barConfirmation /
+    // signalStability `stable:false` means the FORMING bar differs from the
+    // last CLOSED bar — exactly what a flip looks like (trigger just fired
+    // on the forming bar). Vetoing it blocked every real flip. A stale
+    // (dead-data) row is still blocked; quality is proven by the terms
+    // above + the fidelity structural check below.
+    // LIVE flips demand the same 80 floor as main entries (a reverse
+    // entry is a new live exposure, not an exit). Paper keeps the
+    // operator-tunable 65+ floor for simulation fidelity.
+    const reverseScoreFloor = cfg?.executionMode === 'live'
+      ? Math.max(80, Number(cfg?.pullbackReversalMinScore) || 80)
+      : Math.max(65, Number(cfg?.pullbackReversalMinScore) || 65);
     const timingAct = String(boardRow?.trendFollow?.entryTiming?.action || '').toUpperCase();
     const timingFlipSafe = Boolean(
       boardRow?.dualAligned === true
@@ -4150,7 +4426,7 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
     );
     const reverseReady = Boolean(
       boardRow
-      && !unstable(boardRow)
+      && boardRow.stale !== true
       && normalizeSide(boardRow.side) === side
       && boardRow.directionVerified === true
       && boardRow.ensembleSignalAvailable !== false
@@ -4167,32 +4443,69 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
       && !boardRow.trendFollow?.entryTiming?.isLateOrExhausted
       && timingAct !== 'WAIT_ANCHOR'
       && (boardRow.triggerFired === true || Number(boardRow.superScore) >= reverseScoreFloor)
-      && boardRow.barConfirmation?.stable !== false
-      && boardRow.signalStability?.stable !== false
     );
     if (!reverseReady) {
-      _logEvent('flip-skip', `?? UC FLIP-REVERSE SKIP ${sym}: protective exit done, reverse entry blocked - direction/ensemble/auto readiness not verified`);
+      // v21.56+ [FLIP-SKIP DIAGNOSTICS]: the old generic line hid WHICH of the
+      // ~15 readiness terms blocked — live audit (3/3 UC_FLIP exits, 0
+      // reverse opens) could not be attributed. Log the failing terms so the
+      // next flip-skip is diagnosable from state.events alone.
+      const failed = [];
+      if (!boardRow) failed.push('no-board-row');
+      else {
+        if (boardRow.stale === true) failed.push('stale-row');
+        if (normalizeSide(boardRow.side) !== side) failed.push(`side=${boardRow.side ?? 'null'}≠${side}`);
+        if (boardRow.directionVerified !== true) failed.push('direction-not-verified');
+        if (boardRow.ensembleSignalAvailable === false) failed.push('ensemble-unavailable');
+        if (!(boardRow.autoEligible === true || timingFlipSafe)) failed.push('auto-not-eligible');
+        if (boardRow.counterTrend === true) failed.push('counterTrend');
+        if (boardRow.counterHtf === true) failed.push('counterHtf');
+        if (boardRow.trapVeto) failed.push('trapVeto');
+        if (boardRow.zoneWallVeto) failed.push('zoneWallVeto');
+        if (boardRow.reversalRisk && !boardRow.dualAligned) failed.push('reversalRisk');
+        if (boardRow.trigger?.opposingFlow === true) failed.push('opposingFlow');
+        if (boardRow.trendFollowConflict) failed.push('trendFollowConflict');
+        if (boardRow.trendFollow?.isChop) failed.push('trendFollow-chop');
+        if (boardRow.trendFollow?.counterAnchor) failed.push('counterAnchor');
+        if (boardRow.trendFollow?.entryTiming?.isLateOrExhausted) failed.push('late-or-exhausted');
+        if (timingAct === 'WAIT_ANCHOR') failed.push('wait-anchor');
+        if (!(boardRow.triggerFired === true || Number(boardRow.superScore) >= reverseScoreFloor)) failed.push(`trigger/score<${reverseScoreFloor}`);
+      }
+      _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: protective exit done, reverse entry blocked — ${failed.join(', ') || 'readiness-failed'}`);
       return null;
     }
 
     const ticket = deriveUcFlipReverseTicket({ side, ltp, boardRow });
-    if (!ticket) return null;
+    if (!ticket) {
+      _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: reverse ticket derive nahi hua (ltp ${ltp} / board plan invalid)`);
+      return null;
+    }
 
     // v21.37.0 [FLIP-ENTRY FIDELITY + CHURN]: a protective exit is always
     // allowed; the NEW reverse position must clear the same fidelity gate as
     // the normal lane. Churn: a single-loss same-side lock is bypassed for a
     // confirmed flip (this is a reversal, not churn) but the loss-streak lock
     // always applies.
-    const fidMode = signalFidelityMode();
-    if (fidMode !== 'off' && gateScopeApplies(cfg.signalFidelityScope, priorWasLive)) {
+    // v21.56+ [FLIP FIDELITY = HARD ONLY FOR STRUCTURAL VETOES]: fidelity's
+    // hard reasons split in two. STRUCTURAL vetoes (blocked regime like
+    // CHOP/TRANSITION, familyFit / HTF veto, RSI exhaustion, opposing flow,
+    // trap/zone veto, trend-follow conflict) stay hard — a CHOP reverse is
+    // never opened (signalFidelityV21370). TIMING-quality reasons
+    // (WAIT_PULLBACK retest wait, soft-confirmation shortfall) are entry-
+    // lane consensus evidence only: the old code blocked them at raw
+    // operator mode, so a confirmed flip was stopped by a row the entry lane
+    // would have taken (engineFixesV21570 test 5). Structural vetoes are
+    // already mostly covered by reverseReady; fidelity re-checks them here
+    // on the full row (context regime/RSI that reverseReady does not see).
+    if (signalFidelityMode() !== 'off' && (cfg.paperLiveParity === true || gateScopeApplies(cfg.signalFidelityScope, priorWasLive))) {
       const fidCtx = fidelityContextFor(boardRow);
       const fid = evaluateSignalFidelity({
-        row: boardRow, side, mode: fidMode,
+        row: boardRow, side, mode: 'enforce',
         familyFit: fidCtx.familyFit, hierarchicalMtf: fidCtx.hierarchicalMtf,
         cfg, meanRevEnabled: fidCtx.meanRevEnabled,
       });
-      if (fid.blocked) {
-        _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: reverse fidelity — ${fid.reasons.join(' | ')}`);
+      const structuralReasons = (fid.hardReasons || []).filter((r) => !/wait for pullback retest/.test(r));
+      if (fid.blocked && structuralReasons.length > 0) {
+        _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: reverse fidelity (structural) — ${structuralReasons.join(' | ')}`);
         return null;
       }
       if (fid.wouldBlock) {
@@ -4200,7 +4513,7 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
       }
     }
     const churnMode = lossChurnLockMode();
-    if (churnMode !== 'off' && gateScopeApplies(cfg.lossChurnScope, priorWasLive)) {
+    if (churnMode !== 'off' && (cfg.paperLiveParity === true || gateScopeApplies(cfg.lossChurnScope, priorWasLive))) {
       const churn = evaluateLossChurnLock({
         symbol: sym, side, closedRows: _loadState().book, now, mode: churnMode,
         cfg, flipConfirmed: true,
@@ -4226,20 +4539,38 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
     // hota tha (default true), isliye PAPER mode me bhi session LIVE maana jata
     // tha -> doosra open PAPER trade 1-session lock break kar deta tha aur
     // paper notional LIVE budget se kata jata tha.
-    const flipLiveSession = cfg.executionMode === 'live'
-      || Boolean(cfg.autoSyncSiteLive !== false && (siteLiveForDesk(p, 'CRYPTO') || siteLiveForDesk(p, 'INDIA')));
-    const otherOpen = flipLiveSession ? _openLinked().filter(isLiveSessionEntry) : _openLinked();
+    const flipLiveSession = cfg.executionMode === 'live';
+    // v21.56+ [CLOSE-AWARE SESSION LOCK]: the just-closed row is still
+    // status=OPEN in the in-memory book until the caller's post-close
+    // _persistState() (sweep persists after the loop; super-agent persists
+    // the close before calling us). Exclude the row we just closed (same
+    // paperId / symbol+openedAt identity) — otherwise EVERY flip was
+    // self-blocked by its own still-OPEN row, which is exactly the live
+    // 3/3-UC_FLIP / 0-reverse pattern. Any OTHER genuinely-open trade
+    // still blocks (1-session lock intact).
+    const closingId = b.paperId ?? null;
+    const closingStamp = Number(b.openedAt) || 0;
+    const otherOpen = (flipLiveSession ? _openLinked().filter(isLiveSessionEntry) : _openLinked())
+      .filter(x => !(closingId != null && x.paperId != null && String(x.paperId) === String(closingId)))
+      .filter(x => !(closingStamp > 0 && String(x.symbol || '').toUpperCase() === sym && Number(x.openedAt) === closingStamp));
     if (otherOpen.length > 0) {
-      _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: another trade still open — 1 session = 1 trade lock`);
+      _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: another trade still open — 1 session = 1 trade lock (${otherOpen.map(x => x.symbol).join(',')})`);
       return null;
     }
     // daily quota — hard cap, counted against each row's own market day so a
     // UTC crypto session cannot be blocked/shortened by the IST rollover.
+    // v21.56+ [SESSION QUOTA]: a flip-reverse is the SAME session's trade
+    // (close + reverse = one atomic move), not a fresh daily entry — do not
+    // count the just-closed row toward the cap. Exclude it by identity
+    // (paperId / symbol+openedAt) before comparing.
     const stq = _rollDayIfNeeded();
     const flipQuota = Number(cfg.maxTradesPerDay) || 0;
     const flipQuotaUnlimited = !(flipQuota > 0);
-    const flipDayCount = stq.book.filter(b => isSessionQuotaEntry(b, flipLiveSession))
-      .filter(b => b.dayKey === dayKeyFor(b.market, new Date(now))).length;
+    const flipDayCount = stq.book
+      .filter(b2 => isSessionQuotaEntry(b2, flipLiveSession))
+      .filter(b2 => !(closingId != null && b2.paperId != null && String(b2.paperId) === String(closingId)))
+      .filter(b2 => !(closingStamp > 0 && String(b2.symbol || '').toUpperCase() === sym && Number(b2.openedAt) === closingStamp))
+      .filter(b2 => b2.dayKey === dayKeyFor(b2.market, new Date(now))).length;
     if (!flipQuotaUnlimited && flipDayCount >= flipQuota) {
       _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: daily quota ${flipDayCount}/${flipQuota} done`);
       return null;
@@ -4253,9 +4584,25 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
     // v21.24.0 PHASE 0 risk caps — normal entry path ke SAME contract se.
     const effectiveWalletINR = Number(p.walletEquityINR) > 0 ? Number(p.walletEquityINR) : Number(cfg.walletAmountINR) || 10000;
     const riskCaps = computeEffectiveRiskCaps(cfg, effectiveWalletINR);
+    // v21.55.0: fixed ₹ profit-book / loss-cap — flip-reverse bhi nayi entry
+    // hai, isliye yahi gate (profit ya loss cap dono stop karte hain).
+    // v21.56+: exclude the just-closed protective-exit row (same atomic
+    // session) — its loss must not self-block the reverse it justifies.
+    {
+      const cap = evaluateDailyCaps(cfg, { liveOnly: flipLiveSession, now, excludeRow: b });
+      if (cap?.stopped) {
+        _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: daily ${cap.liveOnly ? 'LIVE' : 'PAPER'} stop — ${cap.reason}`);
+        return null;
+      }
+    }
     const dailyLossCapINR = riskCaps.dailyLossCapINR;
-    if (dailyLossCapINR != null) {
-      const realized = _dailyRealizedPnlForMarket(execMarket === 'INDIA' ? 'INDIA' : 'CRYPTO', flipLiveSession, now);
+    if (dailyLossCapINR != null && !riskCaps.liveDailyLossCapINR && !riskCaps.paperDailyLossCapINR) {
+      // v21.56+ [CLOSE-AWARE LOSS CAP]: the just-closed row's loss is the
+      // protective exit that justified the flip — counting it would make a
+      // single small flip exit trip the daily loss cap and block the
+      // reverse on the same tick. Exclude the closing row by identity.
+      const realized = _dailyRealizedPnlForMarket(execMarket === 'INDIA' ? 'INDIA' : 'CRYPTO', flipLiveSession, now)
+        - (Number(b.pnl) || 0);
       if (realized <= -dailyLossCapINR) {
         _logEvent('flip-skip', `🔁 UC FLIP-REVERSE SKIP ${sym}: daily loss stop hit (${realized.toFixed(2)} <= -${dailyLossCapINR})`);
         return null;
@@ -4322,8 +4669,11 @@ async function _tryOpenUcFlipReverse({ b, boardRow, ltp, p, cfg, out, now }) {
     // reverse LIVE order ban jata tha (live reject → paper mirror rollback).
     // Reverse ka mode purane trade ke mode se hi mirror hoga: PAPER close →
     // PAPER reverse, LIVE close → LIVE reverse (jab live session active ho).
+    // executionMode is the SOLE live switch (same invariant as the main
+    // entry lane) — a paper config must never flip-reverse into a real order.
     const wantLiveOrder = !isSim && priorWasLive
-      && (cfg.executionMode === 'live' || Boolean(siteLiveForDesk(p, b.market) && cfg.autoSyncSiteLive !== false));
+      && cfg.executionMode === 'live'
+      && Boolean(siteLiveForDesk(p, b.market));
     if (wantLiveOrder) {
       // v21.46.x [CONFIG-GEN FENCE] (flip-reverse): same as the main entry
       // path — if the config was re-saved since this tick snapshotted it,
@@ -4537,8 +4887,9 @@ export async function mtfAutoTick(p = {}) {
   // v21.23.18: session type yahan (openSymbols se PEHLE) compute hota hai —
   // LIVE session me sirf LIVE rows symbol-lock karte hain, PAPER test row
   // same symbol ki real ELITE entry ko block nahi karegi.
-  const isLiveSession = cfg.executionMode === 'live'
-    || Boolean(cfg.autoSyncSiteLive !== false && (siteLiveForDesk(p, 'CRYPTO') || siteLiveForDesk(p, 'INDIA')));
+  // executionMode is the SOLE live switch — autoSyncSiteLive never
+  // promotes paper sessions to live session semantics.
+  const isLiveSession = cfg.executionMode === 'live';
   const openSymbols = new Set();
   if (isLiveSession) {
     for (const b of _openLinked().filter(isLiveSessionEntry)) {
@@ -4933,12 +5284,23 @@ export async function mtfAutoTick(p = {}) {
 
       const ucFlipConfirmed = flipConfirmed;
       const ucFlipAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? UC_FLIP_MIN_AGE_MS_LIVE : UC_FLIP_MIN_AGE_MS_PAPER);
+      // v21.56+ [RUNNER GUARD]: a trade that already proved itself
+      // (peakR >= 0.5R) belongs to the trail, not the flip — cutting it on a
+      // board flick gives back the whole move (LTC peak 0.89 -> exit -0.82R).
+      // UC-flip only fires on never-green / barely-green trades (peakR < 0.5).
+      // v21.56+ [PULLBACK-PHASE]: a flip cut during PULLBACK/RETEST is a
+      // retest being misread as a reversal. Only flip-cut when the phase
+      // is CONFIRMED (swing break / through entry) or when no phase
+      // evidence exists (legacy behaviour). The trail owns the pullback.
+      const _phaseHold = ['PULLBACK', 'RETEST'].includes(String(deepEval.pullbackPhase?.phase || '').toUpperCase());
       const ucFlipProtectiveExit = Boolean(
         ucFlipConfirmed
         && cfg.ucFlipReverse !== false
         && ucFlipAgeOk
         && !targetReachedClose
         && !shouldExitByReversalOrTrail
+        && !_phaseHold
+        && Number(deepEval.peakR) < 0.5
       );
       // v21.46.x [ADVERSE-PROTECTIVE EXIT] — a red trade (peakR < 1.0, so the
       // no-loss trail has nothing to lock) that now shows a CONFIRMED
@@ -4947,6 +5309,15 @@ export async function mtfAutoTick(p = {}) {
       // is logged as evidence, no close. Enforce: folds into shouldExitNow and
       // reuses the live-close verdict-check + 90s grace below. Only-ever-cuts-
       // earlier — the exchange stop stays the backstop; it never loosens risk.
+      // v21.56+ [APX VELOCITY GEAR — SWEEP LANE]: same velocity confirmation
+      // the super-agent lane already uses, built from this sweep's own
+      // per-tick quotes (60s window, hard 0.35% / 0.18%+3 consecutive).
+      // Records the current quote BEFORE the check so the freshest sample
+      // counts; gear only relaxes the cut line (config velocityThresholdR),
+      // never a standalone exit, and only when enabled.
+      _recordSweepVelocitySample(b.market, b.symbol, rawQuote, now);
+      const sweepVelocityAdverse = cfg.adverseProtectiveVelocityGear !== false
+        && _sweepVelocityAdverse(b.market, b.symbol, b.side, now);
       const apx = evaluateAdverseProtectiveExit({
         mode: adverseProtectiveExitMode(),
         side: b.side,
@@ -4962,13 +5333,18 @@ export async function mtfAutoTick(p = {}) {
         adverseThresholdR: Number(cfg.adverseProtectiveThresholdR ?? -0.35),
         neverGreenThresholdR: Number(cfg.adverseProtectiveNeverGreenR ?? -0.20),
         adverseFloorR: Number(cfg.adverseProtectiveFloorR ?? -1.0),
-        peakRMax: Number(cfg.adverseProtectivePeakRMax ?? 1.0),
+        peakRMax: Number(cfg.adverseProtectivePeakRMax ?? 0.5),
+        velocityAdverse: sweepVelocityAdverse,
+        velocityThresholdR: Number(cfg.adverseProtectiveVelocityThresholdR ?? -0.18),
+        // v21.56+ [PULLBACK-PHASE]: hold in PULLBACK/RETEST — cut only on
+        // CONFIRMED (swing break / through entry) or no phase evidence.
+        pullbackPhase: deepEval.pullbackPhase?.phase ?? null,
       });
       // Respect the same 90s live grace as the reversal/trail path: never
       // software-cut a freshly-opened LIVE position in its first 90s.
       const adverseProtectiveExit = apx.shouldExit && (isLivePos ? allowLiveExitAfterGrace : true);
       if (apx.wouldExit && adverseProtectiveExitMode() === 'shadow' && !adverseProtectiveExit) {
-        _logEvent('apx-shadow', `🛡️ ADVERSE-PROTECTIVE SHADOW ${b.symbol} ${b.side} @ ${rawQuote} (${deepEval.currentR}R · ${apx.reason}) — would cut now at a bounded loss; flip adverseProtectiveExit to enforce to act`);
+        _logEvent('apx-shadow', `🛡️ ADVERSE-PROTECTIVE SHADOW ${b.symbol} ${b.side} @ ${rawQuote} (${deepEval.currentR}R · ${apx.reason}${apx.velocityGear ? ' · SWEEP-VELOCITY-GEAR' : ''}) — would cut now at a bounded loss; flip adverseProtectiveExit to enforce to act`);
       }
       const shouldExitNow = shouldExitByReversalOrTrail || ucFlipProtectiveExit || adverseProtectiveExit;
 
@@ -5027,7 +5403,7 @@ export async function mtfAutoTick(p = {}) {
           } catch { /* best-effort */ }
         }
         if (r?.ok || b.executionMode === 'LIVE') {
-          const ccyPrefix = (b.ccy === 'USDT' || b.ccy === 'USDC') ? '$' : '?';
+          const ccyPrefix = (b.ccy === 'USDT' || b.ccy === 'USDC') ? '$' : '₹';
           b.status = 'CLOSED';
           b.closeReason = closeReason;
           b.closedAt = now;
@@ -5095,6 +5471,22 @@ export async function mtfAutoTick(p = {}) {
     const ts = mtfAutoTimeStopSweep({ paper, quotes: p.quotes, now, cfg, notify: p.notify });
     out.closed.push(...ts.closed);
     _persistState();
+  }
+
+  // ---------- 1a) v21.55.0 FIXED ₹ DAILY PROFIT-BOOK / LOSS-CAP STOP ----------
+  // Profit target hit OR loss cap hit (session lane ke apne ₹ ledger par)
+  // → NAYI entries band. Khule positions upar 0b/1 me manage ho chuke.
+  // NOTE: ye gate har tick pe chalta hai — cap hit hote hi next tick se
+  // auto trades ruk jate hain, koi manual switch / restart zaroori nahi.
+  {
+    const dailyCap = evaluateDailyCaps(cfg, { liveOnly: isLiveSession, now });
+    if (dailyCap?.stopped) {
+      out.skipped.push(`🛑 DAILY ${isLiveSession ? 'LIVE' : 'PAPER'} STOP: ${dailyCap.reason} — no new entries today (${dailyCap.dayKey}); existing positions still deep-monitored`);
+      const stCap = _loadState();
+      stCap.lastTick = { at: now, opened: out.opened.length, closed: out.closed.length, skipped: out.skipped.slice(0, 4) };
+      _persistState();
+      return out;
+    }
   }
 
   // ---------- 1b) v21.24.0 PHASE 0 LIVE ENTRY PAUSE ----------
@@ -5236,8 +5628,12 @@ export async function mtfAutoTick(p = {}) {
       ? Math.max(Number(cfg.maxPositionsINR) || 0, Math.ceil(dayWalletINR * 50 * Math.max(1, effectiveMaxOpenPositions)))
       : cfg.maxPositionsINR;
     if (_openNotionalINR(isLiveSession) >= effectiveMaxPositionsINR) { out.skipped.push(`${market}: notional budget full (₹${Math.round(_openNotionalINR(isLiveSession))}/${effectiveMaxPositionsINR})`); continue; }
+    // v21.55.0: fixed ₹ profit-book/loss-cap gate ab session-lane (₹ INR)
+    // level pe tick-level check 1a me already enforce hota hai — desk-wise
+    // % dailyLossPct legacy fallback sirf tab jab fixed cap set NAHI hai,
+    // taaki desk-specific (INDIA vs CRYPTO) % stop puraana behaviour rakhe.
     const dayCaps = computeEffectiveRiskCaps(cfg, dayWalletINR);
-    if (dayCaps.dailyLossCapINR != null) {
+    if (dayCaps.dailyLossCapINR != null && !dayCaps.liveDailyLossCapINR && !dayCaps.paperDailyLossCapINR) {
       const realizedToday = _dailyRealizedPnlForMarket(market, isLiveSession, now);
       if (realizedToday <= -dayCaps.dailyLossCapINR) {
         out.skipped.push(`${market}: daily loss stop hit (${realizedToday.toFixed(2)} <= -${dayCaps.dailyLossCapINR}) — no new entries today`);
@@ -5273,33 +5669,44 @@ export async function mtfAutoTick(p = {}) {
           });
         })()
       : null;
+    // v22.0 [SINGLE STRONG BOARD]: CRYPTO desk ab sirf STRONG board
+    // (15m+5m, score >= 80) use karta hai — metals/equity-sim rows is
+    // board me nahi hain, isliye CRYPTO pool sirf board.rows hai.
+    const isStrongBoard = market === 'CRYPTO' && board?.mode === 'STRONG_15_5';
     const poolRows = metalsMode
       ? metalsPool
-      : (market === 'CRYPTO'
-        ? (() => {
-            const poolSeen = new Set();
-            const merged = [];
-            for (const row of [
+      : (isStrongBoard
+        // Engine must scan the FULL universe, not the UI's top-6 slice.
+        // `board.rows` is capped at 12 (cache) and often holds only
+        // ELITE/STRONG-tier rows; `scanRows` carries all 52 scored
+        // rows — a fired+verified 74+ ACTION row below the top-12
+        // cutoff was invisible to the engine and never traded.
+        ? [...(board.scanRows || board.rows || [])]
+        : market === 'CRYPTO'
+          ? (() => {
+              const poolSeen = new Set();
+              const merged = [];
+              for (const row of [
+                ...(board.rows || []),
+                ...(Array.isArray(board.autoPoolRows) ? board.autoPoolRows : []),
+                ...(Array.isArray(board.universalRows) ? board.universalRows : []),
+                ...(Array.isArray(board.metalsRows) ? board.metalsRows : []),
+                ...(Array.isArray(board.metalsRowsAll) ? board.metalsRowsAll : []),
+                ...(Array.isArray(board.equitySimRows) ? board.equitySimRows : []),
+              ]) {
+                const sKey = normalizeLinkSymbol(row?.symbol, market) || String(row?.symbol || '').toUpperCase();
+                if (!sKey || poolSeen.has(sKey)) continue;
+                poolSeen.add(sKey);
+                merged.push(row);
+              }
+              return merged;
+            })()
+          : [
               ...(board.rows || []),
-              ...(Array.isArray(board.autoPoolRows) ? board.autoPoolRows : []),
-              ...(Array.isArray(board.universalRows) ? board.universalRows : []),
-              ...(Array.isArray(board.metalsRows) ? board.metalsRows : []),
-              ...(Array.isArray(board.metalsRowsAll) ? board.metalsRowsAll : []),
-              ...(Array.isArray(board.equitySimRows) ? board.equitySimRows : []),
-            ]) {
-              const sKey = normalizeLinkSymbol(row?.symbol, market) || String(row?.symbol || '').toUpperCase();
-              if (!sKey || poolSeen.has(sKey)) continue;
-              poolSeen.add(sKey);
-              merged.push(row);
-            }
-            return merged;
-          })()
-        : [
-            ...(board.rows || []),
-            ...(Array.isArray(board.autoPoolRows)
-              ? board.autoPoolRows.filter(a => !(board.rows || []).some(r => r?.symbol === a?.symbol))
-              : []),
-          ]);
+              ...(Array.isArray(board.autoPoolRows)
+                ? board.autoPoolRows.filter(a => !(board.rows || []).some(r => r?.symbol === a?.symbol))
+                : []),
+            ]);
     // v21.37.0 [COOLDOWN BYPASS REMOVED]: the old live-only
     // `sessionOpen().length === 0` bypass skipped the per-symbol cooldown
     // whenever nothing was open — exactly the window right after a close, so
@@ -5338,16 +5745,45 @@ export async function mtfAutoTick(p = {}) {
     const effectiveLiveFloorForLane = (leanFloor != null && isLiveExecActive)
       ? leanFloor
       : effectiveLiveFloor(cfg, isLiveExecActive);
-    const candidateMin = Math.min(Number(cfg.minScore) || 75, effectiveLiveFloorForLane);
+    // Operator-tunable candidate bar: cfg.minScore (ACTION 65+ floor),
+    // widened by the lane floor when it is lower.
+    const candidateMin = Math.max(65, Math.min(Number(cfg.minScore) || 80, effectiveLiveFloorForLane));
+    const flipPauseMap = new Map(Object.entries(stDay?.flipPauses || {}));
+    const flipPausesBefore = new Map(flipPauseMap);
     const picks = metalsMode
       ? metalsAutoCandidates(metalsPool, cfg, { openSymbols, lastEntryAt: effectiveLastEntryAt, failMap, now })
-      : dualAutoCandidates(poolRows, { ...cfg, minScore: candidateMin }, { openSymbols, lastEntryAt: effectiveLastEntryAt, now }).map(r => {
-        const f = failMap[String(r?.symbol || '').toUpperCase()];
-        if (!f) return r;
-        const leftMs = _liveFailBackoffMs(f.count) - (now - Number(f.at || 0));
-        if (leftMs > 0) return { ...r, autoPickBlockers: [...r.autoPickBlockers, `live-attempt backoff (${Math.ceil(leftMs / 60_000)}m left · #${f.count})`] };
-        return r;
-      });
+      : (isStrongBoard
+        ? strongAutoCandidates(poolRows, { ...cfg }, { openSymbols, lastEntryAt: effectiveLastEntryAt, now, flipPauses: flipPauseMap }).map(r => {
+          const f = failMap[String(r?.symbol || '').toUpperCase()];
+          if (!f) return r;
+          const leftMs = _liveFailBackoffMs(f.count) - (now - Number(f.at || 0));
+          if (leftMs > 0) return { ...r, autoPickBlockers: [...r.autoPickBlockers, `live-attempt backoff (${Math.ceil(leftMs / 60_000)}m left · #${f.count})`] };
+          return r;
+        })
+        : dualAutoCandidates(poolRows, { ...cfg, minScore: candidateMin }, { openSymbols, lastEntryAt: effectiveLastEntryAt, now }).map(r => {
+          const f = failMap[String(r?.symbol || '').toUpperCase()];
+          if (!f) return r;
+          const leftMs = _liveFailBackoffMs(f.count) - (now - Number(f.at || 0));
+          if (leftMs > 0) return { ...r, autoPickBlockers: [...r.autoPickBlockers, `live-attempt backoff (${Math.ceil(leftMs / 60_000)}m left · #${f.count})`] };
+          return r;
+        }));
+    if (isStrongBoard && stDay) {
+      let flipChanged = false;
+      const nextFlipPauses = {};
+      for (const [k, v] of flipPauseMap.entries()) {
+        const until = Number(v) || 0;
+        if (until > now) {
+          nextFlipPauses[k] = until;
+          if (Number(flipPausesBefore.get(k)) !== until) flipChanged = true;
+        } else if (flipPausesBefore.has(k)) {
+          flipChanged = true;
+        }
+      }
+      if (flipChanged) {
+        stDay.flipPauses = nextFlipPauses;
+        _persistState();
+      }
+    }
     out.considered += picks.length;
     // v21.35.7 [UNIVERSAL-ALL SIGNALS]: multi-trade + LIVE + cfg.universalTradeAll
     // — the two "availability" conditions (ensemble signal / trigger fire) are
@@ -5374,10 +5810,19 @@ export async function mtfAutoTick(p = {}) {
         && !r.trigger?.opposingFlow
         && !r.context?.exhausted
         && !r.trendFollowConflict
-        && !r.trendFollow?.isChop
-        && !r.trendFollow?.counterAnchor
+        // isChop is a regime flag (low ER/ADX), not a quality failure in
+        // PAPER: a fired+verified 74+ row with a valid plan still trades
+        // in paper simulation. LIVE keeps the hard chop block.
+        && (!isLiveExecActive || !r.trendFollow?.isChop)
+        // counterAnchor (15m SuperTrend vs 5m) is a regime flag, not a
+        // hard veto in PAPER: a fired+verified 74+ row with a valid
+        // plan still trades in paper simulation. LIVE keeps the wait.
+        && (!isLiveExecActive || !r.trendFollow?.counterAnchor)
         && !r.trendFollow?.entryTiming?.isLateOrExhausted
-        && r.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK'
+        // WAIT_PULLBACK is a timing preference, not a hard veto in PAPER:
+        // a fired+verified 74+ row extended from EMA21 still has a valid
+        // plan (entry/SL/T1/T2). LIVE keeps the hard wait.
+        && (!isLiveExecActive || r.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK')
         && r.trendFollow?.entryTiming?.action !== 'WAIT_ANCHOR'
         // v21.44.2 [LEAN ENTRY LANE]: the four secondary vetoes
         // (aiGuard/trap/zone/counterTrend) are DROPPED when lean — they
@@ -5479,16 +5924,31 @@ export async function mtfAutoTick(p = {}) {
         && !r.trigger?.opposingFlow
         && !r.context?.exhausted
         && !r.trendFollowConflict
-        && !r.trendFollow?.isChop
-        && !r.trendFollow?.counterAnchor
+        // isChop is a regime flag (low ER/ADX), not a quality failure in
+        // PAPER: a fired+verified 74+ row with a valid plan still trades
+        // in paper simulation. LIVE keeps the hard chop block.
+        && (!isLiveExecActive || !r.trendFollow?.isChop)
+        // counterAnchor (15m SuperTrend vs 5m) is a regime flag, not a
+        // hard veto in PAPER: a fired+verified 74+ row with a valid
+        // plan still trades in paper simulation. LIVE keeps the wait.
+        && (!isLiveExecActive || !r.trendFollow?.counterAnchor)
         && !r.trendFollow?.entryTiming?.isLateOrExhausted
-        && r.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK'
+        // WAIT_PULLBACK is a timing preference, not a hard veto in PAPER:
+        // a fired+verified 74+ row extended from EMA21 still has a valid
+        // plan (entry/SL/T1/T2). LIVE keeps the hard wait.
+        && (!isLiveExecActive || r.trendFollow?.entryTiming?.action !== 'WAIT_PULLBACK')
         && r.trendFollow?.entryTiming?.action !== 'WAIT_ANCHOR'
         // v21.44.2 [LEAN ENTRY LANE]: same four-veto drop as the main pool —
         // they re-surface as hard pre-entry flags + measure-only vetoes.
         && leanCandidateFilter(r, { lean, strongOnly: false })
         && r.dualAligned !== false
-        && (r.tfFit === 'GOOD' || r.tfFit === 'OK' || r.tfFit == null)
+        // TF-fit STRETCH (ratioT1 0.65–1.0) is a window-tightness flag, not
+        // a quality failure in PAPER: a fired+verified 74+ row with a valid
+        // plan still trades in paper simulation (exit will prove it).
+        // LIVE keeps the GOOD/OK-only hard gate; MISMATCH stays blocked.
+        && (isLiveExecActive
+          ? (r.tfFit === 'GOOD' || r.tfFit === 'OK' || r.tfFit == null)
+          : (r.tfFit !== 'MISMATCH'))
         // v21.41.0: fallback must never bypass the STRONG/ELITE-only policy.
         && (!strongOnly || isStrongSignal(r))
         // P2.1: live branch — ACTION floor (65) enforced, not the stored value.
@@ -5523,7 +5983,7 @@ export async function mtfAutoTick(p = {}) {
           return `${r.symbol}: ${why.join(', ')}`;
         });
       out.skipped.push(metalsMode
-        ? `METALS-ONLY: no XAU/XAG PAKKA+trigger+score≥${Math.max(75, Number(cfg.minScore) || 75)} candidate${near.length ? ` — ${near.join(' | ')}` : ' (XAU/XAG rows unavailable)'}`
+        ? `METALS-ONLY: no XAU/XAG PAKKA+trigger+score≥${Math.max(65, Number(cfg.minScore) || 80)} candidate${near.length ? ` — ${near.join(' | ')}` : ' (XAU/XAG rows unavailable)'}`
         : `${market}: no ELITE/STRONG trigger-fired candidate${near.length ? ` — ${near.join(' | ')}` : ' (board has no directional row)'}`);
       continue;
     }
@@ -5566,7 +6026,9 @@ export async function mtfAutoTick(p = {}) {
     // no quality veto (from any gate, including `force` extremes) can block
     // while lean is on; hard safety still blocks upstream. Legacy keeps the
     // operator-configured mode.
-    const consensusMode = lean ? 'shadow' : entryQualityConsensusMode();
+    // v21.56+ [SINGLE-LANE]: consensus mode is config-driven only (see
+    // resolveLeanLaneModes) — `lean` no longer shadows the quality verdict.
+    const consensusMode = lane.consensusMode;
     const consensusMin = entryQualityConsensusMin();
     for (const row of eligible) { // v21.22.0 legacy: strictly 1 trade at a time per session
       if (!multiTrade && (openedThisDesk >= 1 || out.opened.length >= 1)) break;
@@ -5802,9 +6264,12 @@ export async function mtfAutoTick(p = {}) {
       const isEliteOrStrong = strongOnly
         ? isStrongSignal(row)
         : (row.tier === 'ELITE' || row.tier === 'STRONG' || Number(row.superScore) >= pLiveFloor);
+      // INVARIANT: executionMode is the SOLE live switch. autoSyncSiteLive
+      // must NEVER promote a paper config to a real order (global site
+      // live + paper MTF config used to leak real CoinDCX orders).
       const wantLiveOrder = cfg.liveEntryPaused !== true && !isSimRow &&
+        cfg.executionMode === 'live' &&
         Boolean(siteLiveForDesk(p, row.market)) &&
-        (cfg.executionMode === 'live' || cfg.autoSyncSiteLive !== false) &&
         isEliteOrStrong;
 
       const virtualPaperWallet = !wantLiveOrder && market !== 'INDIA' && Number(cfg.paperWalletAmountINR) > 0
@@ -6169,6 +6634,8 @@ export async function mtfAutoTick(p = {}) {
       // Loss-churn stays exactly as configured (hard safety in the locked list).
       const fidMode = lane.fidMode;
       const churnMode = lossChurnLockMode();
+      let _fidelityTel = null;
+      let _entryQualityTel = null;
       const fidApplies = parity || gateScopeApplies(cfg.signalFidelityScope, wantLiveOrder);
       const churnApplies = parity || gateScopeApplies(cfg.lossChurnScope, wantLiveOrder);
       if (fidMode !== 'off' && fidApplies) {
@@ -6182,6 +6649,13 @@ export async function mtfAutoTick(p = {}) {
           cfg,
           meanRevEnabled: fidCtx.meanRevEnabled,
         });
+        _fidelityTel = {
+          mode: fid.mode,
+          wouldBlock: fid.wouldBlock === true,
+          regime: fid.regime ?? null,
+          rsi: fid.rsi ?? null,
+          adx: fid.adx ?? null,
+        };
         recordShadowDecision(guardState.shadowStats, {
           filter: fid.filter, mode: fid.mode, wouldBlock: fid.wouldBlock,
           reason: fid.reasons.join(' | ') || (fid.wouldBlock ? 'fidelity-would-block' : 'fidelity-pass'),
@@ -6195,6 +6669,15 @@ export async function mtfAutoTick(p = {}) {
               warnings: [{ filter: fid.filter, mode: fid.mode, wouldBlock: true, reason: why }],
             });
             _logEvent('fidelity-shadow', `${sym}: would-block — ${why}`);
+          } else if (lane.fidelityHardEnforce === true) {
+            // v21.56+ [FIDELITY HARD ENFORCE]: a fidelity wouldBlock is a
+            // FORCE veto — blocks alone, even when lean forced the
+            // consensus layer to shadow (combineQualityVerdicts counts
+            // `force` as blocked regardless of minVetoes). This is the
+            // operator's "no weak-fidelity entry" switch: XAU LONG 11:11
+            // would have been blocked here (HTF BEARISH vs LONG).
+            addQualityVeto(fid.filter || 'signalFidelity', why, true);
+            _logEvent('fidelity-veto', `${sym}: HARD fidelity veto (fidelityGateEnforce) — ${why} (regime ${fid.regime} · RSI ${fid.rsi ?? '—'} · ADX ${fid.adx ?? '—'} · stable ${fid.stable ?? '—'} · soft ${fid.softPoints}/${fid.availableSoft})`);
           } else {
             // v21.44.0: fidelity is quality evidence (CHOP/RSI/family/HTF),
             // not a structural contradiction — it joins the consensus.
@@ -6262,6 +6745,12 @@ export async function mtfAutoTick(p = {}) {
           atrPct: Number(row.trigger?.atrPct) > 0 ? Number(row.trigger.atrPct) : entryAtrPct,
           atr: triggerAtrAbs ?? measuredRowAtr({ ...row, entry: _entry, stopLoss: _sl }),
         });
+        _entryQualityTel = {
+          blocked: liveQuality.blocked === true,
+          slAtrMult: liveQuality.slAtrMult ?? null,
+          atrPct: liveQuality.atrPct ?? null,
+          momentumState: liveQuality.momentumState ?? null,
+        };
         if (liveQuality.blocked) {
           // v21.44.0: direction remains a hard safety block (also enforced
           // above); stop-floor / fading-momentum evidence is quality and
@@ -6423,8 +6912,10 @@ export async function mtfAutoTick(p = {}) {
       // reasons to the quality-veto set — a single new-gate veto still
       // needs a second agreeing gate (consensus=2), so these can never
       // single-handedly brick the live lane.
-      const lqMode = lane.lean ? 'shadow' : liquidityCascadeMode();
-      const cdMode = lane.lean ? 'shadow' : crossDeskCorrMode();
+      // v21.56+ [SINGLE-LANE]: quality gates run at operator mode; lean
+      // widens only the candidate floor / tier gate, not gate visibility.
+      const lqMode = liquidityCascadeMode();
+      const cdMode = crossDeskCorrMode();
       if (lqMode !== 'off') {
         const lcCandles =
           closedCandlesFor(sym, String(row.market || market).toUpperCase(), { now, tf: row.triggerTf })
@@ -6521,7 +7012,15 @@ export async function mtfAutoTick(p = {}) {
       // Default consensus=2: two distinct gates must agree. A single veto is
       // logged and allowed (the over-blocking the operator reported). An
       // extreme pre-entry chase/adverse ratio sets `force` and blocks alone.
+      // v21.56+ [FIDELITY HARD ENFORCE]: a fidelity FORCE veto must block
+      // even when lean forced the consensus layer to shadow — combineQuality
+      // Verdicts only honors `force` in consensus mode. When the fidelity
+      // hard-enforce flag is on, evaluate the verdict in consensus mode so
+      // the forced veto is honored; every other gate stays lean-shadow.
       const qualityVerdict = combineQualityVerdicts(qualityVetoes, {
+        // v21.56+ [SINGLE-LANE]: consensusMode is config-driven ('consensus'
+        // default). Fidelity FORCE veto is honored by combineQualityVerdicts
+        // in consensus mode — no lean-shadow bypass needed anymore.
         mode: consensusMode,
         minVetoes: consensusMin,
       });
@@ -6573,6 +7072,14 @@ export async function mtfAutoTick(p = {}) {
           walletDeployPct: w95.walletDeployPct, deployedWalletINR: w95.deployedWalletINR,
           buyingPowerINR: w95.buyingPowerINR, feeBreakevenPrice: feeBePrice,
           superSizing: superSizingPlan,
+          directionVerified: row.directionVerified === true,
+          triggerFired: row.triggerFired === true,
+          htfBias: row.htfBias ?? null,
+          orderSide: row.side === 'LONG' ? 'buy' : 'sell',
+          directionVerdict: row.directionVerdict ?? null,
+          entryGate: qualityVerdict.blocked ? 'BLOCKED' : 'PASS',
+          entryQuality: _entryQualityTel,
+          fidelity: _fidelityTel,
         },
         label: `MTF AUTO · ${row.tier} ${row.superScore} · ${leverage}x (${w95.walletDeployPct}% Wallet) · ${row.label} ${row.holdMin}m · ${isUsd ? 'USDT' : '₹'}`,
       });
@@ -6770,7 +7277,10 @@ export async function mtfAutoTick(p = {}) {
   }
 
   const stf = _loadState();
-  stf.lastTick = { at: now, opened: out.opened.length, closed: out.closed.length, skipped: out.skipped.slice(0, 4) };
+  // v21.56+ [DIAGNOSTICS]: persist candidate/considered counts so the UI can
+  // distinguish "no candidate" from "candidates rejected at gates" — the
+  // 12:30–12:47 entry drought was only visible via the 200-event ring.
+  stf.lastTick = { at: now, opened: out.opened.length, closed: out.closed.length, skipped: out.skipped.slice(0, 4), candidates: out.candidates || 0, considered: out.considered || 0 };
   _persistState();
   return out;
   } finally {
@@ -7233,6 +7743,10 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
   // v21.29.0 [R2] — live-arm blockers + loss-streak pause are part of the
   // status contract so the UI never has to guess why LIVE is not entering.
   const riskArmState = mtfAutoRiskArmState(cfg);
+  // v21.55.0: UI ko dono lanes ki daily-cap state dikhana hai — wallet amount
+  // set + profit-book + loss cap alag-alag (paper virtual wallet vs live).
+  const dailyCapsPaper = evaluateDailyCaps(cfg, { liveOnly: false });
+  const dailyCapsLive = evaluateDailyCaps(cfg, { liveOnly: true });
   return {
     ok: true,
     // Persistence provenance — 'false' means config/state came from defaults
@@ -7245,6 +7759,12 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     stateSavedAt: st.updatedAt,
     enabled: cfg.enabled,
     liveEntryPaused: cfg.liveEntryPaused === true,
+    dailyProfitBookINR: cfg.dailyProfitBookINR,
+    dailyLossCapINR: cfg.dailyLossCapINR,
+    paperDailyProfitBookINR: cfg.paperDailyProfitBookINR,
+    paperDailyLossCapINR: cfg.paperDailyLossCapINR,
+    liveDailyProfitBookINR: cfg.liveDailyProfitBookINR,
+    liveDailyLossCapINR: cfg.liveDailyLossCapINR,
     entryPauseReason: cfg.liveEntryPaused === true
       ? 'Phase 0 safety: naye LIVE/UC-flip entries paused; existing positions ka deep monitor + SL management chalu hai'
       : null,
@@ -7253,6 +7773,9 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     minScore: cfg.minScore,
     riskPerTradeINR: cfg.riskPerTradeINR,
     riskCaps,
+    dailyCaps: { paper: dailyCapsPaper, live: dailyCapsLive },
+    dailyCapsPaper,
+    dailyCapsLive,
     effectiveWalletDeployPct: riskCaps.effectiveWalletDeployPct,
     effectiveWallet95Deployment: effective95,
     maxPositionsINR: cfg.maxPositionsINR,
@@ -7289,7 +7812,7 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
       },
       maxConcurrent: clampN(cfg.metalsMaxConcurrent, 1, 4, 2),
       walletDeployPct: clampN(cfg.metalsWalletDeployPct, 10, 100, 45),
-      entryGate: `PAKKA direction + triggerFired + superScore ≥ ${Math.max(75, Number(cfg.minScore) || 75)}`,
+      entryGate: `PAKKA direction + triggerFired + superScore ≥ ${Math.max(65, Number(cfg.minScore) || 80)}`,
     },
     // v21.46.x: core-4 per-symbol leverage the engine actually uses in
     // EVERY session (live + paper) — null = wallet-tier leverage fallback.
@@ -7379,7 +7902,7 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     note: cfg.liveEntryPaused === true
       ? `⏸ PHASE 0 LIVE ENTRIES PAUSED — naye LIVE/UC-flip entries band; existing positions ka deep monitor, trailing SL aur exchange SL sync chalu hai. Effective caps: ${riskCaps.activeRiskPct || '—'}% risk/trade · ${riskCaps.effectiveWalletDeployPct}% wallet deploy · ${riskCaps.effectiveLeverage}x max leverage.`
       : cfg.metalsOnly === true
-        ? `METALS-ONLY LIVE AUTO — sirf XAU (${metalsLeverageFor(cfg, 'XAU')}x) + XAG (${metalsLeverageFor(cfg, 'XAG')}x), entry gate: PAKKA + trigger fired + score ≥ ${Math.max(75, Number(cfg.minScore) || 75)}. Wallet split ${clampN(cfg.metalsWalletDeployPct, 10, 100, 45)}% per trade · max ${clampN(cfg.metalsMaxConcurrent, 1, 4, 2)} concurrent. No other desk/symbol can trade.`
+        ? `METALS-ONLY LIVE AUTO — sirf XAU (${metalsLeverageFor(cfg, 'XAU')}x) + XAG (${metalsLeverageFor(cfg, 'XAG')}x), entry gate: PAKKA + trigger fired + score ≥ ${Math.max(65, Number(cfg.minScore) || 80)}. Wallet split ${clampN(cfg.metalsWalletDeployPct, 10, 100, 45)}% per trade · max ${clampN(cfg.metalsMaxConcurrent, 1, 4, 2)} concurrent. No other desk/symbol can trade.`
         : cfg.executionMode === 'live'
           ? `LIVE AUTO MODE ACTIVE — ${riskCaps.effectiveWalletDeployPct}% CoinDCX Wallet Deployment + ${riskCaps.effectiveLeverage}x leverage (wallet-tier: < ₹10,000 → 10x · ≥ ₹10,000 → 5x) + Full CoinDCX Active Position Control (TP1/TP2 Trailing SL + UC Flip-Reverse + Vol-Adaptive Reversal Profit Book). Trade allowlist: FUTURES USDT + GOLD/SILVER (XAU/XAG) + EQUITY SIM — CoinDCX SPOT FULL STOP.`
           : 'MTF AUTO-LINK PAPER mode me hai (Live Mode activate karne par ELITE/STRONG trades full-wallet deployment + wallet-tier leverage ke saath auto lagte hain; Full CoinDCX Active Position Control + TP1/TP2 Trailing SL + UC Flip-Reverse + Vol-Adaptive Reversal Profit Book). Trade allowlist: FUTURES USDT + GOLD/SILVER (XAU/XAG) + EQUITY SIM — CoinDCX SPOT FULL STOP.',
@@ -7836,12 +8359,20 @@ export async function mtfAutoSuperAgentManage(input = {}) {
 
   const ucFlipAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? UC_FLIP_MIN_AGE_MS_LIVE : UC_FLIP_MIN_AGE_MS_PAPER);
   const ucFlipConfirmed = flipConfirmed;
+  // v21.56+ [RUNNER GUARD] (super-agent lane): same peakR < 0.5 guard as
+  // the 15s sweep — a proved trade (peakR >= 0.5R) rides the trail, never
+  // flip-cut on a board flick.
+  // v21.56+ [PULLBACK-PHASE]: same PULLBACK/RETEST hold as the sweep lane —
+  // flip-cut only on CONFIRMED phase (or no phase evidence).
+  const _phaseHoldSA = ['PULLBACK', 'RETEST'].includes(String(deepEval.pullbackPhase?.phase || '').toUpperCase());
   const ucFlipProtectiveExit = Boolean(
     ucFlipConfirmed
     && cfg.ucFlipReverse !== false
     && ucFlipAgeOk
     && !targetReachedCloseSA
     && !shouldExitByReversalOrTrail
+    && !_phaseHoldSA
+    && Number(deepEval.peakR) < 0.5
   );
 
   const minLossR = clampN(cfg.superAgentMinLossR, -0.90, -0.10, -0.35);
@@ -7852,14 +8383,58 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   const superAgentAgeOk = !isRuntimeClock || tradeAgeMs >= (isLivePos ? Math.max(UC_FLIP_MIN_AGE_MS_LIVE, 60_000) : UC_FLIP_MIN_AGE_MS_PAPER);
   const velocityFlickConfirmed = Boolean(input.velocityAdverse === true && tickFresh && revByRow === true);
   const adverseConfirmed = Boolean(ucFlipConfirmed || velocityFlickConfirmed);
+  // v21.56+ [RUNNER GUARD]: minimal-loss cut only for never-green trades
+  // (peakR < 0.5R). A trade that already peaked >= 0.5R has proved
+  // follow-through — the trail owns it; cutting on a flicker gave back
+  // the whole move (ARB peak 0.77 -> exit -0.39R).
   const superAgentMinimalLossExit = Boolean(
     cfg.superAgentEnabled !== false
     && cfg.superAgentMinimalLossExit !== false
     && !targetReachedCloseSA
     && superAgentAgeOk
     && adverseConfirmed
+    && Number(deepEval.peakR) < 0.5
     && deepEval.currentR <= effectiveMinLossR
   );
+  // APX VELOCITY GEAR (v21.56+): the 12s rolling window already proved a
+  // fast adverse move (input.velocityAdverse) — do not wait for the board /
+  // RV2 contra-signal to catch up. evaluateAdverseProtectiveExit relaxes the
+  // cut line one gear (config velocityThresholdR, default −0.18R) only
+  // when velocity is confirmed; peakR < 1.0 / floor / TP2 guards stay intact.
+  // Gated by cfg.adverseProtectiveVelocityGear !== false (default ON) and
+  // by the same age grace as the minimal-loss path; the close itself
+  // reuses the tested exchange verdict-check below.
+  const apxVelocityGearOn = cfg.adverseProtectiveVelocityGear !== false;
+  const apxVelocity = apxVelocityGearOn
+    ? evaluateAdverseProtectiveExit({
+        mode: adverseProtectiveExitMode(),
+        side: b.side,
+        currentR: deepEval.currentR,
+        peakR: deepEval.peakR,
+        contraTier: deepEval.reversalGuardV2?.tier ?? 0,
+        contraReason: deepEval.reversalGuardV2?.reason ?? null,
+        boardFlipped: flipConfirmed && !unstable(effRow),
+        tp2Hit: deepEval.tp2Hit,
+        adverseThresholdR: Number(cfg.adverseProtectiveThresholdR ?? -0.35),
+        neverGreenThresholdR: Number(cfg.adverseProtectiveNeverGreenR ?? -0.20),
+        adverseFloorR: Number(cfg.adverseProtectiveFloorR ?? -1.0),
+        peakRMax: Number(cfg.adverseProtectivePeakRMax ?? 0.5),
+        velocityAdverse: input.velocityAdverse === true && tickFresh,
+        velocityThresholdR: Number(cfg.adverseProtectiveVelocityThresholdR ?? -0.18),
+        // v21.56+ [PULLBACK-PHASE]: same hold-in-PULLBACK/RETEST gate as
+        // the sweep lane — velocity gear never cuts a healthy retest.
+        pullbackPhase: deepEval.pullbackPhase?.phase ?? null,
+      })
+    : null;
+  const apxVelocityExit = Boolean(
+    apxVelocity?.shouldExit
+    && superAgentAgeOk
+    && !targetReachedCloseSA
+    && !superAgentMinimalLossExit
+  );
+  if (apxVelocity?.wouldExit && apxVelocity?.velocityGear && adverseProtectiveExitMode() === 'shadow' && !apxVelocityExit) {
+    _logEvent('apx-shadow', `🛡️ ADVERSE-PROTECTIVE VELOCITY-GEAR SHADOW ${b.symbol} ${b.side} @ ${ltp} (${deepEval.currentR}R · ${apxVelocity.reason}) — would cut on velocity gear; flip adverseProtectiveExit to enforce to act`);
+  }
 
   let exitReason = null;
   let flipWanted = false;
@@ -7875,6 +8450,9 @@ export async function mtfAutoSuperAgentManage(input = {}) {
   } else if (superAgentMinimalLossExit) {
     exitReason = 'SUPER_AGENT_MINIMAL_LOSS_EXIT';
     flipWanted = Boolean(ucFlipConfirmed);
+  } else if (apxVelocityExit) {
+    exitReason = 'ADVERSE_PROTECTIVE_LOSS_EXIT';
+    flipWanted = false;
   } else if (shouldExitByReversalOrTrail) {
     exitReason = revEval?.shouldExit ? revEval.stage : (deepEval.exitReason || 'DEEP_MONITOR_PROFIT_BOOK');
     flipWanted = Boolean(ucFlipConfirmed && cfg.ucFlipReverse !== false && !targetReachedCloseSA);
@@ -8593,6 +9171,7 @@ export function __resetMtfAutoForTests(seed = null) {
   _bootPersistenceReady = true;
   if (_bootPersistenceTimer) { clearTimeout(_bootPersistenceTimer); _bootPersistenceTimer = null; }
   _lastBoardRowSeenMap.clear(); // v21.23.10: board-rotation snapshot cache bhi module state hai
+  _sweepPriceHistory.clear(); // v21.56+: sweep velocity history bhi module state hai
   _lastPullbackHeldLogAt.clear();
   _superAgentExitLocks.clear();
   _superAgentRuntime.clear();

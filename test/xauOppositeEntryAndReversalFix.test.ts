@@ -582,14 +582,16 @@ describe('XAU opposite-entry prevention & confirmed-reversal bounded exit', () =
       trigger: { broke: true, dir: 1 },
       context: { dir: 1, atrPct: 1.2 },
       trendFollow: { available: true, dir: 1, verdict: 'BULLISH', isChop: false, counterAnchor: false, entryTiming: { action: 'ENTER_NOW', allowAutoEntry: true, isLateOrExhausted: false } },
-      plan: { entry, stopLoss: +(entry * 0.985).toFixed(4), t1: +(entry * 1.02).toFixed(4), t2: +(entry * 1.04).toFixed(4), netRR: { t1: 1.2, t2: 2.5 } },
+      // Gate-valid 2.5% stop (FUTURES stop-distance gate) + targets
+      // rescaled to the same R:R as before (T1 1.2R, T2 2.5R).
+      plan: { entry, stopLoss: +(entry * 0.975).toFixed(4), t1: +(entry + entry * 0.025 * 1.2).toFixed(4), t2: +(entry + entry * 0.025 * 2.5).toFixed(4), netRR: { t1: 1.2, t2: 2.5 } },
       asOf: NOW,
       builtAt: NOW,
     });
     const choppyCoreRow = (symbol) => ({
       ok: true, symbol, market: 'CRYPTO', side: 'LONG', superScore: 68, tier: 'ACTION',
       directionVerified: false, triggerFired: false, autoEligible: false, autoBlockers: ['ADX < 15 choppy'],
-      ltp: 100, plan: { entry: 100, stopLoss: 98, t1: 102, t2: 104 },
+      ltp: 100, plan: { entry: 100, stopLoss: 97.5, t1: 102, t2: 104 },
     });
 
     const board = {
@@ -729,17 +731,17 @@ describe('XAU opposite-entry prevention & confirmed-reversal bounded exit', () =
         rows: [{
           ok: true, symbol: 'BTC', market: 'CRYPTO', assetClass: 'CRYPTO', side: 'LONG',
           tier: 'ELITE', superScore: 89, ltp: 90000, trapVeto: false, zoneWallVeto: false, reversalRisk: false,
-          plan: { entry: 90000, stopLoss: 89000, t1: 91500, t2: 93000 },
+          plan: { entry: 90000, stopLoss: 87750, t1: 91500, t2: 93000 },
         }],
         autoPoolRows: [{
           ok: true, symbol: 'SUI', market: 'CRYPTO', assetClass: 'CRYPTO', side: 'LONG',
           tier: 'STRONG', superScore: 82, ltp: 2.1, trapVeto: false, zoneWallVeto: false, reversalRisk: false,
-          plan: { entry: 2.1, stopLoss: 2.04, t1: 2.18, t2: 2.26 },
+          plan: { entry: 2.1, stopLoss: 2.0475, t1: 2.18, t2: 2.26 },
         }],
         equitySimRows: [{
           ok: true, symbol: 'NVDA', market: 'CRYPTO', assetClass: 'EQUITY_SIM', side: 'SHORT',
           tier: 'STRONG', superScore: 82, ltp: 140, trapVeto: false, zoneWallVeto: false, reversalRisk: false,
-          plan: { entry: 140, stopLoss: 143, t1: 136, t2: 132 },
+          plan: { entry: 140, stopLoss: 143.5, t1: 136, t2: 132 },
         }],
       }],
       fetchLtp: async () => new Map([['BTC', { price: 90100 }], ['SUI', { price: 2.11 }], ['NVDA', { price: 139.5 }]]),

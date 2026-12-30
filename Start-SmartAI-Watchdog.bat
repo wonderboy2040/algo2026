@@ -63,6 +63,10 @@ echo          + vite build (v20.8.3+ - latest code guaranteed)
 echo ============================================================
 echo.
 
+REM CUA BOT AGENTS: DISABLED (user request) — agent_daemon.py ab server
+REM start ke saath nahi chalta. Daemon manually chalana ho to:
+REM   pythonw "%USERPROFILE%\cua-bots\agent_daemon.py"
+
 "%NODE_EXE%" server\supervisor.js
 echo.
 echo [watchdog] supervisor band hua. Dobara chalane ke liye

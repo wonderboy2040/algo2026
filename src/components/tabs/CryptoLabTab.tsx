@@ -35,6 +35,16 @@ type CryptoRun = {
   hourBuckets?: Array<{ hour: number; label: string; n: number; winPct: number; avgR: number }>;
 };
 type CryptoLabState = { ok: boolean; generatedAt: string | null; reason?: string; runs: CryptoRun[] };
+type HourlyStatus = {
+  enabled: boolean;
+  fno?: { lastRunAt: number; ingested: number; ok: number; total: number } | null;
+  coindcx?: { lastRunAt: number; ingested: number; ok: number; total: number } | null;
+  feedback?: {
+    updatedAt: string | null; entries: number;
+    summary: Array<{ desk: string; n: number; wins: number; losses: number; winPct: number | null; pnl: number | null; attributed: number }>;
+    strategies: Array<{ desk: string; symbol: string; tf: string | null; strategy: string; n: number; winPct: number | null; avgR: number | null; pnlSum: number | null }>;
+  } | null;
+};
 type LiveFrame = {
   ok: boolean; symbol: string; tf: string; live: boolean; source: string;
   tick: { price: number; atMs: number | null; source: string; basis: string } | null;
@@ -92,7 +102,7 @@ export const CryptoLabTab = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState<string | null>(null);
-  const [runResult, setRunResult] = useState<CryptoRun | null>(null);
+  const [manualRuns, setManualRuns] = useState<CryptoRun[] | null>(null);
   const [tfFilter, setTfFilter] = useState<'all' | '1m' | '5m' | '15m' | '1h' | '4h'>('all');
   const [symbolFilter, setSymbolFilter] = useState<'all' | 'BTC' | 'ETH' | 'XAU' | 'XAG'>('all');
 
@@ -101,6 +111,7 @@ export const CryptoLabTab = () => {
     try {
       const j = await fetchJson<CryptoLabState>('/api/ai/crypto-lab', 15000);
       setState(j);
+      setManualRuns(null);
       setError(null);
     } catch (e) { setError(e instanceof Error ? e.message : 'Crypto Lab state load failed'); }
     finally { setLoading(false); }
@@ -108,11 +119,18 @@ export const CryptoLabTab = () => {
 
   useEffect(() => { load(); }, [load]);
 
+  // Hourly loop status (CoinDCX desk only — F&O shows in BotsTab).
+  const [hourly, setHourly] = useState<HourlyStatus | null>(null);
+  const loadHourly = useCallback(async () => {
+    try { setHourly(await fetchJson<HourlyStatus>('/api/ai/lab-hourly/status', 8000)); } catch { /* non-fatal: hourly panel just stays stale */ }
+  }, []);
+  useEffect(() => { loadHourly(); const t = setInterval(loadHourly, 60_000); return () => clearInterval(t); }, [loadHourly]);
+
   const runNow = useCallback(async (symbol: 'BTC' | 'ETH' | 'XAU' | 'XAG') => {
     setRunning(symbol);
     try {
       const j = await fetchJson<CryptoRun>(`/api/ai/crypto-lab/run?symbol=${symbol}`, 900000);
-      setRunResult(j);
+      setManualRuns([j]);
       if (!j.ok) setError(j.reason || 'Run failed');
       else { setError(null); void load(); }
     } catch (e) { setError(e instanceof Error ? e.message : 'Run failed'); }
@@ -123,7 +141,7 @@ export const CryptoLabTab = () => {
     setRunning('ALL');
     try {
       const j = await fetchJson<{ generatedAt: string; runs: CryptoRun[] }>('/api/ai/crypto-lab/run-all', 1200000, 'POST');
-      setRunResult(j.runs?.[0] ?? null);
+      setManualRuns(Array.isArray(j.runs) && j.runs.length ? j.runs : null);
       void load();
     } catch (e) { setError(e instanceof Error ? e.message : 'All run failed'); }
     finally { setRunning(null); }
@@ -136,8 +154,11 @@ export const CryptoLabTab = () => {
   const [liveStatus, setLiveStatus] = useState<LiveStatus | null>(null);
   const [liveErr, setLiveErr] = useState<string | null>(null);
   useEffect(() => {
-    let alive = true;
     fetchJson<{ subscribed: string[]; restOnly: string[] }>('/api/ai/crypto-lab/live/subscribe', 10000, 'POST').catch(() => {});
+    return () => { fetchJson('/api/ai/crypto-lab/live/unsubscribe', 5000, 'POST').catch(() => {}); };
+  }, []);
+  useEffect(() => {
+    let alive = true;
     const poll = async () => {
       try {
         const [frame, status] = await Promise.all([
@@ -150,10 +171,10 @@ export const CryptoLabTab = () => {
     };
     poll();
     const id = setInterval(poll, 5000);
-    return () => { alive = false; clearInterval(id); fetchJson('/api/ai/crypto-lab/live/unsubscribe', 5000, 'POST').catch(() => {}); };
+    return () => { alive = false; clearInterval(id); };
   }, [liveSym, liveTf]);
 
-  const runs = useMemo(() => runResult ? [runResult] : state?.runs ?? [], [runResult, state]);
+  const runs = useMemo(() => manualRuns ?? state?.runs ?? [], [manualRuns, state]);
   const allStrategies = useMemo(
     () => runs.flatMap((r) => r.strategies ?? [])
       .filter((s) => (tfFilter === 'all' || s.timeframe === tfFilter) && (symbolFilter === 'all' || s.symbol === symbolFilter)),
@@ -208,6 +229,14 @@ export const CryptoLabTab = () => {
         {state?.generatedAt != null && (
           <p className="text-[11px] font-mono text-slate-500">Last run: {new Date(state.generatedAt).toLocaleString()}</p>
         )}
+        {hourly && (
+          <p className="text-[11px] font-mono text-slate-500 flex items-center gap-1.5 flex-wrap">
+            <Timer size={11} className={hourly.enabled ? 'text-cyan-400' : 'text-slate-500'} />
+            Hourly loop (IST :00): {hourly.enabled ? 'ON' : 'OFF'}
+            {hourly.coindcx?.lastRunAt ? ` · last CoinDCX run ${new Date(hourly.coindcx.lastRunAt).toLocaleString()} (${hourly.coindcx.ok}/${hourly.coindcx.total} ok · ${hourly.coindcx.ingested} real trades ingested)` : ' · waiting for first hourly run'}
+            {hourly.feedback?.summary?.length ? ` · real-trade feedback: ${hourly.feedback.summary.map(s => `${s.desk} ${s.n} trades (${s.winPct != null ? fmtNum(s.winPct, 1) + '% win' : '—'})`).join(' · ')}` : ''}
+          </p>
+        )}
       </div>
 
       {/* ---- LIVE: CoinDCX futures WS (ultrafast ~1s) ---- */}
@@ -243,6 +272,24 @@ export const CryptoLabTab = () => {
         )}
         <p className="text-[11px] text-slate-500 flex items-center gap-1.5"><Activity size={11} /> XAU/XAG: CoinDCX futures WS me metals nahi hain — sirf REST anchor (Yahoo futures). BTC/ETH: futures book (~1s) forming bar pe overlay hota hai.</p>
       </div>
+
+      {/* ---- REALIZED FEEDBACK: real CoinDCX trades vs backtest (desk-isolated) ---- */}
+      {(hourly?.feedback?.strategies?.length ?? 0) > 0 && (
+        <div className="quantum-panel p-4 space-y-2">
+          <h3 className="flex items-center gap-2 text-sm font-black text-slate-200"><Activity size={15} className="text-cyan-400" /> Real-trade feedback — CoinDCX desk only</h3>
+          <div className="grid gap-2 md:grid-cols-2">
+            {hourly!.feedback!.strategies.filter((s) => s.desk === 'coindcx').slice(0, 8).map((s) => (
+              <div key={`${s.symbol}|${s.tf}|${s.strategy}`} className="rounded-xl border border-slate-800 bg-slate-900/40 px-3 py-2">
+                <div className="text-sm font-black text-slate-100">{s.symbol} · {s.strategy} <span className="text-slate-500 font-bold">({s.tf ?? 'any'})</span></div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  real n={s.n} · win <span className={pctCls(s.winPct)}>{s.winPct != null ? fmtNum(s.winPct, 1) + '%' : '—'}</span> · avgR <span className={rCls(s.avgR)}>{fmtNum(s.avgR)}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+          <p className="text-[11px] text-slate-500">Har IST hour pe closed CoinDCX trades lab-feedback ledger me ingest hote hain. Strategy ≥8 real trades aur avgR &lt; 0 ho to promotion se demote hoti hai — backtest winner jo live me lose karta hai, score tilt nahi karega.</p>
+        </div>
+      )}
 
       {bestTimes.length > 0 && (
         <div className="quantum-panel p-4 space-y-2">
@@ -281,7 +328,9 @@ export const CryptoLabTab = () => {
             <button key={v} onClick={() => setSymbolFilter(v)}
               className={`px-2.5 py-1 rounded-lg text-[11px] font-black border ${symbolFilter === v ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40' : 'bg-white/5 text-slate-400 border-white/10'}`}>{label}</button>
           ))}
-          <span className="ml-auto text-[11px] font-mono text-slate-500">{allStrategies.length} strategies</span>
+          <span className="ml-auto text-[11px] font-mono text-slate-500">
+            {allStrategies.length > 40 ? `showing 40 of ${allStrategies.length} strategies` : `${allStrategies.length} strategies`}
+          </span>
         </div>
         {runs.length === 0 && !loading && (
           <p className="text-sm text-slate-500 py-6 text-center">Abhi koi run nahi hai — upar se kisi symbol pe <span className="text-cyan-300 font-bold">Run</span> dabao (BTC/ETH ~75s, XAU/XAG ~45s).</p>

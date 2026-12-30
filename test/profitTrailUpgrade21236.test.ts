@@ -92,7 +92,8 @@ function boardFixture(symbol = 'BTCUSDT', over = {}) {
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
       // Keep enough remaining R:R for the precision guard; this test isolates downstream gates.
-      plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
+      // v21.55: stop >=2% so the FUTURES stop-distance gate (CRYPTO stamp) passes.
+      plan: { entry: 100, stopLoss: 97.5, t1: 102.5, t2: 104 },
       drivers: ['dual-TF confirm: context+trigger aligned (+4)'],
       ...over,
     }],
@@ -112,7 +113,7 @@ function liveP(paper, over = {}) {
 }
 function liveExecuteOk() {
   return vi.fn(async () => ({
-    ok: true, filled: { qty: 1, price: 100.25, stopLoss: 99, t1: 102.5, t2: 104 },
+    ok: true, filled: { qty: 1, price: 100.25, stopLoss: 97.5, t1: 102.5, t2: 104 },
   }));
 }
 function closedProfitRow(minsAgo, over = {}) {
@@ -346,7 +347,7 @@ describe('v21.23.6 G1 — post-success 5-min cooldown on LIVE re-entry', () => {
 // ============================================================
 describe('v21.23.6 G2 — LIVE session entry = ELITE/STRONG (superScore>=80) ONLY', () => {
   it('hybrid siteLiveActive mode: ACTION-tier row (score 76) → NO open (pehle paper-mirror khul jata tha)', async () => {
-    __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'paper', minScore: 75 } });
+    __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'live', minScore: 75 } });
     const { paper } = fakePaper();
     const out = await mtfAutoTick(liveP(paper, {
       boards: { CRYPTO: boardFixture('BTCUSDT', { tier: 'ACTION', superScore: 76 }) },
@@ -358,7 +359,7 @@ describe('v21.23.6 G2 — LIVE session entry = ELITE/STRONG (superScore>=80) ONL
   });
 
   it('same hybrid mode: STRONG row (score 82) → LIVE order executes + opens', async () => {
-    __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'paper', minScore: 75, riskCapsAcknowledged: true, riskCapsAckPhrase: 'I ACCEPT THE RISK CAPS' } });
+    __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'live', minScore: 75, riskCapsAcknowledged: true, riskCapsAckPhrase: 'I ACCEPT THE RISK CAPS' } });
     const { paper } = fakePaper();
     const out = await mtfAutoTick(liveP(paper, { siteLiveActive: true, liveExecute: liveExecuteOk() }));
     expect(paper.openPaperTrade).toHaveBeenCalledTimes(1);
@@ -366,7 +367,9 @@ describe('v21.23.6 G2 — LIVE session entry = ELITE/STRONG (superScore>=80) ONL
   });
 
   it('desk-scope: India-only live session never places a CRYPTO LIVE order', async () => {
-    __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'paper', minScore: 75 } });
+    // executionMode:'live' + crypto desk off → the row is neither live
+    // nor paper-opened (a live config never degrades into paper books).
+    __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'live', minScore: 75 } });
     const { paper } = fakePaper();
     const liveExecute = liveExecuteOk();
     const out = await mtfAutoTick(liveP(paper, {
@@ -375,12 +378,12 @@ describe('v21.23.6 G2 — LIVE session entry = ELITE/STRONG (superScore>=80) ONL
       liveExecute,
     }));
     expect(liveExecute).not.toHaveBeenCalled();
-    expect(paper.openPaperTrade).toHaveBeenCalledTimes(1);
-    expect(out.opened).toHaveLength(1);
+    expect(paper.openPaperTrade).not.toHaveBeenCalled();
+    expect(out.opened).toHaveLength(0);
   });
 
   it('desk-scope: crypto live session still places the CRYPTO LIVE order', async () => {
-    __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'paper', minScore: 75, riskCapsAcknowledged: true, riskCapsAckPhrase: 'I ACCEPT THE RISK CAPS' } });
+    __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'live', minScore: 75, riskCapsAcknowledged: true, riskCapsAckPhrase: 'I ACCEPT THE RISK CAPS' } });
     const { paper } = fakePaper();
     const liveExecute = liveExecuteOk();
     const out = await mtfAutoTick(liveP(paper, {
@@ -392,16 +395,26 @@ describe('v21.23.6 G2 — LIVE session entry = ELITE/STRONG (superScore>=80) ONL
     expect(out.opened).toHaveLength(1);
   });
 
-  it('PAPER session (no siteLiveActive): ACTION-tier row still opens with legacy autoStrongOnly:false - paper floor contract', async () => {
-    // v21.41.0: STRONG/ELITE-only is the new default for BOTH lanes. This
-    // test pins the LEGACY paper floor contract, so opt out explicitly.
+  it('PAPER ACTION-tier (76) row opens when minScore lowered to 75 (operator-tunable floor)', async () => {
+    // Operator lowered the floor: candidateMin follows cfg.minScore (75),
+    // so a 76 ACTION row reaches the gate and opens when otherwise clean.
     __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'paper', minScore: 75, autoStrongOnly: false } });
     const { paper } = fakePaper();
     const out = await mtfAutoTick(liveP(paper, {
       boards: { CRYPTO: boardFixture('BTCUSDT', { tier: 'ACTION', superScore: 76 }) },
     }));
-    expect(paper.openPaperTrade).toHaveBeenCalledTimes(1);
+    expect(paper.openPaperTrade).toHaveBeenCalled();
     expect(out.opened).toHaveLength(1);
+  });
+
+  it('PAPER WATCH-tier (60) row never opens — 65 floor binds', async () => {
+    __resetMtfAutoForTests({ config: { enabled: true, executionMode: 'paper', minScore: 65, autoStrongOnly: false } });
+    const { paper } = fakePaper();
+    const out = await mtfAutoTick(liveP(paper, {
+      boards: { CRYPTO: boardFixture('BTCUSDT', { tier: 'WATCH', superScore: 60 }) },
+    }));
+    expect(paper.openPaperTrade).not.toHaveBeenCalled();
+    expect(out.opened).toHaveLength(0);
   });
 });
 

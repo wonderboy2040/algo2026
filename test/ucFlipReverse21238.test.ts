@@ -539,6 +539,54 @@ describe('v21.23.8 S6 — flip churn guards', () => {
     expect(liveExecute).toHaveBeenCalledTimes(1);
   });
 
+  it('v21.56+ [FLIP FLOOR ALIGNMENT]: PAKKA 65-79 opposing row (trigger not fired) + forming-bar stable:false → exit AND reverse opens', async () => {
+    // Live evidence (4 UC_FLIP exits, 0 flipEntry opens): exit confirmation
+    // fires at pakka score >= 65, but the reverse entry demanded 80+ and
+    // vetoed on barConfirmation.stable === false — which is exactly what a
+    // forming-bar flip looks like. Reverse now shares the exit floor (65)
+    // and the forming-vs-closed stability veto is gone.
+    __resetMtfAutoForTests({
+      config: { enabled: true, executionMode: 'paper', minScore: 80 },
+      state: { book: [openLongBtc()] },
+    });
+    const { paper, calls } = fakePaper([{ id: 777, symbol: 'BTC', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 }]);
+    const row = flippedShortRow({
+      superScore: 72, tier: 'ACTION', triggerFired: false,
+      barConfirmation: { stable: false, sideStable: true, triggerStable: false },
+      signalStability: { stable: false, sideStable: true, triggerStable: false },
+    });
+    const out = await mtfAutoTick(tickP(paper, cryptoBoardRows([row])));
+    expect(out.closed).toHaveLength(1);
+    expect(out.closed[0].reason).toBe('UC_FLIP_MINIMAL_LOSS_EXIT');
+    expect(out.opened).toHaveLength(1);
+    expect(out.opened[0].side).toBe('SHORT');
+    expect(out.opened[0].flipEntry).toBe(true);
+    expect(calls.opened[0].source).toBe('uc-flip-reverse');
+  });
+
+  it('v21.56+ [FLIP FLOOR ALIGNMENT]: sub-65 opposing row still does NOT reverse (exit may fire, reverse stays blocked)', async () => {
+    __resetMtfAutoForTests({
+      config: { enabled: true, executionMode: 'paper', minScore: 80 },
+      state: { book: [openLongBtc()] },
+    });
+    const { paper } = fakePaper([{ id: 777, symbol: 'BTC', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 }]);
+    const row = flippedShortRow({ superScore: 50, tier: 'WATCH', triggerFired: false });
+    const out = await mtfAutoTick(tickP(paper, cryptoBoardRows([row])));
+    expect(out.opened).toHaveLength(0);
+    expect(paper.openPaperTrade).not.toHaveBeenCalled();
+  });
+
+  it('v21.56+ [FLIP FLOOR ALIGNMENT]: stale (dead-data) row still blocks the reverse entry', async () => {
+    __resetMtfAutoForTests({
+      config: { enabled: true, executionMode: 'paper', minScore: 80 },
+      state: { book: [openLongBtc()] },
+    });
+    const { paper } = fakePaper([{ id: 777, symbol: 'BTC', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 }]);
+    const out = await mtfAutoTick(tickP(paper, cryptoBoardRows([flippedShortRow({ stale: true })])));
+    expect(out.opened).toHaveLength(0);
+    expect(paper.openPaperTrade).not.toHaveBeenCalled();
+  });
+
   it('ucFlipReverse:false → flip close bhi nahi (pure opt-out — v21.23.6/7 behavior)', async () => {
     __resetMtfAutoForTests({
       config: { enabled: true, executionMode: 'paper', minScore: 75, ucFlipReverse: false },
@@ -719,5 +767,191 @@ describe('v21.23.8 S9 — UC flip-reverse wiring source pins', () => {
     const overlays = ROUTES_SRC.split('mtfGlobalQuoteOverlay()').length - 1;
     expect(overlays).toBeGreaterThanOrEqual(5);  // helper def + status + manual-run + 60s loop + 3s loop + 15s deep tick
     expect(ROUTES_SRC).toContain('fetchGlobalLtpMap,');
+  });
+});
+
+// ============================================================
+// S10 — v21.56+ CLOSE-AWARE FLIP-REVERSE (live 3/3 UC_FLIP / 0 reverse fix)
+// ------------------------------------------------------------
+// Root cause: the sweep/super-agent close the row and call
+// _tryOpenUcFlipReverse BEFORE _persistState(), so the closing row is still
+// status=OPEN in memory. _openLinked() then counted ITSELF as "another trade
+// still open" (and its own loss toward quota/daily caps) → every flip was
+// self-blocked. The fix excludes the just-closed row by identity (paperId /
+// symbol+openedAt) from the session lock, session quota and daily caps.
+// A genuinely different open trade must STILL block (S6 lock intact).
+// ============================================================
+describe('v21.56+ S10 — close-aware flip-reverse: closing row never self-blocks', () => {
+  beforeEach(() => { __resetMtfAutoForTests(); __resetDirectionLocksForTests(); });
+
+  it('closing row still OPEN in memory + maxTradesPerDay=1 + tight loss cap → reverse still opens (no self-block)', async () => {
+    __resetMtfAutoForTests({
+      config: {
+        enabled: true, executionMode: 'paper', minScore: 75,
+        maxTradesPerDay: 1, paperDailyLossCapINR: 100, paperDailyProfitBookINR: 300,
+        paperLiveParity: true,
+      },
+      state: { book: [openLongBtc()] },
+    });
+    const { paper } = fakePaper([{ id: 777, symbol: 'BTC', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 }]);
+    const out = await mtfAutoTick(tickP(paper, cryptoBoardRows([flippedShortRow()])));
+    expect(out.closed).toHaveLength(1);
+    expect(out.closed[0].reason).toBe('UC_FLIP_MINIMAL_LOSS_EXIT');
+    expect(out.opened).toHaveLength(1);
+    expect(out.opened[0].side).toBe('SHORT');
+    expect(out.opened[0].flipEntry).toBe(true);
+    const stateRaw = JSON.parse(fs.readFileSync(path.join(TMP_DATA, 'mtf-auto-state.json'), 'utf8'));
+    expect((stateRaw.events || []).filter((e) => e.kind === 'flip-skip')).toHaveLength(0);
+  });
+
+  it('a genuinely different open trade still blocks the reverse (1-session lock intact)', async () => {
+    __resetMtfAutoForTests({
+      config: { enabled: true, executionMode: 'paper', minScore: 75 },
+      state: {
+        book: [
+          openLongBtc(),
+          openLongBtc({ paperId: 778, symbol: 'ETH', entry: 50, stopLoss: 49, t1: 51, t2: 52, notional: 4747.5 }),
+        ],
+      },
+    });
+    const { paper } = fakePaper([
+      { id: 777, symbol: 'BTC', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 },
+      { id: 778, symbol: 'ETH', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 },
+    ]);
+    const out = await mtfAutoTick(tickP(paper, cryptoBoardRows([flippedShortRow()])));
+    expect(out.closed).toHaveLength(1);
+    expect(out.closed[0].reason).toBe('UC_FLIP_MINIMAL_LOSS_EXIT');
+    expect(out.opened).toHaveLength(0);
+    const stateRaw = JSON.parse(fs.readFileSync(path.join(TMP_DATA, 'mtf-auto-state.json'), 'utf8'));
+    expect((stateRaw.events || []).some((e) => e.kind === 'flip-skip' && /another trade still open/.test(String(e.text || '')))).toBe(true);
+  });
+
+  it('unverified reverse row → flip-skip names the failing term (diagnostics, not a generic line)', async () => {
+    __resetMtfAutoForTests({
+      config: { enabled: true, executionMode: 'paper', minScore: 75 },
+      state: { book: [openLongBtc()] },
+    });
+    const { paper } = fakePaper([{ id: 777, symbol: 'BTC', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 }]);
+    const out = await mtfAutoTick(tickP(paper, cryptoBoardRows([flippedShortRow({
+      directionVerified: false, ensembleSignalAvailable: false,
+    })])));
+    expect(out.closed).toHaveLength(1);
+    expect(out.opened).toHaveLength(0);
+    const stateRaw = JSON.parse(fs.readFileSync(path.join(TMP_DATA, 'mtf-auto-state.json'), 'utf8'));
+    const skips = (stateRaw.events || []).filter((e) => e.kind === 'flip-skip').map((e) => String(e.text || ''));
+    expect(skips.length).toBeGreaterThan(0);
+    expect(skips.join(' ')).toMatch(/direction-not-verified/);
+    expect(skips.join(' ')).toMatch(/ensemble-unavailable/);
+  });
+});
+
+// ============================================================
+// S11 — v21.56+ RUNNER GUARD: peakR >= 0.5R trades ride the trail,
+// never flip-cut / minimal-loss-cut on a board flick.
+// Live evidence: LTC peak 0.89 -> UC_FLIP exit -0.82R; ARB peak 0.77
+// -> SUPER_AGENT_MINIMAL_LOSS_EXIT -0.39R. Both gave back the whole move.
+// ============================================================
+describe('v21.56+ S11 — runner guard: peakR >= 0.5R never flip-cut', () => {
+  beforeEach(() => { __resetMtfAutoForTests(); __resetDirectionLocksForTests(); });
+
+  it('LONG with peakR 0.89 (peakPrice 100.89, risk 1) + board SHORT PAKKA → NO flip close (trail owns it)', async () => {
+    __resetMtfAutoForTests({
+      config: { enabled: true, executionMode: 'paper', minScore: 75 },
+      state: { book: [openLongBtc({ peakPrice: 100.89, ltp: 99.6 })] },
+    });
+    const { paper } = fakePaper([{ id: 777, symbol: 'BTC', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 }]);
+    const out = await mtfAutoTick(tickP(paper, cryptoBoardRows([flippedShortRow()])));
+    // Runner guard blocks the UC-flip protective exit; the trade must NOT
+    // be closed as UC_FLIP_MINIMAL_LOSS_EXIT (and no reverse opens).
+    expect(out.closed.filter((c) => c.reason === 'UC_FLIP_MINIMAL_LOSS_EXIT')).toHaveLength(0);
+    expect(out.opened).toHaveLength(0);
+    expect(paper.closePaperTrade).not.toHaveBeenCalledWith(777, expect.anything(), 'UC_FLIP_MINIMAL_LOSS_EXIT');
+    const stateRaw = JSON.parse(fs.readFileSync(path.join(TMP_DATA, 'mtf-auto-state.json'), 'utf8'));
+    expect(stateRaw.book[0].status).toBe('OPEN');
+  });
+
+  it('LONG with peakR 0.4 (peakPrice 100.4, risk 1) + board SHORT PAKKA → flip still fires (never-green band)', async () => {
+    __resetMtfAutoForTests({
+      config: { enabled: true, executionMode: 'paper', minScore: 75 },
+      state: { book: [openLongBtc({ peakPrice: 100.4 })] },
+    });
+    const { paper } = fakePaper([{ id: 777, symbol: 'BTC', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 }]);
+    const out = await mtfAutoTick(tickP(paper, cryptoBoardRows([flippedShortRow()])));
+    expect(out.closed).toHaveLength(1);
+    expect(out.closed[0].reason).toBe('UC_FLIP_MINIMAL_LOSS_EXIT');
+    expect(out.opened).toHaveLength(1);
+    expect(out.opened[0].side).toBe('SHORT');
+  });
+});
+
+// ============================================================
+// S12 — v21.56+ APX VELOCITY GEAR ON THE 15s SWEEP: the super-agent
+// 12s-window gear is mirrored on the sweep's own price history so a
+// confirmed adverse move cuts at -0.18R (velocityThresholdR) instead
+// of bleeding to the -0.20R base line. No contra signal needed, but
+// peakR/runner, floor and TP2 guards stay intact.
+// ============================================================
+describe('v21.56+ S12 — sweep velocity gear: 15s history confirms adverse move', () => {
+  beforeEach(() => { __resetMtfAutoForTests(); __resetDirectionLocksForTests(); });
+
+  // LONG BTC entry 100 / SL 99 (risk 1). Board stays SAME-side (LONG,
+  // triggerFired) so no contra/board-flip signal exists.
+  async function driveFalling(stepPrices) {
+    const { paper } = fakePaper([{ id: 777, symbol: 'BTC', market: 'FUTURES', status: 'OPEN', direction: 'LONG', openedAt: NOW - 5 * 60_000 }]);
+    const results = [];
+    for (let i = 0; i < stepPrices.length; i++) {
+      const px = stepPrices[i];
+      const out = await mtfAutoTick(tickP(paper, cryptoBoardRows([sameSideLongRow({ ltp: px })]), {
+        now: NOW + i * 15_000,
+        quotes: { 'FUTURES|BTC': { price: px }, BTC: { price: px } },
+        usdtQuotes: new Map([['BTC', px]]),
+      }));
+      results.push(out);
+    }
+    return { paper, results };
+  }
+
+  it('falling -0.19R over 45s (between gear -0.18 and base -0.20) → APX closes', async () => {
+    __resetMtfAutoForTests({
+      config: {
+        enabled: true, executionMode: 'paper', minScore: 75,
+        adverseProtectiveExit: 'enforce', adverseProtectiveThresholdR: -0.20,
+        adverseProtectiveNeverGreenR: -0.15, adverseProtectivePeakRMax: 0.5,
+        adverseProtectiveVelocityGear: true, adverseProtectiveVelocityThresholdR: -0.18,
+      },
+      state: { book: [openLongBtc({ peakPrice: 100.05, ltp: 99.8 })] },
+    });
+    const { results } = await driveFalling([100.00, 99.96, 99.92, 99.88, 99.81]);
+    const closed = results.flatMap(r => r.closed);
+    expect(closed).toHaveLength(1);
+    expect(closed[0].reason).toBe('ADVERSE_PROTECTIVE_LOSS_EXIT');
+  });
+
+  it('same -0.19R fall but gear OFF → no APX close (base -0.20 not reached)', async () => {
+    __resetMtfAutoForTests({
+      config: {
+        enabled: true, executionMode: 'paper', minScore: 75,
+        adverseProtectiveExit: 'enforce', adverseProtectiveThresholdR: -0.20,
+        adverseProtectiveNeverGreenR: -0.15, adverseProtectivePeakRMax: 0.5,
+        adverseProtectiveVelocityGear: false, adverseProtectiveVelocityThresholdR: -0.18,
+      },
+      state: { book: [openLongBtc({ peakPrice: 100.05, ltp: 99.8 })] },
+    });
+    const { results } = await driveFalling([100.00, 99.96, 99.92, 99.88, 99.81]);
+    expect(results.flatMap(r => r.closed).filter(c => c.reason === 'ADVERSE_PROTECTIVE_LOSS_EXIT')).toHaveLength(0);
+  });
+
+  it('only 2 ticks (span 15s < 30s min-span) → gear does not fire', async () => {
+    __resetMtfAutoForTests({
+      config: {
+        enabled: true, executionMode: 'paper', minScore: 75,
+        adverseProtectiveExit: 'enforce', adverseProtectiveThresholdR: -0.20,
+        adverseProtectiveNeverGreenR: -0.15, adverseProtectivePeakRMax: 0.5,
+        adverseProtectiveVelocityGear: true, adverseProtectiveVelocityThresholdR: -0.18,
+      },
+      state: { book: [openLongBtc({ peakPrice: 100.05, ltp: 99.8 })] },
+    });
+    const { results } = await driveFalling([100.00, 99.81]);
+    expect(results.flatMap(r => r.closed).filter(c => c.reason === 'ADVERSE_PROTECTIVE_LOSS_EXIT')).toHaveLength(0);
   });
 });

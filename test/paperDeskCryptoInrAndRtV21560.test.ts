@@ -43,7 +43,7 @@ function mkBoardRow(sym: string, over: Record<string, any> = {}) {
     directionVerified: true, directionVerdict: 'VERIFIED',
     triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'GOOD',
     autoEligible: true, autoBlockers: [],
-    plan: { entry: 0.06491, stopLoss: 0.06420, t1: 0.06580, t2: 0.06680 },
+    plan: { entry: 0.06491, stopLoss: 0.0633, t1: 0.06580, t2: 0.06680 },
     context: { atrPct: 1.0, dir: 1 },
     drivers: ['lux-aligned'],
     ...over,
@@ -139,7 +139,7 @@ describe('v21.56.x 2) Auto Paper Wallet INR × Leverage (10x/20x/25x/50x) Qty Si
     const hBtc = fakePaperHarness();
     const btcRow = mkBoardRow('BTCUSDT', {
       ltp: 100000,
-      plan: { entry: 100000, stopLoss: 99000, t1: 101500, t2: 103000 },
+      plan: { entry: 100000, stopLoss: 97500, t1: 101500, t2: 103000 },
     });
     const outBtc = await mtfAutoTick({
       boards: { CRYPTO: { ok: true, rows: [btcRow] } },
@@ -166,11 +166,11 @@ describe('v21.56.x 2) Auto Paper Wallet INR × Leverage (10x/20x/25x/50x) Qty Si
     const hMet = fakePaperHarness();
     const xauRow = mkBoardRow('XAU', {
       market: 'METALS', ltp: 2700,
-      plan: { entry: 2700, stopLoss: 2670, t1: 2740, t2: 2780 },
+      plan: { entry: 2700, stopLoss: 2632.5, t1: 2740, t2: 2780 },
     });
     const xagRow = mkBoardRow('XAG', {
       market: 'METALS', ltp: 32,
-      plan: { entry: 32, stopLoss: 31.6, t1: 32.6, t2: 33.2 },
+      plan: { entry: 32, stopLoss: 31.2, t1: 32.6, t2: 33.2 },
     });
     const outMet = await mtfAutoTick({
       boards: { CRYPTO: { ok: true, rows: [], metalsRowsAll: [xauRow, xagRow] } },
@@ -201,7 +201,7 @@ describe('v21.56.x 3) LuxAlgo Quant & MCP Lab Confluence in MTF Board', () => {
         grade: 'A', tfFit: { verdict: 'GOOD' },
         context: { dir: 1, trend: 'UP', score: 80, adx: 32, rsi: 60 },
         trigger: { dir: 1, score: 78, broke: true },
-        plan: { entry: 100, stopLoss: 99, t1: 102, t2: 104, confidence: 80, netRR: { t1: 1.8, t2: 3.6 } },
+        plan: { entry: 100, stopLoss: 97.5, t1: 102, t2: 104, confidence: 80, netRR: { t1: 1.8, t2: 3.6 } },
         costs: { costR: 0.1 },
       },
       luxQuant: {
@@ -230,7 +230,7 @@ describe('v21.56.x 3) LuxAlgo Quant & MCP Lab Confluence in MTF Board', () => {
         grade: 'A', tfFit: { verdict: 'GOOD' },
         context: { dir: 1, trend: 'UP', score: 80, adx: 30, rsi: 68 },
         trigger: { dir: 1, score: 78, broke: true },
-        plan: { entry: 100, stopLoss: 99, t1: 102, t2: 104, confidence: 80, netRR: { t1: 1.8, t2: 3.6 } },
+        plan: { entry: 100, stopLoss: 97.5, t1: 102, t2: 104, confidence: 80, netRR: { t1: 1.8, t2: 3.6 } },
         costs: { costR: 0.1 },
       },
       luxQuant: {

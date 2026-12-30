@@ -131,7 +131,7 @@ const WalletCard = memo(function WalletCard() {
   // works from the IPv4 entered in the CoinDCX API Dashboard. Show the
   // exact address THIS server sends signed calls from + the reset steps
   // whenever the wallet is disconnected or a 401/403 auth error is up.
-  const [ipBind, setIpBind] = useState<{ ip: string | null; hint?: string } | null>(null);
+  const [ipBind, setIpBind] = useState<{ ip: string | null; hint?: string; rotating?: boolean; seen?: string[]; distinctCount?: number } | null>(null);
   const [ipChecking, setIpChecking] = useState(false);
   const needsIpHint = !!w && (!w.connected || /401|403|invalid credentials|ip binding/i.test(String(err || '')));
   const loadIpBind = useCallback(async () => {
@@ -139,7 +139,7 @@ const WalletCard = memo(function WalletCard() {
     try {
       const r = await apiFetch(`${getProxyBase()}/api/mcp/coindcx/ip`, { signal: AbortSignal.timeout(15000) });
       const j = await r.json().catch(() => ({}));
-      setIpBind({ ip: typeof j?.ip === 'string' ? j.ip : null, hint: j?.hint });
+      setIpBind({ ip: typeof j?.ip === 'string' ? j.ip : null, hint: j?.hint, rotating: !!j?.rotating, seen: Array.isArray(j?.seen) ? j.seen : undefined, distinctCount: typeof j?.distinctCount === 'number' ? j.distinctCount : undefined });
     } catch {
       setIpBind({ ip: null });
     } finally {
@@ -264,7 +264,21 @@ const WalletCard = memo(function WalletCard() {
               {ipChecking ? '⏳ Checking…' : '🔁 Recheck IP'}
             </button>
           </div>
-          {ipBind?.ip ? (
+          {ipBind?.rotating ? (
+            <div className="mt-1 text-slate-300">
+              <div className="font-black text-rose-300">
+                ⚠ SERVER EGRESS ROTATE HOTA HAI — {ipBind.distinctCount ?? ipBind.seen?.length ?? 0} alag IPv4s mile:
+              </div>
+              <div className="mt-0.5 font-mono text-amber-200 select-all">
+                {(ipBind.seen || []).slice(0, 6).join(' · ')}
+              </div>
+              <div className="mt-0.5">
+                Koi ek IP bind karne se kaam <b>nahi</b> hoga — har request alag IP se nikalti hai, isliye key kabhi chalegi kabhi 401 dega.
+                Fix: server ko <b>static IP / VPN / proxy</b> ke peeche chalao, phir us ek IP ko bind karke NAYA key banayein.
+                Jab tak static IP nahi hai, LIVE trading band rakhein — paper trades kaam kar rahe hain.
+              </div>
+            </div>
+          ) : ipBind?.ip ? (
             <div className="mt-1 text-slate-300">
               <div>
                 Server outbound IPv4:{' '}
@@ -840,12 +854,11 @@ export default memo(function CoinDcxTab() {
         </div>
       </div>
 
-      {/* ============ 04 · BACKTEST LAB — SPOT-CRYPTO PANELS REMOVED v21.0.5 ============
-          BacktestPanel (market=CRYPTO) + ModelPerformancePanel (desk=CRYPTO)
-          replayed the full committee ensemble on crypto SPOT history — the spot
-          desk is gone, so both panels went with it (futures backtests are
-          not wired in these panels). The MESH STATUS panel below is shared
-          infra (10 data agents feeding BOTH desks' T3 seats) and stays.
+      {/* ============ 04 · MESH STATUS ============
+          The MESH STATUS panel below is shared infra (10 data agents
+          feeding the T3 seats) and stays. (The old BacktestPanel /
+          ModelPerformancePanel were removed with the IndiaIntraday
+          desk in v21.58 — they were its only consumers.)
       ==================================================================== */}
       {!simple && (
         <div id="cx-mesh">

@@ -306,7 +306,7 @@ describe('mtfAutoLink — USDT sizing for crypto rows', () => {
       // v21.38.0: paperLiveParity (default ON) runs the live direction gate.
       directionVerified: true, directionVerdict: 'VERIFIED',
       dualAligned: true, counterTrend: false, tfFit: 'GOOD', autoEligible: true, autoBlockers: [],
-      plan: { entry: 82000, stopLoss: 81000, t1: 83000, t2: 84000 }, drivers: [],
+      plan: { entry: 82000, stopLoss: 78800, t1: 83000, t2: 84000 }, drivers: [],
     }],
   });
 
@@ -320,11 +320,13 @@ describe('mtfAutoLink — USDT sizing for crypto rows', () => {
     expect(o.symbol).toBe('BTC');
     expect(o.source).toBe('mtf-auto');
     expect(o.sourceMeta.score).toBe(84);
-    // risk ₹2000 at 83.3 → 24.0096 USDT ÷ 1000 SL distance = 0.024 qty
-    expect(o.qty).toBeCloseTo(2000 / 83.3 / 1000, 4);
+    // Dynamic entry recalculation (v21.48.0): at px == plan entry the
+    // pullback entry floors 10% of risk below entry (81795) and the SL
+    // stays 78800 → effective risk 3200, so qty = 24.0096 USDT ÷ 3200.
+    expect(o.qty).toBeCloseTo(2000 / 83.3 / 3200, 4);
     const rec = mtfAutoStatus().book[0];
     expect(rec.ccy).toBe('USDT');
-    expect(rec.riskUsdt).toBeCloseTo(o.qty * 1000, 3);
+    expect(rec.riskUsdt).toBeCloseTo(o.qty * 3200, 3);
     expect(rec.fxUsed).toBe(83.3);
   });
 

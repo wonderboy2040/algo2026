@@ -27,6 +27,13 @@ const PROVIDERS = [
   'https://api.ipify.org',
   'https://ipv4.icanhazip.com',
   'https://v4.ident.me',
+  // v21.57+ [EGRESS ROTATION]: this box egresses from a POOL of
+  // 152.57.x.x addresses (verified 2026-12-27: 8/8 consecutive
+  // lookups gave 8 different IPs). A single first-answer cache hides
+  // the rotation, so probe every provider and remember distinct IPs.
+  'https://ifconfig.co/ip',
+  'https://checkip.amazonaws.com',
+  'https://api.myip.com',
 ];
 const CACHE_MS = 10 * 60_000;
 const TIMEOUT_MS = 4000;
@@ -35,6 +42,12 @@ const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 let _cachedIp = null;
 let _cachedAt = 0;
 let _inflight = null;
+// v21.57+ [EGRESS ROTATION]: distinct IPv4s seen in the last
+// ROTATION_WINDOW_MS. A rotating egress means NO single bindable IP
+// exists — the fix must be a static IP / VPN / proxy, not a key edit.
+// `rotating` = >=2 distinct IPs in the window.
+let _seenIps = new Map(); // ip -> last seen timestamp
+const ROTATION_WINDOW_MS = 10 * 60_000;
 // Test seam — production always uses _httpsText.
 let _fetcher = null;
 
@@ -79,10 +92,20 @@ function _httpsText(urlStr) {
   });
 }
 
+function _recordSeen(ip, now) {
+  if (!isValidIPv4(ip)) return;
+  _seenIps.set(String(ip).trim(), now);
+  for (const [seen, at] of _seenIps) if (now - at >= ROTATION_WINDOW_MS) _seenIps.delete(seen);
+}
+
 /**
  * Public IPv4 address of this server, or null when no provider answers.
  * Cached for 10 minutes; `{ refresh:true }` forces a fresh lookup.
  * Never throws.
+ * v21.57+ [EGRESS ROTATION]: on a refresh, probe EVERY provider (not
+ * first-answer) and remember distinct IPs — a rotating egress pool
+ * must surface in `getOutboundIpReport().rotating`, not hide behind
+ * one cached address that stops matching within seconds.
  */
 export async function getOutboundIPv4({ refresh = false, maxAgeMs = CACHE_MS } = {}) {
   const now = Date.now();
@@ -90,18 +113,22 @@ export async function getOutboundIPv4({ refresh = false, maxAgeMs = CACHE_MS } =
   if (_inflight) return _inflight;
   const fetchText = _fetcher || _httpsText;
   _inflight = (async () => {
+    const seen = [];
     for (const url of PROVIDERS) {
       try {
         const text = await fetchText(url);
         const ip = String(text || '').trim();
         if (isValidIPv4(ip)) {
-          _cachedIp = ip;
-          _cachedAt = Date.now();
-          return ip;
+          seen.push(ip);
+          _recordSeen(ip, Date.now());
+          if (!refresh && !_cachedIp) { _cachedIp = ip; _cachedAt = Date.now(); break; }
         }
       } catch { /* try the next provider */ }
     }
-    return null;
+    if (!seen.length) return null;
+    _cachedIp = seen[0];
+    _cachedAt = Date.now();
+    return _cachedIp;
   })().finally(() => { _inflight = null; });
   return _inflight;
 }
@@ -109,6 +136,21 @@ export async function getOutboundIPv4({ refresh = false, maxAgeMs = CACHE_MS } =
 /** Cached result only — safe to call on every API error / status read. */
 export function getCachedOutboundIPv4() {
   return _cachedIp && Date.now() - _cachedAt < CACHE_MS ? _cachedIp : null;
+}
+
+/** v21.57+ [EGRESS ROTATION] — what the operator actually needs to know:
+ *  the distinct egress IPs seen recently + whether the egress rotates
+ *  (then no single bindable IP exists; a static-IP/VPN/proxy is the fix). */
+export function getOutboundIpReport() {
+  const now = Date.now();
+  const recent = [..._seenIps.entries()].filter(([, at]) => now - at < ROTATION_WINDOW_MS);
+  return {
+    current: _cachedIp && now - _cachedAt < CACHE_MS ? _cachedIp : null,
+    seen: recent.map(([ip]) => ip),
+    distinctCount: recent.length,
+    rotating: recent.length >= 2,
+    checkedAt: _cachedAt || null,
+  };
 }
 
 // ---------------- test hooks ----------------
@@ -128,4 +170,5 @@ export function __resetOutboundIpForTests() {
   _cachedIp = null;
   _cachedAt = 0;
   _inflight = null;
+  _seenIps = new Map();
 }

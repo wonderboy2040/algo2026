@@ -139,11 +139,14 @@ export function useAuthState() {
   }, [pinInput, loginBusy]);
 
   const logout = useCallback(() => {
+    // Revoke the bearer session FIRST — clearing the token before the
+    // request made it headerless, so the server never saw it and the
+    // 30-day session survived logout.
+    apiFetch(`${getProxyBase()}/api/auth/logout`, { method: 'POST' }).catch(() => { /* best-effort */ });
     secureStorage.removeItem('authDone');
     setSessionToken(null);
     setIsAuthenticated(false);
     setPinInput('');
-    apiFetch(`${getProxyBase()}/api/auth/logout`, { method: 'POST' }).catch(() => { /* best-effort */ });
   }, []);
 
   // --- backend heartbeat: ONE zero-work ping per 30s while LIVE ---

@@ -80,7 +80,8 @@ function boardFixture(symbol = 'BTCUSDT', rowOverrides: Record<string, any> = {}
       superScore: 82, tier: 'STRONG', side: 'LONG', dir: 1, grade: 'A',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+      // v21.55: stop >=2% so the FUTURES stop-distance gate (CRYPTO stamp) passes.
+      plan: { entry: 100, stopLoss: 97.5, t1: 101, t2: 102 },
       drivers: ['dual-TF confirm: context+trigger aligned (+4)'],
       ...rowOverrides,
     }],
@@ -1049,5 +1050,82 @@ describe('v21.29.0 R10 — guard telemetry surfaces', () => {
     expect(panel).toContain('STALL');
     expect(panel).toContain("enforce: 'bg-emerald-500/15");
     expect(panel).toContain("shadow: 'bg-amber-500/10");
+  });
+});
+
+// ============================================================
+// v21.56+ PULLBACK-PHASE STATE MACHINE — dynamic trail intelligence.
+// A pullback (inside swing, above entry, giveback >= 0.15R) is a normal
+// retest; only CONFIRMED (swing break / through entry) may cut. APX holds
+// in PULLBACK/RETEST, cuts in CONFIRMED/FLAT, and legacy behavior is
+// preserved when no phase evidence exists.
+// ============================================================
+import { classifyPullbackPhase, evaluateAdverseProtectiveExit } from '../server/ai/tradeGuards.js';
+
+describe('v21.56+ pullback phase classifier', () => {
+  const mk = (o, c) => ({ open: o, high: Math.max(o, c) + 0.05, low: Math.min(o, c) - 0.05, close: c });
+  const longBars = (closes) => closes.map((c, i) => mk(closes[i - 1] ?? c - 0.1, c));
+
+  it('PULLBACK: giveback >= 0.15R, last bar against, inside swing, above entry', () => {
+    const bars = [mk(100.0, 100.2), mk(100.2, 100.4), mk(100.4, 100.6), mk(100.6, 100.5)];
+    const r = classifyPullbackPhase({ side: 'LONG', entry: 100, stopLoss: 99, ltp: 100.5, peakPrice: 100.8, closedCandles: bars });
+    expect(r.phase).toBe('PULLBACK');
+    expect(r.givebackR).toBe(0.3);
+    expect(r.swingBreak).toBe(false);
+    expect(r.throughEntry).toBe(false);
+  });
+
+  it('RETEST: favourable closed bar reclaims <= 50% of peak after pullback', () => {
+    const bars = [mk(100.0, 100.2), mk(100.2, 100.4), mk(100.4, 100.5), mk(100.5, 100.6)];
+    const r = classifyPullbackPhase({ side: 'LONG', entry: 100, stopLoss: 99, ltp: 100.6, peakPrice: 100.8, closedCandles: bars });
+    expect(r.phase).toBe('RETEST');
+    expect(r.reclaimed).toBe(true);
+  });
+
+  it('CONFIRMED: through entry alone confirms (swing break is an OR, not AND)', () => {
+    const bars = [mk(100.0, 100.2), mk(100.2, 100.4), mk(100.4, 100.6), mk(100.6, 99.8)];
+    const r = classifyPullbackPhase({ side: 'LONG', entry: 100, stopLoss: 99, ltp: 99.8, peakPrice: 100.8, closedCandles: bars });
+    expect(r.phase).toBe('CONFIRMED');
+    expect(r.throughEntry).toBe(true);
+  });
+
+  it('CONFIRMED: swing break below the 10-bar swing low (above entry)', () => {
+    const bars = [
+      mk(100.2, 100.3), mk(100.3, 100.35), mk(100.35, 100.4), mk(100.4, 100.45),
+      mk(100.45, 100.5), mk(100.5, 100.55), mk(100.55, 100.6), mk(100.6, 100.65),
+      mk(100.65, 100.7), mk(100.7, 100.75),
+    ];
+    const r = classifyPullbackPhase({ side: 'LONG', entry: 100, stopLoss: 99, ltp: 100.1, peakPrice: 100.8, closedCandles: bars });
+    expect(r.phase).toBe('CONFIRMED');
+    expect(r.swingBreak).toBe(true);
+    expect(r.throughEntry).toBe(false);
+  });
+
+  it('EXPANSION and FLAT (no candles = conservative FLAT)', () => {
+    const bars = [mk(100.0, 100.2), mk(100.2, 100.4), mk(100.4, 100.6), mk(100.6, 100.7)];
+    const r = classifyPullbackPhase({ side: 'LONG', entry: 100, stopLoss: 99, ltp: 100.7, peakPrice: 100.8, closedCandles: bars });
+    expect(r.phase).toBe('EXPANSION');
+    const flat = classifyPullbackPhase({ side: 'LONG', entry: 100, stopLoss: 99, ltp: 100.1, peakPrice: 100.1, closedCandles: null });
+    expect(flat.phase).toBe('FLAT');
+  });
+
+  it('SHORT mirror PULLBACK', () => {
+    const bars = [mk(100.0, 99.8), mk(99.8, 99.6), mk(99.6, 99.4), mk(99.4, 99.5)];
+    const r = classifyPullbackPhase({ side: 'SHORT', entry: 100, stopLoss: 101, ltp: 99.5, peakPrice: 99.2, closedCandles: bars });
+    expect(r.phase).toBe('PULLBACK');
+    expect(r.givebackR).toBe(0.3);
+  });
+});
+
+describe('v21.56+ APX pullback-phase hold', () => {
+  const base = { mode: 'enforce', side: 'LONG', currentR: -0.21, peakR: 0.1, contraTier: 1, adverseThresholdR: -0.20, neverGreenThresholdR: -0.15, peakRMax: 0.5 };
+  it('no phase (legacy) cuts; PULLBACK/RETEST hold; CONFIRMED/FLAT cut', () => {
+    expect(evaluateAdverseProtectiveExit({ ...base }).shouldExit).toBe(true);
+    const pb = evaluateAdverseProtectiveExit({ ...base, pullbackPhase: 'PULLBACK' });
+    expect(pb.shouldExit).toBe(false);
+    expect(pb.phaseHold).toBe(true);
+    expect(evaluateAdverseProtectiveExit({ ...base, pullbackPhase: 'RETEST' }).shouldExit).toBe(false);
+    expect(evaluateAdverseProtectiveExit({ ...base, pullbackPhase: 'CONFIRMED' }).shouldExit).toBe(true);
+    expect(evaluateAdverseProtectiveExit({ ...base, pullbackPhase: 'FLAT' }).shouldExit).toBe(true);
   });
 });

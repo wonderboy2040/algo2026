@@ -16,6 +16,7 @@
 // ============================================================
 import { emaSeries, supertrendDirections } from './lib/indicators.js';
 import { saveJSON } from '../lib/store.js';
+import { loadFeedbackLedger, computeStrategyFeedback } from './labFeedback.js';
 
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 export const CRYPTO_LAB_SYMBOLS = ['BTC', 'ETH', 'XAU', 'XAG'];
@@ -500,6 +501,19 @@ export async function fetchCryptoLabBars(symbol) {
   return { symbol: u, frames, coverage: { '1m': cov(frames['1m']), '5m': cov(frames['5m']), '15m': cov(frames['15m']), '1h': cov(frames['1h']), '4h': cov(frames['4h']), '1d': cov(frames['1d']) } };
 }
 
+/** Single-TF recent history for the live overlay frame. The tab polls
+ *  every 5s, so the old full-6-TF fetch (up to 35k bars each) took
+ *  50–60s per poll and the UI never saw a fresh frame. Recent window
+ *  only: enough bars for the indicator stack, one paged fetch. */
+export async function fetchCryptoLabBarsRecent(symbol, tf = '15m', days = 30) {
+  const u = String(symbol || '').toUpperCase();
+  if (!CRYPTO_LAB_SYMBOLS.includes(u) || !TF_MIN[tf]) return null;
+  const bars = await (YAHOO_TICKER[u] ? _yahooChart(YAHOO_TICKER[u], tf, '30d') : fetchBinanceHistory(u, tf, days)).catch(() => null);
+  if (!Array.isArray(bars) || bars.length < 60) return null;
+  const cov = { from: new Date(bars[0].time).toISOString().slice(0, 10), to: new Date(bars.at(-1).time).toISOString().slice(0, 10), bars: bars.length, days: r2((bars.at(-1).time - bars[0].time) / 86_400_000) };
+  return { symbol: u, frames: { [tf]: bars }, coverage: { [tf]: cov } };
+}
+
 export async function runCryptoBacktest({ symbol = 'BTC', fetchBars = fetchCryptoLabBars } = {}) {
   const data = await fetchBars(symbol).catch(() => null);
   if (!data) return { ok: false, symbol, reason: 'no history available (Binance/Yahoo unreachable)', generatedAt: new Date().toISOString(), strategies: [], best: null, liveReady: [], bestTime: null, coverage: null };
@@ -538,6 +552,19 @@ export async function runCryptoBacktest({ symbol = 'BTC', fetchBars = fetchCrypt
     coverage: data.coverage, strategies: [...ranked, ...unranked],
     best: ranked[0] || null, liveReady,
     bestTime: hourBuckets[0] ?? null, hourBuckets,
+    // v21.57+ [REALIZED FEEDBACK]: desk-isolated realized outcomes
+    // from REAL CoinDCX trades (mtf-auto book via labFeedback
+    // ledger) — attributed only where a LAB PROMOTION driver
+    // named the strategy. Backtest stays the source of truth;
+    // realized sits beside it so the UI can show whether a
+    // winner actually made money live.
+    realized: (() => {
+      try {
+        const rows = computeStrategyFeedback(loadFeedbackLedger().entries, { desk: 'coindcx', minN: 1 });
+        const mine = rows.filter((r) => r.symbol === data.symbol);
+        return mine.length ? mine : null;
+      } catch { return null; }
+    })(),
   };
 }
 

@@ -593,8 +593,9 @@ export async function buildRegime(market) {
 }
 
 // ---------------- per-symbol context builders ----------------
-// v21.13.0 INDIA 1H COMMITTEE REVIVAL (the Intraday INDIA tab's core fix —
-// IndiaIntradayTab polls /api/ai/signals?market=INDIA → this ctx):
+// v21.13.0 INDIA 1H COMMITTEE REVIVAL (the INDIA board's core fix —
+// /api/ai/signals?market=INDIA → this ctx; the IndiaIntradayTab UI
+// was removed in v21.58, but the INDIA desk still feeds mtf-auto):
 // pehle ind = DAILY TV snapshot + candles:null — 15/16 seats voted on
 // YESTERDAY'S trend against TODAY's tape (the live-proven "90% opposite"
 // disease: RELIANCE daily RSI 41.8/SHORT while the 15m RSI was 83/rally).

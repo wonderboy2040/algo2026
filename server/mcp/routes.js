@@ -47,7 +47,7 @@ import {
 } from './coindcx.js';
 import { getSettings, setSetting } from './settings.js';
 import { durableStatus } from './durable.js';
-import { getOutboundIPv4 } from '../lib/outboundIp.js';
+import { getOutboundIPv4, getOutboundIpReport } from '../lib/outboundIp.js';
 import * as tapetide from './tapetide.js';
 import * as luxalgo from './luxalgo.js';
 import { evaluatePineFormula } from '../ai/luxalgoQuant.js';
@@ -326,12 +326,21 @@ router.get('/api/mcp/coindcx/ip', async (_req, res) => {
   try {
     if (rateLimited('coindcx-ip')) throw new IndmError('Too many requests — try again shortly', 429, 'RATE_LIMITED');
     const ip = await getOutboundIPv4({ refresh: true });
+    const report = getOutboundIpReport();
     return res.json({
       ok: true,
       ip: ip || null,
       ipv4: ip || null,
       checkedAt: Date.now(),
-      hint: ip
+      // v21.57+ [EGRESS ROTATION]: UI must NOT show one bindable IP
+      // when the egress rotates — the hint would be a trap (401 again
+      // on the next request from a different pool address).
+      rotating: report.rotating,
+      seen: report.seen,
+      distinctCount: report.distinctCount,
+      hint: report.rotating
+        ? `⚠ EGRESS ROTATES — ${report.distinctCount} alag IPv4s (${report.seen.slice(0, 5).join(', ')}) — koi ek IP bind karne se LIVE key nahi chalegi. Static IP / VPN / proxy ke peeche server chalao, phir us ek IP ko bind karke NAYA key banayein.`
+        : ip
         ? `CoinDCX → Profile → API Dashboard → purani key DELETE → naya key banayein → ${ip} bind karein → COINDCX_API_KEY + COINDCX_SECRET update karke server restart.`
         : 'Outbound IPv4 detect nahi hua — server par `npm run coindcx:check` chalayein.',
     });

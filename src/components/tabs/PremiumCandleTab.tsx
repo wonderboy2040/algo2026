@@ -137,13 +137,24 @@ async function fetchJson<T>(path: string, timeoutMs = 20000): Promise<T> {
   return j as T;
 }
 
-/** Minutes until the next bar close for a given TF (IST market time). */
+/** Time until the next bar close for a given TF (epoch-aligned, IST close for 1d). */
 function barCountdown(tf: string): string {
-  const mins = tf === '1' ? 1 : tf === '5' ? 5 : tf === '15' ? 15 : tf === '60' ? 60 : tf === '1d' ? 1440 : 5;
-  const now = new Date();
-  const remain = mins - (now.getMinutes() % mins) - (now.getSeconds() > 0 ? 1 : 0);
-  const mm = Math.max(0, remain - 1);
-  const ss = Math.max(0, 60 - now.getSeconds());
+  const nowMs = Date.now();
+  if (tf === '1d') {
+    const ist = new Date(nowMs + 19_800_000);
+    const curSec = ist.getUTCHours() * 3600 + ist.getUTCMinutes() * 60 + ist.getUTCSeconds();
+    const closeSec = 15 * 3600 + 30 * 60;
+    const diff = curSec < closeSec ? closeSec - curSec : 0;
+    if (diff === 0) return 'next session 09:15 IST';
+    const hh = Math.floor(diff / 3600);
+    const mm = Math.floor((diff % 3600) / 60);
+    return `session close: ${hh}h ${String(mm).padStart(2, '0')}m`;
+  }
+  const mins = tf === '1' ? 1 : tf === '5' ? 5 : tf === '15' ? 15 : tf === '60' ? 60 : 5;
+  const periodSec = mins * 60;
+  const secLeft = periodSec - (Math.floor(nowMs / 1000) % periodSec);
+  const mm = Math.floor(secLeft / 60);
+  const ss = secLeft % 60;
   return `next bar: ${mm}m ${String(ss).padStart(2, '0')}s`;
 }
 
@@ -293,6 +304,10 @@ export default function PremiumCandleTab() {
   const [execBusy, setExecBusy] = useState<string | null>(null);
   const [execToast, setExecToast] = useState<{ ok: boolean; msg: string } | null>(null);
   const aliveRef = useRef(true);
+  const selStrikeRef = useRef<number | null>(null);
+  const premLoadingRef = useRef(false);
+  selStrikeRef.current = selStrike;
+  premLoadingRef.current = premLoading;
   const strike = selStrike ?? flow?.atm ?? null;
 
   const loadExtras = useCallback(async () => {
@@ -304,12 +319,12 @@ export default function PremiumCandleTab() {
       fetchJson<{ strongTrades: NseFnoBoardCandidate[]; trades: NseFnoBoardCandidate[] }>('/api/ai/nse-fno/board', 45000),
     ]);
     if (!aliveRef.current) return;
-    if (f.status === 'fulfilled') { setFlow(f.value); if (selStrike == null && f.value.atm) setSelStrike(f.value.atm); }
+    if (f.status === 'fulfilled') { setFlow(f.value); if (selStrikeRef.current == null && f.value.atm) setSelStrike(f.value.atm); }
     if (s.status === 'fulfilled') setSpurts(s.value);
     if (h.status === 'fulfilled') setHeat(h.value);
     if (sc.status === 'fulfilled') setScalper(sc.value);
     if (b.status === 'fulfilled') setFnoBoard(b.value.strongTrades?.length ? b.value.strongTrades : (b.value.trades ?? []));
-  }, [symbol, selStrike]);
+  }, [symbol]);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -323,6 +338,10 @@ export default function PremiumCandleTab() {
   }, [symbol, flow?.expiry, strike, selSide, pcTf]);
 
   const executeCard = useCallback(async (card: NseFnoBoardCandidate, mode: 'paper' | 'live') => {
+    if (mode === 'live' && typeof window !== 'undefined') {
+      const ok = window.confirm(`Place REAL Angel One LIVE order (1 lot) for ${card.name}?`);
+      if (!ok) return;
+    }
     setExecBusy(`${mode}:${card.name}`);
     try {
       const r = await apiFetch(`${getProxyBase()}/api/ai/nse-fno/execute`, {
@@ -348,13 +367,19 @@ export default function PremiumCandleTab() {
     abortRef.current = ctrl;
     setLoading(true);
     try {
-      const r = await apiFetch(`${getProxyBase()}/api/ai/premium/board${fresh ? '?fresh=1' : ''}`, { signal: AbortSignal.timeout(60000) });
-      const j = await r.json();
+      const r = await apiFetch(`${getProxyBase()}/api/ai/premium/board${fresh ? '?fresh=1' : ''}`, { signal: ctrl.signal });
+      const j = await r.json().catch(() => null);
+      if (!r.ok || !j || j.ok === false) {
+        // Error envelope ({ error: { message } }) — never render it as a board.
+        throw new Error(j?.error?.message || j?.message || `Premium board HTTP ${r.status}`);
+      }
+      if (ctrl.signal.aborted) return;
       setBoard(j);
       setError(null);
       setLastUpdated(Date.now());
-    } catch (e: any) {
-      if (e?.name !== 'AbortError') setError(e?.message || 'Premium board load failed');
+    } catch (e: unknown) {
+      if (e instanceof DOMException && e.name === 'AbortError') return;
+      setError(e instanceof Error ? e.message : 'Premium board load failed');
     } finally {
       setLoading(false);
     }
@@ -378,16 +403,17 @@ export default function PremiumCandleTab() {
     return () => { aliveRef.current = false; clearInterval(clock); clearInterval(t); abortRef.current?.abort(); };
   }, [load, board?.marketOpen]);
 
+  const flowExpiry = flow?.expiry ?? null;
   useEffect(() => {
-    if (!flow || strike == null || pcTf === '1d') return;
+    if (!flowExpiry || strike == null || pcTf === '1d') return;
     const id = setInterval(() => {
-      if (document.hidden || premLoading) return;
-      fetchJson<PremiumCandlesPayload>(`/api/ai/premium/candles?symbol=${symbol}&expiry=${encodeURIComponent(flow.expiry)}&strike=${strike}&side=${selSide}&interval=${pcTf}`, 20000)
+      if (document.hidden || premLoadingRef.current) return;
+      fetchJson<PremiumCandlesPayload>(`/api/ai/premium/candles?symbol=${symbol}&expiry=${encodeURIComponent(flowExpiry)}&strike=${strike}&side=${selSide}&interval=${pcTf}`, 20000)
         .then((p) => { if (aliveRef.current) setPrem(p); })
         .catch(() => { /* keep last good candles on a transient blip */ });
     }, 5_000);
     return () => clearInterval(id);
-  }, [symbol, flow?.expiry, strike, selSide, pcTf, premLoading, flow]);
+  }, [symbol, flowExpiry, strike, selSide, pcTf]);
 
   return (
     <div className="space-y-4">

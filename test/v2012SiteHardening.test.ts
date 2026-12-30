@@ -328,15 +328,20 @@ describe('v20.7.12 [F] source contracts — hardening wiring', () => {
     expect(s).toMatch(/deepPinV\?\.verdict === 'DRIFTED'/); // H3-3 exec routing
     expect(s).toMatch(/deepPinV\?\.verdict === 'FLIPPED'/);
   });
-  it('IndiaIntradayTab: recheck chip + stable dhan handlers + exec routing + removed legacy panels (H2-1/H3-2/H3-3)', () => {
-    const s = src('src/components/tabs/IndiaIntradayTab.tsx');
-    expect(s).toMatch(/id: 'in-recheck'/);
+  // v21.58: IndiaIntradayTab removed — the H2-1/H3-2/H3-3 contracts
+  // (recheck chip, stable handlers, exec routing) live on in the
+  // surviving CoinDcxTab; assert there instead of a deleted file.
+  it('CoinDcxTab (surviving desk): recheck chip + NAV_SIMPLE + Dhan stubs (H2-1/H3-2/H3-3)', () => {
+    const s = src('src/components/tabs/CoinDcxTab.tsx');
+    expect(s).toMatch(/id: 'cx-recheck'/);
     expect(s).not.toMatch(/ExpertPicksPanel/);
     expect(s).not.toMatch(/TopPicksPanel/);
     expect(s).not.toMatch(/ManualTradeMonitor/);
     expect(s).toMatch(/const NAV_SIMPLE = NAV\.filter/);
-    expect(s).toMatch(/const onDhanConnectStable = useCallback/);
-    expect(s).toMatch(/deepCardCanExec \? onExecuteIndia : undefined/);
+    // CoinDcx desk is Dhan-less by design: stable stub handlers, never
+    // a live Dhan connect (the India desk owned the real handlers).
+    expect(s).toMatch(/CX_DHAN_CONNECT_STUB/);
+    expect(s).toMatch(/CX_DHAN_DISCONNECT_STUB/);
   });
   it('useCxLivePrices: per-domain sets + NO tick-wipe on dep change + identity-stable wsHealth (H2-2/H3-5/L-5)', () => {
     const s = src('src/components/aitrading/useCxLivePrices.ts');

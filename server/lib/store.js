@@ -145,6 +145,13 @@ export function saveJSON(filename, data) {
       // write+rename atomic per writer.
       tmp = `${p}.${process.pid}.${Date.now()}.${attempt}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
+      // Secret-bearing files (API keys, bot tokens) get owner-only
+      // perms before the atomic rename, so a shared host / other local
+      // users can't read them. Best-effort: Windows ignores chmod and
+      // the default NTFS ACL still applies there.
+      if (/mcp-(coindcx|angelone)|ai-secrets|settings/i.test(filename)) {
+        try { fs.chmodSync(tmp, 0o600); } catch { /* non-POSIX FS */ }
+      }
       fs.renameSync(tmp, p);
       tmp = null; // renamed into place — nothing to clean up
       // v20.7.12 [H2-3]: invalidate every cached variant of this file (the

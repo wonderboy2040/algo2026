@@ -2601,6 +2601,8 @@ export interface NseFnoAutoConfig {
   liveArmedAt: number | null;
   underlyings: { NIFTY: boolean; SENSEX: boolean };
   lotsPerTrade: number;
+  manualWalletINR?: number;
+  manualWalletAt?: number | null;
   maxOpenPositions: number;
   maxPerUnderlying: number;
   dailyMaxTrades: number;
@@ -2608,6 +2610,7 @@ export interface NseFnoAutoConfig {
   maxOrderNotionalINR: number;
   minAiScore: number;
   requireStrongBoard: boolean;
+  sensexLiveReadyGate?: boolean;
   allowPaperOnModelChain: boolean;
   cooldownMin: number;
   productType: 'INTRADAY' | 'MARGIN';
@@ -2694,6 +2697,7 @@ export interface NseFnoAutoStatus {
   liveEntriesToday: number;
   paperEntriesToday: number;
   liveDayRealizedPnlINR: number;
+  brokerWallet?: { ok: boolean; available: number | null; used: number | null; net: number | null; source: string; fetchedAt: number | null } | null;
   lastRunAt: number;
   lastDecision?: { at: number; action: string; contract?: string; score?: number; entry?: number; reason?: string } | null;
   spotTicks?: {

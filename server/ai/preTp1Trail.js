@@ -32,14 +32,18 @@ export const PRE_TP1_TRAIL_MODES = Object.freeze(['enforce', 'shadow', 'off']);
 // fee-breakeven level.
 // v21.46.x [WIDER PRE-TP1 TRAIL] (user: "beech beech pullback me SL hit
 // hota hai, highest profit book karo"): the pre-TP1 giveback room is widened
-// across all classes so a NORMAL dip no longer stops the runner out — the
-// fee+buffer floor still holds, so the stop can never turn a profit into a
-// loss. armR / bufferR unchanged.
+// armR values here are now FLOORS only — the binding arm threshold is
+// feeR + 0.15R (see evaluatePreTp1NoLossTrail), so the trail locks as soon
+// as the peak covers round-trip fees + a small buffer, not at a fixed
+// 0.30–0.65R. The 2026-12-25 INJ audit: peak 0.31R reached fee-floor but
+// NORMAL armR 0.38 blocked the lock for ~5 min, then a micro-pullback
+// exited at +0.21R. feeR is ~0.11R on 1.18% ATR, so arming at 0.26R
+// books the fee-cover before the round-trip can give it back.
 export const PRE_TP1_VOL_PROFILE = Object.freeze({
-  LOW: Object.freeze({ armR: 0.30, givebackR: 0.45, bufferR: 0.06 }),
-  NORMAL: Object.freeze({ armR: 0.38, givebackR: 0.55, bufferR: 0.10 }),
-  HIGH: Object.freeze({ armR: 0.50, givebackR: 0.75, bufferR: 0.16 }),
-  EXTREME: Object.freeze({ armR: 0.65, givebackR: 1.00, bufferR: 0.22 }),
+  LOW: Object.freeze({ armR: 0.22, givebackR: 0.45, bufferR: 0.06 }),
+  NORMAL: Object.freeze({ armR: 0.26, givebackR: 0.55, bufferR: 0.10 }),
+  HIGH: Object.freeze({ armR: 0.34, givebackR: 0.75, bufferR: 0.16 }),
+  EXTREME: Object.freeze({ armR: 0.45, givebackR: 1.00, bufferR: 0.22 }),
 });
 
 const MOMENTUM_FACTOR = Object.freeze({
@@ -265,7 +269,11 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   // leave the volatility buffer untouched. When minArmR is configured, raise
   // defensiveArmR proportionally so single-tick volatility flicks cannot lock
   // an ultra-tight breakeven stop in seconds.
-  const feePadR = minArmFloor > 0 ? 0.20 : 0.10;
+  // Arm as soon as the peak covers round-trip fees + a small buffer.
+  // The vol-class floor is retained, but the fee+pad term dominates for
+  // typical feeR (0.10–0.15R), so NORMAL arms at ~0.26R instead of the
+  // old fixed 0.38R that left fee-covered peaks unprotected.
+  const feePadR = minArmFloor > 0 ? 0.20 : 0.15;
   const armR = _round2(Math.max(profile.armR, feeR + feePadR));
   const defensiveArmR = _round2(Math.max(feeR + 0.04, minArmFloor > 0 ? Math.max(armR * 0.85, 0.45) : 0.20));
   const peakCoveredFee = isLong ? peak > feeFloor : peak < feeFloor;
@@ -287,9 +295,18 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
     : 0;
   const adverseFactorR = adverseGear === 2 ? ADVERSE_GEAR2_FACTOR : ADVERSE_GEAR1_FACTOR;
   const adverseFloorR = adverseGear === 2 ? ADVERSE_GEAR2_FLOOR_R : ADVERSE_GEAR1_FLOOR_R;
+  // v21.56+ [PULLBACK-PHASE]: a PULLBACK or RETEST phase is a normal
+  // retest, not a reversal — widen the giveback band so the trail does
+  // not snap shut on the first pullback bar. CONFIRMED (swing break /
+  // through entry) keeps the normal band; EXPANSION/FLAT unchanged.
+  // Adverse gears still dominate when a fast adverse tick is live.
+  const pullbackPhase = String(input.pullbackPhase || '').toUpperCase();
+  const phaseWidenR = pullbackPhase === 'RETEST' ? 0.25
+    : pullbackPhase === 'PULLBACK' ? 0.20
+    : 0;
   const givebackR = adverseGear > 0
     ? _round2(Math.max(adverseFloorR, profile.givebackR * adverseFactorR))
-    : profile.givebackR;
+    : _round2(profile.givebackR + phaseWidenR);
   // A giveback wider than the peak itself would place the trail behind entry
   // (above the fee floor only by accident). Cap the effective trail room at
   // the peak so the trail never surrenders more than what the trade made.
@@ -335,6 +352,8 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
     profitLockSl: _r6(profitLockSl),
     fallbackLock,
     trendTightened: Boolean(trendAdverse && profile.givebackR > givebackR),
+    pullbackPhase,
+    phaseWidenR,
     noLossSl: _r6(noLossSl),
     trailSl: _r6(trailSl),
     lockedProfitR: _round2(lockedProfitR),
@@ -351,9 +370,53 @@ export function evaluatePreTp1NoLossTrail(input = {}) {
   // not protection. Keep an honest gap (>= 2% of R and >= 5 bps of LTP, plus
   // optional minCushionR so micro-spread bounces do not self-stop a trade).
   const minCushionR = peakR < 1.0 ? Math.max(0, _num(input.minCushionR, 0)) : 0;
+  // v21.56+ [FEE-COVER NET CUSHION]: a capped stop only books a profit that
+  // actually covers the round-trip fee PLUS a net cushion. When the cap
+  // would land below feeFloor + netCushionR (default 0.08R), the stop is
+  // pure dust (gross > 0, net ~0.02R) — hold instead of arming a stop that
+  // just donates both taker fees to CoinDCX. The un-capped candidate
+  // path below is already protected by bufferR (feeFloor + bufferR),
+  // so this gate only applies to the cushion-capped salvage.
+  const netCushionR = Math.max(0, _num(input.minNetCushionR, 0.08));
+  const netFloorSl = isLong
+    ? entry + (feeR + netCushionR) * risk
+    : entry - (feeR + netCushionR) * risk;
   const gap = Math.max(risk * 0.02, ltp * 0.0005, risk * minCushionR);
   const crossesLtp = isLong ? candidate >= (ltp - gap) : candidate <= (ltp + gap);
   if (crossesLtp) {
+    // 2026-12-25 INJ regression: at the arm point the peak is only
+    // 0.26-0.31R and LTP already retreated ~0.09R, so the no-loss floor
+    // sits INSIDE the cushion gap. Holding (old behaviour) left the trade
+    // exposed to the full initial SL. Instead propose a stop at ltp - gap
+    // (LONG) — still above entry (profit locked), still a valid cushion
+    // gap, so the ratchet applies safely and the next pullback exits at
+    // no-loss instead of bleeding to the initial SL.
+    // NET-CUSHION GATE: the capped stop must clear feeFloor + netCushionR,
+    // else the exit would be a fee donation. When the 5bps-of-LTP gap
+    // overshoots the net floor by a hair (100.199875 vs 100.20), snap to
+    // the net floor instead of holding — it is still a valid cushion
+    // (≥0.02R from LTP) and books a net-positive profit. Only hold when
+    // the net floor itself is inside the cushion gap (no safe stop).
+    let capped = isLong ? ltp - gap : ltp + gap;
+    if (isLong ? capped < netFloorSl : capped > netFloorSl) {
+      if (isLong ? netFloorSl < ltp - risk * 0.02 : netFloorSl > ltp + risk * 0.02) {
+        capped = netFloorSl;
+      } else {
+        return { ...out, proposedSl: null, reason: 'armed_cushion_below_net_floor', netFloorSl: _r6(netFloorSl), netCushionR };
+      }
+    }
+    if (capped > 0 && isLong ? capped > entry : capped < entry) {
+      const improves = currentSl > 0
+        ? (isLong ? capped > currentSl + 1e-9 : capped < currentSl - 1e-9)
+        : true;
+      if (improves && mode === 'enforce' && input.allowMove !== false) {
+        return {
+          ...out, applied: true, proposedSl: _r6(capped),
+          reason: 'armed_cushion_capped', lockedProfitR: _round2(isLong ? (capped - entry) / risk : (entry - capped) / risk),
+        };
+      }
+      return { ...out, proposedSl: null, reason: 'armed_cushion_capped_shadow' };
+    }
     return { ...out, reason: minCushionR > 0 && Math.abs(ltp - candidate) >= Math.max(risk * 0.02, ltp * 0.0005) ? 'cushion_too_tight' : 'would_cross_ltp' };
   }
   if (!(candidate > 0)) return { ...out, reason: 'invalid_candidate' };
@@ -712,8 +775,16 @@ export function evaluateSmartSlTrail(input = {}) {
   const peakCoveredFee = isLong ? peak > feeFloor : peak < feeFloor;
   const feeCovered = isLong ? ltp > feeFloor : ltp < feeFloor;
 
-  const minArmInput = Math.max(0, _num(input.minArmR, 0));
-  const armR = _round2(Math.max(D.minArmR, feeR + D.feeArmPadR, profile.armR, minArmInput));
+  // minArmR is an explicit operator override (config smartSlArmR): it can
+  // LOWER the arm floor below the 0.60 default (0.40 since v21.56+) as well
+  // as raise it — previously Math.max(D.minArmR, ...) silently floored it
+  // at 0.60, so the config change never took effect. Fee + profile floors
+  // still bind underneath, so an override can never arm below fee-cover.
+  const minArmInput = _num(input.minArmR, null);
+  const armR = _round2(Math.max(
+    minArmInput != null && Number.isFinite(minArmInput) ? minArmInput : D.minArmR,
+    feeR + D.feeArmPadR, profile.armR,
+  ));
   const t1 = _num(input.t1, 0);
   const tp1Hit = input.tp1Hit === true || (t1 > 0 && (isLong ? peak >= t1 : peak <= t1));
   const minAgeMs = Math.max(0, _num(input.minAgeMs, 0));

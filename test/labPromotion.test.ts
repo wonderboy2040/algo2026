@@ -84,6 +84,37 @@ describe('labPromotion', () => {
     expect(out.delta).toBe(3);
   });
 
+  it('realized-feedback demotion: backtest winner with >=8 losing real trades is dropped', () => {
+    process.env.AI_LAB_PROMOTION = '1';
+    seedFno();
+    // BTC 1h supertrend lost money on 8 attributed real trades (avgR -0.5).
+    _disk.set('lab-feedback.json', {
+      updatedAt: new Date().toISOString(),
+      entries: Array.from({ length: 8 }, (_, i) => ({
+        key: `coindcx:BTC:${i}`, desk: 'coindcx', symbol: 'BTC', tf: '1h', strategy: 'supertrend',
+        outcome: 'loss', r: -0.5, pnl: -5, closedAt: i + 1,
+      })),
+    });
+    _resetPromotionCacheForTest();
+    expect(getPromotionTable().size).toBe(1); // only the F&O winner remains
+    expect(promotionDelta({ symbol: 'BTC', timeframe: '1h', sideSign: 1, dirById: { supertrend: 1 } }).delta).toBe(0);
+  });
+
+  it('realized-feedback guardrail: <8 real trades does not demote', () => {
+    process.env.AI_LAB_PROMOTION = '1';
+    seedFno();
+    _disk.set('lab-feedback.json', {
+      updatedAt: new Date().toISOString(),
+      entries: Array.from({ length: 7 }, (_, i) => ({
+        key: `coindcx:BTC:${i}`, desk: 'coindcx', symbol: 'BTC', tf: '1h', strategy: 'supertrend',
+        outcome: 'loss', r: -0.5, pnl: -5, closedAt: i + 1,
+      })),
+    });
+    _resetPromotionCacheForTest();
+    expect(getPromotionTable().size).toBe(2);
+    expect(promotionDelta({ symbol: 'BTC', timeframe: '1h', sideSign: 1, dirById: { supertrend: 1 } }).delta).toBe(3);
+  });
+
   it('mixed aligned + opposed winners cancel (net zero)', () => {
     process.env.AI_LAB_PROMOTION = '1';
     seedFno();

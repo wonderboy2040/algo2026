@@ -137,62 +137,39 @@ describe('v20.7.9 [P8] isPinnableSignal — the pin gate', () => {
   });
 });
 
+// v21.58: IndiaIntradayTab removed — the W1/W2/W3/W8 pinned-card
+// contracts now assert against the surviving CoinDcxTab only
+// (india-specific W5/W6 live-push contracts went with the tab).
 describe('v20.7.9 [W1-W8] wiring source-contracts', () => {
   const cx = () => src('src/components/tabs/CoinDcxTab.tsx');
-  const inTab = () => src('src/components/tabs/IndiaIntradayTab.tsx');
   const extras = () => src('src/components/aitrading/deepAnalysisExtras.tsx');
   const routes = () => src('server/ai/routes.js');
 
-  it('[W1] BOTH tabs pin the clicked signal through isPinnableSignal', () => {
-    for (const s of [cx(), inTab()]) {
-      expect(s).toMatch(/const pin = isPinnableSignal\(signal\) \? signal : null;/);
-      expect(s).toMatch(/setDeep\(\{ loading: true, pinned: pin, pinnedAt: pin \? Date\.now\(\) : null \}\)/);
-    }
+  it('[W1] CoinDcxTab pins the clicked signal through isPinnableSignal', () => {
+    const s = cx();
+    expect(s).toMatch(/const pin = isPinnableSignal\(signal\) \? signal : null;/);
+    expect(s).toMatch(/setDeep\(\{ loading: true, pinned: pin, pinnedAt: pin \? Date\.now\(\) : null \}\)/);
   });
 
-  it('[W2] BOTH tabs render DeepPinnedCompare under the primary card (v20.7.12: deepCardSig — verdict-routed, pinned-first)', () => {
-    for (const s of [cx(), inTab()]) {
-      expect(s).toMatch(/<DeepPinnedCompare pinned=\{deep\.pinned\} pinnedAt=\{deep\.pinnedAt\} live=\{deep\.signal\} recheckedAt=\{deep\.recheckedAt\} \/>/);
-      // v20.7.12 [H3-3]: primary card ab verdict-routed hai — CONFIRMED pe
-      // pinned, DRIFTED pe LIVE (fresh numbers), FLIPPED/UNKNOWN pe pinned
-      // reference (execute band). deepCardSig = deepExecSig ?? deepPrimary.
-      expect(s).toMatch(/const deepCardSig = deepExecSig \?\? deepPrimary/);
-      expect(s).toMatch(/\{deepCardSig && \(/);
-      // FLIPPED pe execute handlers jaate hain (dead thesis se trade nahi)
-      expect(s).toMatch(/deepPinV\?\.verdict === 'FLIPPED'/);
-    }
+  it('[W2] CoinDcxTab renders DeepPinnedCompare under the primary card (v20.7.12: deepCardSig — verdict-routed, pinned-first)', () => {
+    const s = cx();
+    expect(s).toMatch(/<DeepPinnedCompare pinned=\{deep\.pinned\} pinnedAt=\{deep\.pinnedAt\} live=\{deep\.signal\} recheckedAt=\{deep\.recheckedAt\} \/>/);
+    expect(s).toMatch(/const deepCardSig = deepExecSig \?\? deepPrimary/);
+    expect(s).toMatch(/\{deepCardSig && \(/);
+    expect(s).toMatch(/deepPinV\?\.verdict === 'FLIPPED'/);
   });
 
-  it('[W3] BOTH tabs render the pinned card DURING loading', () => {
-    for (const s of [cx(), inTab()]) {
-      const loadingBlock = s.slice(s.indexOf('{deep.loading && ('), s.indexOf('{!deep.loading && deep.error'));
-      expect(loadingBlock).toContain('LIVE RE-VERIFICATION');
-      expect(loadingBlock).toMatch(/<SignalCard signal=\{deep\.pinned\}/);
-    }
+  it('[W3] CoinDcxTab renders the pinned card DURING loading', () => {
+    const s = cx();
+    const loadingBlock = s.slice(s.indexOf('{deep.loading && ('), s.indexOf('{!deep.loading && deep.error'));
+    expect(loadingBlock).toContain('LIVE RE-VERIFICATION');
+    expect(loadingBlock).toMatch(/<SignalCard signal=\{deep\.pinned\}/);
   });
 
   it('[W4] useDeepAutoRecheck preserves pinned via functional setDeep', () => {
     const s = extras();
     expect(s).toMatch(/setDeep\(prev => prev \? \{\s*\.\.\.prev,/);
-    // the OLD shape (whole-object replacement dropping pinned) must be gone
     expect(s).not.toMatch(/setDeep\(\{ loading: false, signal: now,/);
-  });
-
-  it('[W5] INDIA tab rides the 3s push stream with the watcher as fallback', () => {
-    const s = inTab();
-    expect(s).toMatch(/useCxLivePrices\(true, \[\], \[\], \[\], indiaPushSyms\)/);
-    // push tick wins; 5s watcher quote is the fallback leg
-    expect(s).toMatch(/const push = pushFor\('INDIA', sym\);/);
-    expect(s).toMatch(/if \(push && push\.price > 0\) \{/);
-    expect(s).toMatch(/const q = stream\.livePrices\[sym\];/);
-  });
-
-  it('[W6] INDIA deep modal SignalCard gets liveLtp + liveSrc (A2 fix; v20.7.12 ek hi liveFor call — deepCardTick)', () => {
-    const s = inTab();
-    const modal = s.slice(s.indexOf('DEEP ANALYSIS MODAL'));
-    expect(modal).toMatch(/liveLtp=\{deepCardTick\?\.price \?\? null\}/);
-    expect(modal).toMatch(/liveSrc=\{deepCardTick\?\.src \?\? null\}/);
-    expect(s).toMatch(/const deepCardTick = deepCardSig \? liveFor\(deepCardSig\.symbol\) : null/);
   });
 
   it('[W7] server registers the FULL board (slice 15) with the intraday watcher', () => {
@@ -200,14 +177,11 @@ describe('v20.7.9 [W1-W8] wiring source-contracts', () => {
     expect(routes()).not.toMatch(/board\.signals\.slice\(0, 14\)/);
   });
 
-  it('[W8] BOTH tabs keep the pinned card visible when the live re-run FAILS', () => {
-    for (const s of [cx(), inTab()]) {
-      // lastIndexOf: the header's freshness chip also opens with
-      // {!deep.loading && deep.signal — the modal BODY block is the last.
-      const failBlock = s.slice(s.indexOf('deep.error && deep.pinned'), s.lastIndexOf('{!deep.loading && deep.signal && ('));
-      expect(failBlock).toMatch(/<SignalCard signal=\{deep\.pinned\}/);
-      expect(failBlock).toMatch(/Live re-verification abhi unavailable/);
-    }
+  it('[W8] CoinDcxTab keeps the pinned card visible when the live re-run FAILS', () => {
+    const s = cx();
+    const failBlock = s.slice(s.indexOf('deep.error && deep.pinned'), s.lastIndexOf('{!deep.loading && deep.signal && ('));
+    expect(failBlock).toMatch(/<SignalCard signal=\{deep\.pinned\}/);
+    expect(failBlock).toMatch(/Live re-verification abhi unavailable/);
   });
 
   it('CoinDCX deep modal chart overlays the LIVE ltp (not the frozen snapshot)', () => {

@@ -1,12 +1,11 @@
 // ============================================================
 // src/components/aitrading/deskShared.tsx — v6.9 + v6.10
 // ------------------------------------------------------------
-// Shared building blocks for the two SPLIT desks (IndiaIntradayTab
-// + CoinDcxTab): section labels, regime chips, breadth meter,
-// board filters, refresh countdown, summary chips, the India
-// how-to guide and the v6.10 DESK STATS quick-glance strip.
-// Extracted from the old single AI Trading tab so each desk
-// stays visually consistent while fully separate.
+// Shared building blocks for the CoinDCX desk: section labels,
+// regime chips, breadth meter, board filters, refresh countdown,
+// summary chips and the v6.10 DESK STATS quick-glance strip.
+// (The IndiaIntradayTab desk was removed in v21.58 — these
+// helpers now serve CoinDcxTab only.)
 // ============================================================
 import { memo, useCallback, useEffect, useState } from 'react';
 import type { MarketKind, SignalBoard } from './types';
@@ -288,65 +287,6 @@ export function countSignals(board: SignalBoard | null): Record<BoardFilter, num
     LONG: sigs.filter(s => s.side === 'LONG' && s.grade !== 'NEUTRAL').length,
     SHORT: sigs.filter(s => s.side === 'SHORT' && s.grade !== 'NEUTRAL').length,
   };
-}
-
-/** The "India me trade kaisa lein" answer, on the board itself —
- *  3-step manual broker flow. Collapsible, dismissal remembered. */
-const HOWTO_KEY = 'ai-india-howto-dismissed';
-export function IndiaHowToTrade() {
-  const [open, setOpen] = useState(() => {
-    try { return !localStorage.getItem(HOWTO_KEY); } catch { return true; }
-  });
-  const dismiss = () => {
-    setOpen(false);
-    try { localStorage.setItem(HOWTO_KEY, '1'); } catch { /* private mode */ }
-  };
-  if (!open) {
-    return (
-      <button onClick={() => setOpen(true)}
-        className="quantum-btn-ghost px-3 py-1.5 rounded-xl text-[10px] font-black text-orange-300">
-        🇮🇳 India trade kaise lein? — 3-step guide
-      </button>
-    );
-  }
-  return (
-    <div className="quantum-panel rounded-2xl p-4 border border-orange-500/20 bg-gradient-to-r from-orange-500/[0.05] to-transparent">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-black text-orange-300 tracking-wide">🇮🇳 INDIA DESK — SIGNAL SE TRADE TAK (3 steps)</span>
-        <button onClick={dismiss} className="quantum-btn-ghost px-2 py-1 rounded-lg text-[10px] font-black" aria-label="Dismiss guide">✕ Got it</button>
-      </div>
-      <div className="grid gap-2 md:grid-cols-3 mt-2.5 text-[11px] leading-relaxed">
-        <div className="bg-black/25 rounded-xl p-2.5">
-          <div className="text-[10px] font-black text-cyan-300 mb-1">① TOP 6 DEEP-TREND SIGNAL CHUNO (grade dekho)</div>
-          <p className="text-slate-400">
-            <b className="text-cyan-300">📡 TOP 6 DEEP-TREND SIGNALS</b> = 8 Institutional + 10 World Top Indicators + 3-seat FreeLLMAPI AI guard se confluence-verified LONG/SHORT setups.
-            <b className="text-cyan-300"> ★ ELITE / STRONG</b> = full committee agree (75%+ conf) — yehi LIVE-executable grade hai (guaranteed accuracy claim nahi — ledger-calibrated win-rate hi dekho).
-            <b className="text-cyan-300"> ⚡ ACTION</b> (55%+) sirf PAPER practice grade hai — LIVE order sirf ★ STRONG par jaata hai. Grade decision-gate pe lock hota hai, isliye quality/MTF boosts ke baad conf 75%+ dikh sakta hai bina badge upgrade ke.
-            <span className="text-slate-500"> 9:30–14:30 ke beech entry best hai.</span>
-          </p>
-        </div>
-        <div className="bg-black/25 rounded-xl p-2.5">
-          <div className="text-[10px] font-black text-orange-300 mb-1">② 🚀 TRADE TICKET — one-click, sab pre-computed</div>
-          <p className="text-slate-400">
-            Pick ya card par <b className="text-cyan-300">🚀 TRADE</b> button dabao — <b>budget ₹ daalo, qty + ₹ risk @ SL + ₹ profit @ T2 + R:R sab instant</b>
-            calculate ho jaata hai (same math server use karta hai). <b className="text-cyan-300">PAPER EXECUTE</b> one-click practice (watcher SL/TP + trailing + 15:15 square-off manage karega).
-            Manual broker chahiye? <b className="text-orange-300">📋 Slip</b> button me risk-sized order slip + COPY for Zerodha/Upstox.
-          </p>
-        </div>
-        <div className="bg-black/25 rounded-xl p-2.5">
-          <div className="text-[10px] font-black text-violet-300 mb-1">③ DHAN LIVE ya OPTIONS DESK (small capital)</div>
-          <p className="text-slate-400">
-            <span className="text-emerald-300"><b>Dhan broker connect</b> karke (Execution Console me) STRONG India signals par direct <b>LIVE execution</b> — entry market order + broker SL-M + 15:15 square-off, sab automated.</span>
-            Capital kam hai ya index pe trade karna hai? Neeche <b className="text-violet-300">Options Desk</b>
-            me NIFTY/BANKNIFTY ki ready strategies (spread/condor) — legs, max profit/loss, breakeven sab priced.
-          </p>
-        </div>
-      </div>
-      <p className="text-[10px] text-slate-500 mt-2">
-        Crypto/CoinDCX ab apna alag tab hai (₿ CoinDCX) — wahan wallet + GLOBAL FUTURES (USDT) + EQUITY SIM + Auto-Agent sab ek jagah (v21.0.5: SPOT desk remove ho chuka hai). Intraday rules: square-off 15:15 IST (LIVE par watcher + broker dono enforce karte hain), opening 15 min avoid karo — LIVE entries 09:30–15:00 tak hi open hoti hain.
-      </p>
-    </div>
-  );
 }
 
 // ------------------------------------------------------------

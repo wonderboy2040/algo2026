@@ -52,19 +52,21 @@ function fakePaper() {
   return { paper, calls };
 }
 
-// A clean ACTION-tier row (superScore 78) that legacy would REJECT:
-// tier not STRONG/ELITE, aiGuard=1, counterTrend stamped, and superScore < 80
-// (legacy live floor). None of these are hard-safety (trap/zone/reversal row
-// flags stay hard at commit time), so the lean lane must admit + open it.
+// A clean STRONG-tier row (superScore 82) that legacy would REJECT on
+// aiGuard=1 + counterTrend stamps. v21.56+ [80+ FLOOR]: lean's floor is
+// now 80 (was 75), so ACTION-tier (75-79) rows are never candidates —
+// the lean lane admits a STRONG row that legacy drops on quality flags.
+// None of these are hard-safety (trap/zone/reversal row flags stay hard at
+// commit time), so the lean lane must admit + open it.
 const actionRow = (over: Record<string, unknown> = {}) => ({
   ok: true, symbol: 'BTCUSDT', market: 'CRYPTO', mode: 'INTRADAY', label: '15m → 5m', holdMin: 45,
-  superScore: 78, tier: 'ACTION', side: 'LONG', dir: 1, grade: 'A',
+  superScore: 82, tier: 'STRONG', side: 'LONG', dir: 1, grade: 'A',
   directionVerified: true, directionVerdict: 'VERIFIED',
   triggerFired: true, dualAligned: true, counterTrend: true, tfFit: 'OK',
   aiGuard: { approvedCount: 1 },
   autoEligible: true, autoBlockers: [],
   // Keep enough remaining R:R for the precision guard; this test isolates downstream gates.
-  plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
+  plan: { entry: 100, stopLoss: 97.5, t1: 102.5, t2: 104 },
   ...over,
 });
 
@@ -127,16 +129,18 @@ describe('v21.44.2 — lean-lane defaults + pure resolvers', () => {
     expect(resolveLeanLaneModes().lean).toBe(false);
   });
 
-  it('resolveLeanLaneModes matrix: lean forces every secondary gate shadow + floor 75', () => {
+  it('v21.56+ single-lane: lean widens floor only — gates run at operator mode', () => {
     __resetMtfAutoForTests({ config: baseLeanCfg });
     const lean = resolveLeanLaneModes();
     expect(lean.lean).toBe(true);
-    expect(lean.consensusMode).toBe('shadow');
-    expect(lean.mcMode).toBe('shadow');
-    expect(lean.boMode).toBe('shadow');
-    expect(lean.lwMode).toBe('shadow');
-    expect(lean.fidMode).toBe('shadow');
-    expect(lean.leanFloor).toBe(75);
+    // v21.56+ [SINGLE-LANE]: lean no longer shadows quality gates.
+    expect(lean.consensusMode).toBe('consensus');
+    expect(lean.mcMode).toBe('enforce');
+    expect(lean.boMode).toBe('enforce');
+    expect(lean.lwMode).toBe('enforce');
+    expect(lean.fidMode).toBe('enforce');
+    // v21.56+ [80+ FLOOR]: lean floor is STRONG (80), not ACTION (75).
+    expect(lean.leanFloor).toBe(80);
   });
 
   it('legacy (lean:false) restores operator modes + null floor', () => {
@@ -173,9 +177,10 @@ describe('v21.44.2 — lean lane end-to-end (auto tick)', () => {
     delete process.env.MTF_AUTO_STRONG_ONLY;
   });
 
-  it('lean (default): a 78-point ACTION row with trap/counter-trend stamps OPENS', async () => {
+  it('lean (default): an 82-point STRONG row with counter-trend stamps OPENS', async () => {
     // autoStrongOnly defaults ON — legacy would filter this row out of the
-    // pool entirely; lean bypasses the tier gate + widens the floor to 75.
+    // pool entirely (aiGuard=1 / counterTrend); lean drops those quality
+    // flags and admits at the 80+ floor.
     __resetMtfAutoForTests({ config: baseLeanCfg });
     const { paper, calls } = fakePaper();
     const out = await mtfAutoTick(tickP(paper, leanBoard()));
@@ -185,18 +190,18 @@ describe('v21.44.2 — lean lane end-to-end (auto tick)', () => {
     expect(out.skipped.join(' ')).not.toMatch(/quality consensus blocked/);
   });
 
-  it('lean: two distinct quality vetoes still do NOT block (measure-only)', async () => {
+  it('v21.56+ single-lane: two distinct quality vetoes DO block (consensus=2)', async () => {
     __resetMtfAutoForTests({ config: baseLeanCfg });
     const { paper, calls } = fakePaper();
-    // atr 1.5 vs 1% stop = noise stop-out (entryQuality) + ltp 100.3 → late
+    // atr 2.5 vs 2.5% stop = 1.0x ATR = noise stop-out (entryQuality) + ltp 100.3 → late
     // chase (preEntryRecheck): TWO distinct quality gates would-block.
-    const out = await mtfAutoTick(tickP(paper, leanBoard({ ltp: 100.3, atr: 1.5 })));
-    expect(out.opened).toHaveLength(1);
-    expect(calls.opened).toHaveLength(1);
-    expect(out.skipped.join(' ')).not.toMatch(/quality consensus blocked/);
-    const w = out.shadow.flatMap((s: any) => s.warnings || []).map((x: any) => x.filter);
-    expect(w).toContain('preEntryRecheck');
-    expect(w).toContain('entryQuality');
+    // v21.56+ [SINGLE-LANE]: lean no longer shadows quality gates, so the
+    // consensus layer blocks when two distinct gates agree — the point of
+    // the single unified lane.
+    const out = await mtfAutoTick(tickP(paper, leanBoard({ ltp: 100.3, atr: 2.5 })));
+    expect(out.opened).toHaveLength(0);
+    expect(calls.opened).toHaveLength(0);
+    expect(out.skipped.join(' ')).toMatch(/quality consensus blocked/);
   });
 
   it('lean OFF restores the legacy block on the same row (off-path lock)', async () => {
@@ -222,7 +227,7 @@ describe('v21.44.2 — lean lane end-to-end (auto tick)', () => {
     const { paper, calls } = fakePaper();
     const out = await mtfAutoTick(tickP(paper, leanBoard({
       superScore: 82, tier: 'STRONG', aiGuard: null, trapVeto: false, counterTrend: false,
-      ltp: 100.3, atr: 1.5,
+      ltp: 100.3, atr: 2.5,
     })));
     expect(out.opened).toHaveLength(0);
     expect(calls.opened).toHaveLength(0);
@@ -253,14 +258,47 @@ describe('v21.44.2 — lean lane end-to-end (auto tick)', () => {
     const st = mtfAutoStatus();
     const lane = st.guards.thresholds.leanEntryLane;
     expect(lane.lean).toBe(true);
-    expect(lane.leanFloor).toBe(75);
-    expect(lane.consensusMode).toBe('shadow');
-    expect(lane.mcMode).toBe('shadow');
+    expect(lane.leanFloor).toBe(80);
+    // v21.56+ [SINGLE-LANE]: gates run at operator mode even when lean.
+    expect(lane.consensusMode).toBe('consensus');
+    expect(lane.mcMode).toBe('enforce');
 
     __resetMtfAutoForTests({ config: { ...baseLeanCfg, leanEntryLane: false, mcOddsGate: 'enforce' } });
     const st2 = mtfAutoStatus();
     expect(st2.guards.thresholds.leanEntryLane.lean).toBe(false);
     expect(st2.guards.thresholds.leanEntryLane.leanFloor).toBeNull();
     expect(st2.guards.thresholds.leanEntryLane.mcMode).toBe('enforce');
+  });
+});
+
+// ============================================================
+// v21.56+ [FIDELITY HARD ENFORCE]: fidelityGateEnforce bypasses the
+// lean shadow override — fidelity runs at operator mode (enforce)
+// even when leanEntryLane is on, so a fidelity wouldBlock becomes a
+// FORCE veto (XAU LONG 11:11: HTF BEARISH vs LONG would have blocked).
+// ============================================================
+describe('v21.56+ fidelityGateEnforce', () => {
+  afterEach(() => { delete process.env.MTF_LEAN_ENTRY_LANE; delete process.env.SIGNAL_FIDELITY; });
+
+  it('lean + fidelityGateEnforce:true → fidMode enforce, fidelityHardEnforce true', () => {
+    __resetMtfAutoForTests({ config: { ...baseLeanCfg, leanEntryLane: true, fidelityGateEnforce: true, signalFidelity: 'enforce' } });
+    const lane = resolveLeanLaneModes();
+    expect(lane.lean).toBe(true);
+    expect(lane.fidelityHardEnforce).toBe(true);
+    expect(lane.fidMode).toBe('enforce');
+    // v21.56+ [SINGLE-LANE]: other quality gates also run at operator mode.
+    expect(lane.mcMode).toBe('enforce');
+    expect(lane.consensusMode).toBe('consensus');
+  });
+
+  it('fidelityGateEnforce:false (default) → fidelityHardEnforce false, fidMode from operator', () => {
+    __resetMtfAutoForTests({ config: { leanEntryLane: false } });
+    const lane = resolveLeanLaneModes();
+    expect(lane.fidMode).toBe('enforce');
+    expect(lane.fidelityHardEnforce).toBe(false);
+  });
+
+  it('default MTF_AUTO_DEFAULTS.fidelityGateEnforce is false (opt-in, legacy byte-identical)', () => {
+    expect(MTF_AUTO_DEFAULTS.fidelityGateEnforce).toBe(false);
   });
 });

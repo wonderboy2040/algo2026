@@ -17,6 +17,8 @@ import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fuseDualTf, dualAutoCandidates, mtfProEntryGate, buildEarlyRadar, mainAiSnapshot, DUAL_FUSE_WEIGHTS, __clearDualBoardCaches } from '../server/ai/mtfDualBoard.js';
+import { saveJSON } from '../server/lib/store.js';
+import { _resetPromotionCacheForTest } from '../server/ai/labPromotion.js';
 
 /** A clean, fully-confirmed LONG plan fixture (planner-shaped). */
 function planFixture(over = {}) {
@@ -44,6 +46,79 @@ function planFixture(over = {}) {
 
 const snap = { ok: true, consensus: 'BULLISH', agreementPct: 83, phase: 'TREND-ALIGNED', htfBias: 'BULLISH', ltfTrigger: 'BULLISH', timeframes: [] };
 const boardSig = { symbol: 'TESTCO', side: 'LONG', superIntel: { aiScore: 78, tier: 'ACTION' }, grade: 'ACTION', confidence: 72 };
+
+describe('fuseDualTf — lab→live promotion', () => {
+  it('flag ON: fired Crypto Lab winner (supertrend 1h) tilts superScore +3 with labPromotion audit', () => {
+    const prev = process.env.AI_LAB_PROMOTION;
+    process.env.AI_LAB_PROMOTION = '1';
+    try {
+      // Seed the hermetic DATA_DIR (tests isolate from server/data) with
+      // a BTC 1h supertrend liveReady run, exactly like the real lab run.
+      saveJSON('crypto-lab-latest.json', {
+        generatedAt: new Date().toISOString(),
+        runs: [{ ok: true, symbol: 'BTC', generatedAt: new Date().toISOString(), liveReady: [
+          { timeframe: '1h', strategy: 'supertrend', oos: { n: 71, winPct: 53.52, avgR: 0.44 } },
+          { timeframe: '1h', strategy: 'bollinger-squeeze', oos: { n: 16, winPct: 50, avgR: 0.5 } },
+        ] }],
+      });
+      _resetPromotionCacheForTest();
+      const plan = planFixture({
+        trigger: { score: 75, broke: true, tf: '1h', volRatio: 1.6, bodyPct: 62, rsi: 57, macdHist: 0.4, overextended: false, patterns: [] },
+      });
+      const strat = {
+        ok: true, side: 'LONG', dir: 1, confidence: 60, agreement: 0.6,
+        votesFor: 3, votesAgainst: 1, readyCount: 4, totalStrategies: 25,
+        votes: [
+          { id: 'supertrend', dir: 1, strength: 1 },
+          { id: 'bollinger-squeeze', dir: 1, strength: 1 },
+          { id: 'donchian', dir: 1, strength: 1 },
+        ],
+      };
+      const withPromo = fuseDualTf({ symbol: 'BTC', market: 'CRYPTO', boardSig: { symbol: 'BTC', side: 'LONG', superIntel: { aiScore: 78, tier: 'ACTION' }, grade: 'ACTION', confidence: 72 }, plan, snap, modeId: 'SWING', strategyConsensus: strat });
+      expect(withPromo.labPromotion?.delta).toBe(3);
+      expect(withPromo.labPromotion?.hits.some(h => h.strategy === 'supertrend')).toBe(true);
+      expect(withPromo.drivers.some(d => d.includes('LAB PROMOTION'))).toBe(true);
+      // Same row with the winners fired AGAINST the side → opposed tilt
+      // (−3) and a lower score than the aligned case. (dirById includes
+      // every winner id, so a single fired id is still a hit.)
+      const opposed = fuseDualTf({ symbol: 'BTC', market: 'CRYPTO', boardSig: { symbol: 'BTC', side: 'LONG', superIntel: { aiScore: 78, tier: 'ACTION' }, grade: 'ACTION', confidence: 72 }, plan, snap, modeId: 'SWING', strategyConsensus: { ...strat, votes: [{ id: 'supertrend', dir: -1, strength: 1 }, { id: 'bollinger-squeeze', dir: -1, strength: 1 }] } });
+      expect(opposed.labPromotion?.delta).toBe(-3);
+      // The fixture caps both rows at 78 (fee-dragged T1 netRR) — the
+      // tilt is real (delta ±3 on the pre-cap score) but the cap binds.
+      // Assert the audit, not the capped score delta.
+      expect(opposed.superScore).toBeLessThanOrEqual(withPromo.superScore);
+      expect(opposed.labPromotion.hits[0].relation).toBe('opposed');
+    } finally {
+      _resetPromotionCacheForTest();
+      if (prev === undefined) delete process.env.AI_LAB_PROMOTION; else process.env.AI_LAB_PROMOTION = prev;
+    }
+  });
+
+  it('flag OFF (default): promotion is inert even with a fired winner', () => {
+    delete process.env.AI_LAB_PROMOTION;
+    const plan = planFixture({
+      trigger: { score: 75, broke: true, tf: '1h', volRatio: 1.6, bodyPct: 62, rsi: 57, macdHist: 0.4, overextended: false, patterns: [] },
+    });
+    const strat = { ok: true, side: 'LONG', dir: 1, confidence: 60, agreement: 0.6, votesFor: 1, votesAgainst: 0, readyCount: 1, totalStrategies: 25, votes: [{ id: 'supertrend', dir: 1, strength: 1 }] };
+    const f = fuseDualTf({ symbol: 'BTC', market: 'CRYPTO', boardSig: { symbol: 'BTC', side: 'LONG', superIntel: { aiScore: 78, tier: 'ACTION' }, grade: 'ACTION', confidence: 72 }, plan, snap, modeId: 'SWING', strategyConsensus: strat });
+    expect(f.labPromotion).toBeNull();
+  });
+
+  it('INDIA rows never get crypto promotion', () => {
+    const prev = process.env.AI_LAB_PROMOTION;
+    process.env.AI_LAB_PROMOTION = '1';
+    try {
+      const plan = planFixture({
+        trigger: { score: 75, broke: true, tf: '1h', volRatio: 1.6, bodyPct: 62, rsi: 57, macdHist: 0.4, overextended: false, patterns: [] },
+      });
+      const strat = { ok: true, side: 'LONG', dir: 1, confidence: 60, agreement: 0.6, votesFor: 1, votesAgainst: 0, readyCount: 1, totalStrategies: 25, votes: [{ id: 'supertrend', dir: 1, strength: 1 }] };
+      const f = fuseDualTf({ symbol: 'TESTCO', market: 'INDIA', boardSig, plan, snap, modeId: 'SWING', strategyConsensus: strat });
+      expect(f.labPromotion).toBeNull();
+    } finally {
+      if (prev === undefined) delete process.env.AI_LAB_PROMOTION; else process.env.AI_LAB_PROMOTION = prev;
+    }
+  });
+});
 
 describe('fuseDualTf — superintelligence fuse', () => {
   it('a fully confirmed row scores STRONG/ELITE and is auto-eligible', () => {
@@ -242,9 +317,11 @@ describe('dualAutoCandidates — the pick sift', () => {
     expect(out[0].autoPickBlockers).toEqual([]);
   });
 
-  it('enforces the 75 bar (74 is out)', () => {
-    const out = dualAutoCandidates([row({ superScore: 74 })], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} });
-    expect(out[0].autoPickBlockers.some(b => b.includes('< 75'))).toBe(true);
+  it('enforces the operator floor (79 passes at minScore 75, 74 is out)', () => {
+    const out = dualAutoCandidates([row({ superScore: 79 })], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} });
+    expect(out[0].autoPickBlockers).toEqual([]);
+    expect(dualAutoCandidates([row({ superScore: 74 })], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} })[0].autoPickBlockers.some(b => b.includes('< 75'))).toBe(true);
+    expect(dualAutoCandidates([row({ superScore: 80 })], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} })[0].autoPickBlockers).toEqual([]);
   });
 
   it('blocks already-open symbols', () => {
@@ -266,7 +343,7 @@ describe('dualAutoCandidates — the pick sift', () => {
 
   it('eligible picks sort above blocked ones (and by score within)', () => {
     const out = dualAutoCandidates([
-      row({ symbol: 'LOW', superScore: 76 }),
+      row({ symbol: 'LOW', superScore: 81 }),
       row({ symbol: 'BLOCKED', autoBlockers: ['counter-trend'], superScore: 95 }),
       row({ symbol: 'TOP', superScore: 88 }),
     ], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} });
@@ -277,6 +354,46 @@ describe('dualAutoCandidates — the pick sift', () => {
 
   it('__clearDualBoardCaches is safe', () => {
     expect(() => __clearDualBoardCaches()).not.toThrow();
+  });
+
+  // v21.57+ [FUTURES STOP-DISTANCE GATE]: ledger backtest — FUTURES
+  // tight stops (<2%) were the dominant STOP-LOSS loss source.
+  const futRow = (over = {}) => ({
+    ok: true, symbol: 'BTC', market: 'FUTURES', mode: 'INTRADAY', superScore: 85, tier: 'ELITE',
+    side: 'LONG', autoEligible: true, autoBlockers: [], holdMin: 45,
+    plan: { entry: 100, stopLoss: 97.5, t1: 104, t2: 106 }, ...over,
+  });
+
+  it('FUTURES: stop >= 2% passes, < 2% blocks', () => {
+    const okOut = dualAutoCandidates([futRow()], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} });
+    expect(okOut[0].autoPickBlockers).toEqual([]);
+    const tight = dualAutoCandidates([futRow({ plan: { entry: 100, stopLoss: 99.5, t1: 104, t2: 106 } })], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} });
+    expect(tight[0].autoPickBlockers.some(b => b.includes('FUTURES stop too tight'))).toBe(true);
+  });
+
+  it('FUTURES: gate is tunable via futuresStopMinPct (0 disables)', () => {
+    const tight = { plan: { entry: 100, stopLoss: 99.5, t1: 104, t2: 106 } };
+    const off = dualAutoCandidates([futRow(tight)], { minScore: 75, futuresStopMinPct: 0 }, { openSymbols: new Set(), lastEntryAt: {} });
+    expect(off[0].autoPickBlockers).toEqual([]);
+    const custom = dualAutoCandidates([futRow()], { minScore: 75, futuresStopMinPct: 3 }, { openSymbols: new Set(), lastEntryAt: {} });
+    expect(custom[0].autoPickBlockers.some(b => b.includes('FUTURES stop too tight'))).toBe(true);
+  });
+
+  it('FUTURES gate does not affect INDIA rows with tight stops', () => {
+    const india = dualAutoCandidates([row({ plan: { entry: 100, stopLoss: 99.5, t1: 101, t2: 102 } })], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} });
+    expect(india[0].autoPickBlockers).toEqual([]);
+  });
+
+  it('v21.55 [MARKET-STAMP FIX]: gate fires on board SOURCE stamps CRYPTO/METALS (tick maps them to FUTURES exec)', () => {
+    // Real board rows carry market CRYPTO (USDT perps) / METALS (XAU/XAG),
+    // never 'FUTURES' — the old `=== 'FUTURES'` check matched no real row
+    // and sub-2% stops opened. GLOBALFUTURES (equity SIM) keeps its own lane.
+    for (const mkt of ['CRYPTO', 'METALS']) {
+      const tight = dualAutoCandidates([futRow({ market: mkt, plan: { entry: 100, stopLoss: 99.5, t1: 104, t2: 106 } })], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} });
+      expect(tight[0].autoPickBlockers.some(b => b.includes('FUTURES stop too tight')), mkt).toBe(true);
+    }
+    const sim = dualAutoCandidates([futRow({ market: 'GLOBALFUTURES', plan: { entry: 100, stopLoss: 99.5, t1: 104, t2: 106 } })], { minScore: 75 }, { openSymbols: new Set(), lastEntryAt: {} });
+    expect(sim[0].autoPickBlockers).toEqual([]);
   });
 });
 

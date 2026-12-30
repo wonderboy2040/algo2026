@@ -2942,6 +2942,34 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
     } catch { /* best-effort */ }
   }
 
+  // EXECUTOR-SIDE GAUNTLET (defense in depth): this executor is the single
+  // live entry point — never trust upstream callers alone. A direct API
+  // call must not bypass score/leverage/risk floors that the engine enforces.
+  try {
+    const mtf = await import('./mtfAutoLink.js');
+    const mcfg = mtf.loadMtfAutoConfig();
+    if (mcfg?.executionMode !== 'live' && source === 'mtf-auto-live') {
+      return { ok: false, blocked: true, reason: 'MTF executionMode is not live — auto live order refused', error: 'MTF executionMode is not live' };
+    }
+    const liveFloor = Math.max(80, Number(mcfg?.minScore) || 80);
+    if (superScore != null && Number(superScore) < liveFloor) {
+      return { ok: false, blocked: true, reason: `superScore ${superScore} below live floor ${liveFloor}`, error: `superScore ${superScore} below live floor ${liveFloor}` };
+    }
+    if (tier && tier !== 'ELITE' && tier !== 'STRONG') {
+      return { ok: false, blocked: true, reason: `tier ${tier} is not ELITE/STRONG`, error: `tier ${tier} is not ELITE/STRONG` };
+    }
+    if (mcfg?.liveEntryPaused === true) {
+      return { ok: false, blocked: true, reason: 'Live entries paused (liveEntryPaused)', error: 'Live entries paused' };
+    }
+  } catch (e) {
+    // If the MTF config cannot be read, refuse auto-live orders rather
+    // than guessing the operator's intent. Manual board clicks (source
+    // 'mtf-dual-board') keep their own gate in the route layer.
+    if (source === 'mtf-auto-live') {
+      return { ok: false, blocked: true, reason: `MTF config unreadable — auto live refused: ${String(e?.message || e).slice(0, 120)}`, error: 'MTF config unreadable' };
+    }
+  }
+
   const reqSide = String(side || '').toUpperCase();
   if (reqSide !== 'LONG' && reqSide !== 'SHORT') {
     return { ok: false, blocked: true, reason: `Invalid trade side "${side}" (LONG or SHORT required)`, error: `Invalid trade side "${side}"` };
@@ -3120,7 +3148,10 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
   if (effectiveFreeUsdt >= 1.2) {
     const utilFactor = lev >= 8 ? 0.985 : 0.965;
     const maxSafeNominalMargin = Math.floor((effectiveFreeUsdt * (walletDeployPct / 100) * utilFactor) * 1000) / 1000;
-    const forceFullWalletDeploy = opts?.walletDeployPct != null || !(Number(marginUSDT) > 0);
+    // Explicit risk-sized margin (mtfAutoLink) is authoritative: never
+    // override it with full-wallet deploy. Full deploy only applies
+    // when the caller gave NO margin (legacy/manual sizing).
+    const forceFullWalletDeploy = !(Number(marginUSDT) > 0) && opts?.walletDeployPct != null;
     if ((forceFullWalletDeploy || margin > maxSafeNominalMargin) && maxSafeNominalMargin >= 1.0) {
       margin = maxSafeNominalMargin;
       walletNote = walletNote || `${walletDeployPct}% wallet deployed (${r2(margin)} USDT @ 1 USDT = ₹${coinDcxFx} · ₹${Math.round(margin * coinDcxFx)} of ₹${walletINR} ${marginCurrency} wallet @ ${lev}x)`;
@@ -3190,8 +3221,15 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
     } catch {
       liveExch = null;
     }
+    // FAIL CLOSED: if the exchange position book is unreadable, we
+    // cannot verify no duplicate position exists. Placing blind is
+    // how double-opens happen — block instead of guessing.
+    if (!Array.isArray(liveExch)) {
+      const msg = 'CoinDCX positions API unreadable — live order blocked (duplicate risk)';
+      return { ok: false, blocked: true, reason: msg, error: msg };
+    }
 
-    if (Array.isArray(liveExch)) {
+    {
       const activeExchList = liveExch.filter(p => p && Math.abs(Number(p.activePos) || 0) > 0);
       const sameActiveExch = activeExchList.find(p => p.pair === pair);
       if (sameActiveExch) {
@@ -3325,7 +3363,8 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
       feeBreakevenFloor: feeBreakevenFloor({ entry: price, side: reqSide, market: 'FUTURES' }),
       signal: {
         grade: tier || 'STRONG',
-        confidence: superScore || 80,
+        // Real score only — never fabricate 80 for a missing score.
+        confidence: Number.isFinite(Number(superScore)) ? Number(superScore) : 0,
         agreement: 0.85,
         summary: `MTF Dual Board (${mode}) ${reqSide} · score ${superScore ?? '—'} (${tier || 'STRONG'}) · ${lev}x (${marginCurrency})`,
       },
@@ -3428,7 +3467,7 @@ async function _executeMtfDualLiveOrderInner(opts = {}) {
         status: orderId || exchangePositionId ? 'SUBMITTED' : 'SUBMITTED_UNKNOWN',
         qty, price: pRound(price), notionalUSDT, notionalINR: inrOfUsdt(notionalUSDT, usdInr),
         leverage: lev, marginUSDT: marginUsed, exchangeOrderId: orderId ?? null,
-        signal: { grade: tier || 'STRONG', conf: superScore || 80, agreement: 0.85 },
+        signal: { grade: tier || 'STRONG', conf: Number.isFinite(Number(superScore)) ? Number(superScore) : 0, agreement: 0.85 },
         reason: [`MTF Dual Board ${mode} ${reqSide} (${lev}x)`, walletNote, tpslNote].filter(Boolean).join(' · '),
       });
       saveJournalFresh(j);

@@ -165,14 +165,49 @@ function validateCredFields({ apiKey, clientCode, mpin, totpSecret }) {
 // ---------------- Session & SmartAPI Transport ----------------
 let _session = null; // { jwtToken, refreshToken, feedToken, apiKey, clientCode, dayIST, loggedInAt }
 
-function angelHeaders(apiKey, jwtToken = null) {
+// Angel One WAF rejects rms/limits & order endpoints when the
+// X-Client*IP headers are 127.0.0.1 (works for login/getProfile only).
+// Detect the real outbound IPv4 once (cached 10 min, fallback
+// 127.0.0.1) and send it on every SmartAPI request.
+let _outboundIp = null;
+let _outboundIpAt = 0;
+let _outboundIpFailAt = 0;
+let _outboundIpInFlight = null;
+async function _detectOutboundIp() {
+  if (process.env.VITEST === 'true') return null;
+  const now = Date.now();
+  if (_outboundIp && now - _outboundIpAt < 10 * 60_000) return _outboundIp;
+  if (_outboundIpFailAt && now - _outboundIpFailAt < 60_000) return _outboundIp;
+  if (_outboundIpInFlight) return _outboundIpInFlight;
+  _outboundIpInFlight = (async () => {
+    try {
+      const r = await fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(5_000) });
+      const j = await r.json().catch(() => null);
+      if (j?.ip && /^\d+\.\d+\.\d+\.\d+$/.test(String(j.ip))) {
+        _outboundIp = String(j.ip);
+        _outboundIpAt = Date.now();
+        _outboundIpFailAt = 0;
+      } else {
+        _outboundIpFailAt = Date.now();
+      }
+    } catch {
+      _outboundIpFailAt = Date.now();
+    }
+    _outboundIpInFlight = null;
+    return _outboundIp;
+  })();
+  return _outboundIpInFlight;
+}
+
+async function angelHeaders(apiKey, jwtToken = null) {
+  const ip = (await _detectOutboundIp()) || '127.0.0.1';
   const h = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
     'X-UserType': 'USER',
     'X-SourceID': 'WEB',
-    'X-ClientLocalIP': '127.0.0.1',
-    'X-ClientPublicIP': '127.0.0.1',
+    'X-ClientLocalIP': ip,
+    'X-ClientPublicIP': ip,
     'X-MACAddress': '00:00:00:00:00:00',
     'X-PrivateKey': String(apiKey || ''),
   };
@@ -190,7 +225,7 @@ export async function angelLogin(credsOverride = null) {
   try {
     r = await fetch(LOGIN_URL, {
       method: 'POST',
-      headers: angelHeaders(c.apiKey),
+      headers: await angelHeaders(c.apiKey),
       body: JSON.stringify({
         clientcode: c.clientCode,
         password: c.mpin,
@@ -317,7 +352,7 @@ export async function angelPrivate(apiPath, { method = 'POST', body, retryOn401 
   const url = `${API_BASE}${apiPath}`;
   const r = await fetch(url, {
     method,
-    headers: angelHeaders(s.apiKey, s.jwtToken),
+    headers: await angelHeaders(s.apiKey, s.jwtToken),
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(15_000),
   });
@@ -353,6 +388,39 @@ export async function angelProfile() {
     clientCode: p?.clientcode || _session?.clientCode || angelCreds()?.clientCode || null,
     exchanges: p?.exchanges || [],
   };
+}
+
+/**
+ * Broker wallet snapshot (Angel One rms/limits).
+ * Returns { ok, available, used, net, source, fetchedAt } or null when
+ * disconnected / blocked. Numbers are INR. `available` is the free
+ * margin the F&O auto engine may size against; `used` is blocked
+ * margin for open positions. Cached 30s — rms/limits is rate-sensitive.
+ */
+const _fundsCache = { at: 0, data: null };
+export async function angelFunds({ force = false } = {}) {
+  if (!angelConnected()) return null;
+  if (!force && _fundsCache.data && Date.now() - _fundsCache.at < 30_000) return _fundsCache.data;
+  try {
+    const d = await angelPrivate('/rest/secure/angelbroking/rms/limits', { method: 'GET' });
+    if (!d || typeof d !== 'object') return null;
+    const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+    const available = num(d.availablemargin ?? d.availableMargin ?? d.available);
+    const used = num(d.usedmargin ?? d.usedMargin ?? d.used);
+    const net = num(d.net ?? d.netBalance);
+    const out = {
+      ok: available != null || used != null || net != null,
+      available, used, net,
+      source: 'angel-rms-limits',
+      fetchedAt: Date.now(),
+    };
+    if (!out.ok) return null;
+    _fundsCache.at = Date.now();
+    _fundsCache.data = out;
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 // ---------------- Connect / Import / Disconnect ----------------

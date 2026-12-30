@@ -22,10 +22,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Power } from 'lucide-react';
 import {
-  fetchMtfDualBoard, fetchMtfAutoStatus, runMtfAutoTick,
+  fetchMtfDualBoard, fetchStrongBoard, fetchMtfAutoStatus, runMtfAutoTick,
   setMtfAutoEnabledApi, updateMtfAutoConfigApi, openMtfBoardLive, openMtfBoardPaper,
   fetchSniperStatus, fetchCryptoUniversalBoard,
-  type MtfDualBoardView, type MtfDualRow, type MtfAutoStatus, type TradePlanModeId, type SniperStatus,
+  type MtfDualBoardView, type StrongBoardView, type MtfDualRow, type MtfScanRow, type MtfAutoStatus, type TradePlanModeId, type SniperStatus,
   type CryptoUniversalView,
 } from './useAITrading';
 import { useWalletPoll } from './useWalletPoll';
@@ -194,7 +194,15 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const [deskFilter, setDeskFilter] = useState<'ALL' | 'MAIN' | 'METALS' | 'EQUITY_SIM' | 'UNIVERSAL'>('ALL');
   const [sideFilter, setSideFilter] = useState<'ALL' | 'LONG' | 'SHORT'>('ALL');
   const [ssePrices, setSsePrices] = useState<Record<string, number>>({});
-  const [board, setBoard] = useState<MtfDualBoardView | null>(null);
+  const [board, setBoard] = useState<MtfDualBoardView | StrongBoardView | null>(null);
+  // Type guard for the StrongBoard payload — dual-only fields (metals,
+  // equitySim, earlyRadar, cryptoPulse, directionIntegrity, luxalgo) are
+  // absent there; everything else below reads rows/counts only.
+  const dualBoard: MtfDualBoardView | null =
+    board && 'counts' in board && ('metalsRows' in board || 'equitySimRows' in board || 'earlyRadar' in board || 'cryptoPulse' in board || 'directionIntegrity' in board || 'luxalgo' in board)
+      ? (board as MtfDualBoardView)
+      : null;
+  const strongBoard: StrongBoardView | null = board && !dualBoard ? (board as StrongBoardView) : null;
   const [universalBoard, setUniversalBoard] = useState<CryptoUniversalView | null>(null);
   const [boardBusy, setBoardBusy] = useState(false);
   const [auto, setAuto] = useState<MtfAutoStatus | null>(null);
@@ -209,6 +217,12 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [paperWalletInput, setPaperWalletInput] = useState<number>(10000);
   const [deployPctInput, setDeployPctInput] = useState<number>(100);
+  // v21.55.0 [FIXED ₹ DAILY CAPS] — paper (virtual wallet) + live alag-alag.
+  // 0 = off. Lane-specific set ho to shared value override karta hai.
+  const [paperProfitBookInput, setPaperProfitBookInput] = useState<number>(0);
+  const [paperLossCapInput, setPaperLossCapInput] = useState<number>(0);
+  const [liveProfitBookInput, setLiveProfitBookInput] = useState<number>(0);
+  const [liveLossCapInput, setLiveLossCapInput] = useState<number>(0);
   const [universeMode, setUniverseMode] = useState<'CORE_4' | 'ALL_CRYPTO'>('ALL_CRYPTO');
   const [superSizingOn, setSuperSizingOn] = useState<boolean>(true);
   const walletEditorDirtyRef = useRef(false);
@@ -230,13 +244,17 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     return () => window.clearTimeout(t);
   }, [mode, holdMin, minScore]);
 
-  const loadBoard = useCallback(async () => {
+  const loadBoard = useCallback(async (forceFresh = false) => {
     if (boardInflightRef.current) return;
     boardInflightRef.current = true;
     const id = ++reqRef.current;
     setBoardBusy(true);
     try {
-      const b = await fetchMtfDualBoard(market, debounced);
+      // v22.0: CRYPTO desk ab sirf STRONG board (15m+5m, score >= 80) fetch karta hai.
+      // Manual refresh passes fresh=true so the server bypasses its 12s cache.
+      const b = market === 'CRYPTO'
+        ? await fetchStrongBoard(debounced.limit, forceFresh)
+        : await fetchMtfDualBoard(market, debounced);
       if (reqRef.current === id && b && b.ok !== false) setBoard(b);
     } finally {
       boardInflightRef.current = false;
@@ -290,6 +308,15 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             if (a.cryptoUniverseMode === 'CORE_4' || a.liquidUniverseRestrict === true) setUniverseMode('CORE_4');
             else setUniverseMode('ALL_CRYPTO');
             if (typeof a.superSizingEnabled === 'boolean') setSuperSizingOn(a.superSizingEnabled);
+            // v21.55.0: daily caps hydrate — lane-specific else shared.
+            const pickCap = (laneVal: number | undefined, shared: number | undefined) => {
+              const v = Number(laneVal) > 0 ? Number(laneVal) : Number(shared);
+              return Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+            };
+            setPaperProfitBookInput(pickCap(a.paperDailyProfitBookINR, a.dailyProfitBookINR));
+            setPaperLossCapInput(pickCap(a.paperDailyLossCapINR, a.dailyLossCapINR));
+            setLiveProfitBookInput(pickCap(a.liveDailyProfitBookINR, a.dailyProfitBookINR));
+            setLiveLossCapInput(pickCap(a.liveDailyLossCapINR, a.dailyLossCapINR));
           }
         }
         // v21.26.0 [AUTO-MODE PARITY]: server auto mode ko viewer mode ke
@@ -365,7 +392,9 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   }, [deskFilter, market, loadUniversal]);
   useEffect(() => {
     // v21.23.13 ULTRA-FAST 24x7 DIRECT PRICE FETCHING: poll board every 2s
-    const t = window.setInterval(() => { if (!document.hidden) void loadBoard(); }, 4_000);
+    // (server-side 12s cache makes most polls ~0ms; forming bars ride the
+    // SSE overlay between scans).
+    const t = window.setInterval(() => { if (!document.hidden) void loadBoard(); }, 2_000);
     return () => window.clearInterval(t);
   }, [loadBoard]);
   // v21.37.0 [ENTRY SNIPER HYDRATION]: sniper ON/OFF is server-authoritative
@@ -489,12 +518,12 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   }, [notify, applyAutoStatus, loadAuto]);
 
   const { wallet: liveWallet } = useWalletPoll();
-  const counts = board?.counts;
+  const counts = dualBoard?.counts ?? strongBoard?.counts;
   const rows = useMemo(() => board?.rows || [], [board?.rows]);
-  const autoPoolRows = useMemo(() => board?.autoPoolRows || [], [board?.autoPoolRows]);
-  const metalsRows = useMemo(() => board?.metalsRows || [], [board?.metalsRows]);
-  const equitySimRows = useMemo(() => board?.equitySimRows || [], [board?.equitySimRows]);
-  const scanRows = useMemo(() => board?.scanRows || [], [board?.scanRows]);
+  const autoPoolRows = useMemo(() => dualBoard?.autoPoolRows || [], [dualBoard?.autoPoolRows]);
+  const metalsRows = useMemo(() => dualBoard?.metalsRows || [], [dualBoard?.metalsRows]);
+  const equitySimRows = useMemo(() => dualBoard?.equitySimRows || [], [dualBoard?.equitySimRows]);
+  const scanRows = useMemo(() => (board?.scanRows || []) as MtfScanRow[], [board?.scanRows]);
   const displayedRows = useMemo(() => {
     let base: MtfDualRow[];
     if (deskFilter === 'METALS') base = metalsRows;
@@ -554,8 +583,8 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
     for (const r of equitySimRows) add({ ...r, market: 'GLOBALFUTURES', quoteCcy: 'USD' });
     for (const r of (universalBoard?.longs || [])) add(r);
     for (const r of (universalBoard?.shorts || [])) add(r);
-    for (const e of (board?.earlyRadar || [])) add(e);
-    for (const a of (board?.cryptoPulse?.anchors || [])) add(a);
+    for (const e of (dualBoard?.earlyRadar || [])) add(e);
+    for (const a of (dualBoard?.cryptoPulse?.anchors || [])) add(a);
     for (const s of scanRows) add(s);
     return {
       fut: [...fut].slice(0, 75),
@@ -563,7 +592,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       spot: [...spot].slice(0, 75),
       india: [...india].slice(0, 75),
     };
-  }, [market, auto?.deepMonitor?.trades, rows, autoPoolRows, metalsRows, equitySimRows, universalBoard, board?.earlyRadar, board?.cryptoPulse?.anchors, scanRows]);
+  }, [market, auto?.deepMonitor?.trades, rows, autoPoolRows, metalsRows, equitySimRows, universalBoard, dualBoard?.earlyRadar, dualBoard?.cryptoPulse?.anchors, scanRows]);
 
   const watchKey = useMemo(() => (
     `f:${watchSets.fut.join(',')}|g:${watchSets.glob.join(',')}|s:${watchSets.spot.join(',')}|i:${watchSets.india.join(',')}`
@@ -719,11 +748,11 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
 
   const armed = !!auto?.enabled;
   const paperArmed = Boolean(armed && auto?.executionMode === 'paper');
-  const isUsdBoard = board?.quoteCcy === 'USDT' || board?.quoteCcy === 'USD';
-  const ccyTag = board?.quoteCcy === 'USD' ? '$ · USD' : isUsdBoard ? '$ · USDT' : '₹ · INR';
+  const isUsdBoard = dualBoard?.quoteCcy === 'USDT' || dualBoard?.quoteCcy === 'USD' || market === 'CRYPTO';
+  const ccyTag = dualBoard?.quoteCcy === 'USD' ? '$ · USD' : isUsdBoard ? '$ · USDT' : '₹ · INR';
   const liveFx = Number((liveWallet as unknown as { coindcxInrPerUsdt?: number })?.coindcxInrPerUsdt) > 40
     ? Number((liveWallet as unknown as { coindcxInrPerUsdt?: number })?.coindcxInrPerUsdt)
-    : (Number(board?.fx) > 40 ? Number(board?.fx) : 106);
+    : (Number(dualBoard?.fx) > 40 ? Number(dualBoard?.fx) : 106);
   const liveFutUsdt = Number(liveWallet?.deployableFuturesUSDT ?? (liveWallet?.futures?.usdt as { free?: number } | undefined)?.free ?? 0) || 0;
   const liveFutInr = Number(liveWallet?.deployableFuturesINR ?? (liveWallet?.futures?.inr as { free?: number } | undefined)?.free ?? 0) || 0;
   const liveFutWalletINR = Math.round(liveFutUsdt * liveFx + liveFutInr);
@@ -920,6 +949,41 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       notify(false, `${row.symbol} PAPER test failed: ${r?.error || 'quote/plan unavailable'}`);
     }
   }, [market, mode, holdMin, notify, onPaperOpened, loadAuto]);
+
+  const saveDailyCapsConfig = useCallback(async (overrides?: {
+    paperProfitBook?: number;
+    paperLossCap?: number;
+    liveProfitBook?: number;
+    liveLossCap?: number;
+  }) => {
+    // v21.55.0: fixed ₹ profit-book + today-loss-cap — PAPER (virtual wallet)
+    // aur LIVE alag-alag save hote hain; 0 = off (shared daily* reset).
+    const clean = (v: number) => Math.max(0, Math.round(Number(v) || 0));
+    const pp = clean(overrides?.paperProfitBook ?? paperProfitBookInput);
+    const pl = clean(overrides?.paperLossCap ?? paperLossCapInput);
+    const lp = clean(overrides?.liveProfitBook ?? liveProfitBookInput);
+    const ll = clean(overrides?.liveLossCap ?? liveLossCapInput);
+    setBusy(true);
+    try {
+      const res = await updateMtfAutoConfigApi({
+        paperDailyProfitBookINR: pp,
+        paperDailyLossCapINR: pl,
+        liveDailyProfitBookINR: lp,
+        liveDailyLossCapINR: ll,
+        dailyProfitBookINR: 0,
+        dailyLossCapINR: 0,
+      });
+      if (res.ok) {
+        applyAutoStatus(res.status);
+        await loadAuto();
+        notify(true, `✓ Daily caps saved — 🧪 PAPER profit-book ₹${pp.toLocaleString('en-IN')} · loss ₹${pl.toLocaleString('en-IN')} · ⚡ LIVE profit-book ₹${lp.toLocaleString('en-IN')} · loss ₹${ll.toLocaleString('en-IN')} (0 = OFF · target/loss hit pe nayi entries auto-stop)`);
+      } else {
+        notify(false, `Daily caps save failed — ${res.error}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, [paperProfitBookInput, paperLossCapInput, liveProfitBookInput, liveLossCapInput, applyAutoStatus, loadAuto, notify]);
 
   const saveWalletAndUniverseConfig = useCallback(async (overrides?: {
     paperWalletINR?: number;
@@ -1304,10 +1368,10 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             <span className="text-[12px] font-semibold text-slate-100">MTF Signals Board <span className="text-slate-500">(dual-timeframe · 8 institutional indicators · pakka long/short lock · 3-seat AI guard)</span></span>
             <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono border ${isUsdBoard ? 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10' : 'text-amber-300 border-amber-500/40 bg-amber-500/10'}`}
               title="24×7 Direct Ultra-Fast Market Price Fetching">
-              {ccyTag}{isUsdBoard && board?.fx ? ` · ₹${fmt(board.fx, 1)}/USDT` : ''} · 24×7 direct live
+              {ccyTag}{isUsdBoard && dualBoard?.fx ? ` · ₹${fmt(dualBoard.fx, 1)}/USDT` : ''} · 24×7 direct live
             </span>
             <span className="px-1.5 py-0.5 rounded text-[9px] font-mono border border-emerald-500/40 bg-emerald-500/10 text-emerald-300" title="8 Institutional Top Indicators Integrated: 1. SMC (BOS/CHoCH/OB) · 2. Liquidity Sweep/Trap · 3. Volume Profile (POC/VAH/VAL) · 4. Fair Value Gap (FVG) · 5. ICT (OTE/MSS) · 6. EMA Ribbon · 7. Supply & Demand Zones · 8. Price Action — P(win) ledger-calibrated hota hai (n ≥ 20), warna heuristic estimate">
-              8 institutional confluence{board?.worldIndicatorsInfo?.avgWinRatePct != null ? ` · ${board.worldIndicatorsInfo.avgWinRatePct}% avg P(win)` : ' · P(win) calibrating'}
+              8 institutional confluence{dualBoard?.worldIndicatorsInfo?.avgWinRatePct != null ? ` · ${dualBoard.worldIndicatorsInfo.avgWinRatePct}% avg P(win)` : ' · P(win) calibrating'}
             </span>
             <span className="px-1.5 py-0.5 rounded text-[9px] font-mono border border-teal-500/40 bg-teal-500/10 text-teal-300" title="1. SMC · 2. Liquidity Sweep/Trap · 3. Volume Profile · 4. Fair Value Gap · 5. ICT · 6. EMA · 7. Supply & Demand · 8. Price Action">
               SMC · liq-sweep · vol-profile · FVG · ICT · EMA · supply/demand · price-action
@@ -1319,7 +1383,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
               TOP 6 DEEP-TREND + XAU/XAG + EQUITY SIM
             </span>
             <span className="px-1.5 py-0.5 rounded text-[9px] font-mono border border-violet-500/40 bg-violet-500/10 text-violet-300" title="FreeLLMAPI 3-seat AI guard (auto:fast momentum + auto:smart structure + auto:balanced risk/sentinel)">
-              3-seat AI guard: {(board?.aiGuard?.models || ['auto:fast', 'auto:smart', 'auto:balanced']).join(' + ')}
+              3-seat AI guard: {(dualBoard?.aiGuard?.models || ['auto:fast', 'auto:smart', 'auto:balanced']).join(' + ')}
             </span>
             <span className="px-1.5 py-0.5 rounded text-[9px] font-mono border border-cyan-500/40 bg-cyan-500/10 text-cyan-300" title="Full 100% CoinDCX Wallet Auto-Deployment + wallet-tier leverage (below ₹10,000 → 10x, ₹10,000+ → 5x)">
               {walletDeployPct}% wallet ₹{deployed95WalletINR.toLocaleString('en-IN')} / ₹{Math.round(effectiveWalletINR).toLocaleString('en-IN')}{liveFutWalletINR > 0 ? ` (${liveFutMarginCcy})` : ''} → {activeLeverage}x lev
@@ -1331,7 +1395,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             )}
           </div>
           <div className="flex items-center gap-1.5">
-            <button onClick={() => void loadBoard()} className="p-1 rounded border border-slate-500/30 hover:border-cyan-500/40" title="Refresh board">
+            <button onClick={() => void loadBoard(true)} className="p-1 rounded border border-slate-500/30 hover:border-cyan-500/40" title="Refresh board (bypass cache)">
               <RefreshCw size={11} className={boardBusy ? 'animate-spin text-cyan-300' : 'text-slate-400'} />
             </button>
           </div>
@@ -1339,12 +1403,18 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
 
         {/* mode + asset desk filter + thresholds */}
         <div className="mt-2 flex items-center gap-1.5 flex-wrap">
-          {MODES.map(m => (
-            <button key={m.id} onClick={() => pickMode(m.id)} title={`${m.tf} · default hold ${m.hold}m`}
-              className={`px-2 py-0.5 rounded text-[10px] font-black border ${mode === m.id ? 'border-violet-400/60 text-violet-200 bg-violet-500/10' : 'border-slate-500/30 text-slate-400 hover:border-slate-400/50'}`}>
-              {m.label}
-            </button>
-          ))}
+          {market === 'CRYPTO' ? (
+            <span data-testid="mtf-strong-lane" className="px-2 py-0.5 rounded text-[10px] font-black border border-violet-400/60 text-violet-200 bg-violet-500/10" title="Single STRONG board: 15m context + 5m trigger, score ≥ 80 only">
+              ⚡ STRONG BOARD · 15m Deep + 5m Action · score ≥ 80
+            </span>
+          ) : (
+            MODES.map(m => (
+              <button key={m.id} onClick={() => pickMode(m.id)} title={`${m.tf} · default hold ${m.hold}m`}
+                className={`px-2 py-0.5 rounded text-[10px] font-black border ${mode === m.id ? 'border-violet-400/60 text-violet-200 bg-violet-500/10' : 'border-slate-500/30 text-slate-400 hover:border-slate-400/50'}`}>
+                {m.label}
+              </button>
+            ))
+          )}
           {/* v21.26.0 [AUTO-MODE PARITY]: jo mode AUTO engine trade karega,
               wahi explicitly dikhta hai; viewed-mode mismatch par loud warning
               (WLD 2026-10-29: user INTRADAY LONG card dekh raha tha jabki
@@ -1429,34 +1499,34 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       </div>
 
       {/* ================= v21.25.0 DIRECTION CERTIFICATE INTEGRITY STRIP ================= */}
-      {board?.directionIntegrity && (
+      {dualBoard?.directionIntegrity && (
         <div
           data-testid="mtf-direction-integrity"
           className={`mt-2 rounded-xl border px-3 py-1.5 flex items-center justify-between gap-2 flex-wrap text-[9px] font-mono ${
-            board.directionIntegrity.ok
+            dualBoard.directionIntegrity.ok
               ? 'border-emerald-500/40 bg-emerald-500/10'
               : 'border-red-500/50 bg-red-500/10'
           }`}
         >
           <div className="flex items-center gap-2 flex-wrap">
-            <span className={`font-black tracking-wider ${board.directionIntegrity.ok ? 'text-emerald-300' : 'text-red-300'}`}>
+            <span className={`font-black tracking-wider ${dualBoard.directionIntegrity.ok ? 'text-emerald-300' : 'text-red-300'}`}>
               🧭 DIRECTION CERTIFICATE
             </span>
-            <span className="text-slate-200">{board.directionIntegrity.label}</span>
+            <span className="text-slate-200">{dualBoard.directionIntegrity.label}</span>
             <span className="px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-200 font-black">
               LONG → BUY
             </span>
             <span className="px-1.5 py-0.5 rounded border border-rose-500/40 bg-rose-500/10 text-rose-200 font-black">
               SHORT → SELL
             </span>
-            {board.directionIntegrity.pakka > 0 && (
+            {dualBoard.directionIntegrity.pakka > 0 && (
               <span className="px-1.5 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-200 font-black">
-                🔒 PAKKA {board.directionIntegrity.pakka}
+                🔒 PAKKA {dualBoard.directionIntegrity.pakka}
               </span>
             )}
-            {(board.directionIntegrity.mismatches > 0 || (counts?.directionBlocked ?? 0) > 0) && (
+            {(dualBoard.directionIntegrity.mismatches > 0 || (dualBoard.counts?.directionBlocked ?? 0) > 0) && (
               <span className="px-1.5 py-0.5 rounded border border-red-500/50 bg-red-500/15 text-red-200 font-black">
-                ⛔ {board.directionIntegrity.mismatches} mismatch · {counts?.directionBlocked ?? board.directionIntegrity.blocked} blocked
+                ⛔ {dualBoard.directionIntegrity.mismatches} mismatch · {dualBoard.counts?.directionBlocked ?? dualBoard.directionIntegrity.blocked} blocked
               </span>
             )}
           </div>
@@ -1467,7 +1537,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       )}
 
       {/* ================= LUXALGO QUANT & MCP LAB STRIP ================= */}
-      {board?.luxalgo?.active && (
+      {dualBoard?.luxalgo?.active && (
         <div
           data-testid="mtf-luxalgo-strip"
           className="mt-1.5 rounded-xl border border-indigo-500/35 bg-indigo-950/25 px-3 py-1.5 flex items-center justify-between gap-2 flex-wrap text-[9px] font-mono"
@@ -1475,28 +1545,28 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
           <div className="flex items-center gap-2 flex-wrap">
             <span className="font-black tracking-wider text-indigo-300">📐 LUXALGO QUANT &amp; MCP LAB</span>
             <span className="px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-200 font-black">
-              +{board.luxalgo.boostedRows} BOOSTED ({board.luxalgo.alignedRows} MTF-ALIGN)
+              +{dualBoard.luxalgo.boostedRows} BOOSTED ({dualBoard.luxalgo.alignedRows} MTF-ALIGN)
             </span>
-            {board.luxalgo.squeezeBreakouts > 0 && (
+            {dualBoard.luxalgo.squeezeBreakouts > 0 && (
               <span className="px-1.5 py-0.5 rounded border border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-200 font-black">
-                🚀 {board.luxalgo.squeezeBreakouts} SQUEEZE
+                🚀 {dualBoard.luxalgo.squeezeBreakouts} SQUEEZE
               </span>
             )}
-            {board.luxalgo.trapGuardedRows > 0 && (
+            {dualBoard.luxalgo.trapGuardedRows > 0 && (
               <span className="px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 font-black">
-                🛡 {board.luxalgo.trapGuardedRows} TRAP-GUARDED
+                🛡 {dualBoard.luxalgo.trapGuardedRows} TRAP-GUARDED
               </span>
             )}
-            {board.luxalgo.modeEdge?.winRatePct != null && board.luxalgo.modeEdge.n > 0 && (
+            {dualBoard.luxalgo.modeEdge?.winRatePct != null && dualBoard.luxalgo.modeEdge.n > 0 && (
               <span className="px-1.5 py-0.5 rounded border border-cyan-500/35 bg-cyan-500/10 text-cyan-200">
-                📊 EDGE {board.luxalgo.modeEdge.winRatePct}%W (n={board.luxalgo.modeEdge.n})
+                📊 EDGE {dualBoard.luxalgo.modeEdge.winRatePct}%W (n={dualBoard.luxalgo.modeEdge.n})
               </span>
             )}
           </div>
           <span className="text-[8px] text-indigo-200/80">
-            {board.luxalgo.remoteConnected
-              ? `MCP Live · ${board.luxalgo.remoteToolCount} tools`
-              : `In-Process Quant (${board.luxalgo.conceptsCount || 8} concepts)`}
+            {dualBoard.luxalgo.remoteConnected
+              ? `MCP Live · ${dualBoard.luxalgo.remoteToolCount} tools`
+              : `In-Process Quant (${dualBoard.luxalgo.conceptsCount || 8} concepts)`}
             {' · '}TP1 Full Close {auto?.closeAtTp1 !== false ? 'ON' : 'OFF'}
           </span>
         </div>
@@ -1892,6 +1962,69 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
           </div>
         )}
 
+        {/* ================= v21.55.0 DAILY PROFIT-BOOK + TODAY LOSS CAP (PAPER + LIVE alag) ================= */}
+        <div data-testid="mtf-daily-caps-bar" className="mt-2.5 pt-2.5 border-t border-amber-500/20 grid grid-cols-1 lg:grid-cols-2 gap-2.5 text-[10px] font-mono">
+          {([
+            {
+              key: 'paper' as const,
+              title: '🧪 PAPER DAILY CAPS · Virtual Wallet',
+              profit: paperProfitBookInput, setProfit: setPaperProfitBookInput,
+              loss: paperLossCapInput, setLoss: setPaperLossCapInput,
+              cap: auto?.dailyCapsPaper ?? auto?.dailyCaps?.paper ?? null,
+              accent: 'cyan',
+            },
+            {
+              key: 'live' as const,
+              title: '⚡ LIVE DAILY CAPS · CoinDCX Wallet',
+              profit: liveProfitBookInput, setProfit: setLiveProfitBookInput,
+              loss: liveLossCapInput, setLoss: setLiveLossCapInput,
+              cap: auto?.dailyCapsLive ?? auto?.dailyCaps?.live ?? null,
+              accent: 'amber',
+            },
+          ] as const).map((lane) => {
+            const stopped = lane.cap?.stopped === true;
+            const inr = (v: number) => `₹${Math.round(v).toLocaleString('en-IN')}`;
+            return (
+              <div key={lane.key} data-testid={`mtf-daily-caps-${lane.key}`} className={`rounded-xl border px-2.5 py-2 space-y-1.5 ${stopped ? 'border-rose-500/50 bg-rose-500/10' : lane.accent === 'cyan' ? 'border-cyan-500/30 bg-black/35' : 'border-amber-500/30 bg-black/35'}`}>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className={`font-black ${lane.accent === 'cyan' ? 'text-cyan-300' : 'text-amber-300'}`}>{lane.title}</span>
+                  {lane.cap ? (
+                    <span className={`text-[9px] font-bold ${lane.cap.realizedINR >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                      Today: {inr(lane.cap.realizedINR)}
+                      {lane.cap.profitTargetINR != null && ` / target ${inr(lane.cap.profitTargetINR)}`}
+                      {lane.cap.fixedLossCapINR != null && ` · loss ≤ ${inr(lane.cap.fixedLossCapINR)}`}
+                      {lane.cap.pctLossCapINR != null && ` · %cap ${inr(lane.cap.pctLossCapINR)}`}
+                    </span>
+                  ) : (
+                    <span className="text-[9px] text-slate-400">no caps set (0 = OFF)</span>
+                  )}
+                  {stopped && <span className="ml-auto px-1.5 py-0.5 rounded bg-rose-500/25 border border-rose-400/60 text-[9px] font-black text-rose-100">🛑 STOPPED — {lane.cap?.reason}</span>}
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-slate-400">Profit-book ₹</span>
+                  <input type="number" min={0} step={100} aria-label={`${lane.key} daily profit book INR`}
+                    value={lane.profit} onChange={e => lane.setProfit(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-24 bg-slate-900/80 border border-slate-500/40 rounded px-1.5 py-0.5 text-[11px] font-bold text-white" />
+                  <span className="text-slate-400">Today loss cap ₹</span>
+                  <input type="number" min={0} step={100} aria-label={`${lane.key} daily loss cap INR`}
+                    value={lane.loss} onChange={e => lane.setLoss(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-24 bg-slate-900/80 border border-slate-500/40 rounded px-1.5 py-0.5 text-[11px] font-bold text-white" />
+                  <button type="button" disabled={busy}
+                    onClick={() => void saveDailyCapsConfig(lane.key === 'paper'
+                      ? { paperProfitBook: lane.profit, paperLossCap: lane.loss }
+                      : { liveProfitBook: lane.profit, liveLossCap: lane.loss })}
+                    className="px-2 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 border border-amber-400/50 font-black cursor-pointer">
+                    Apply
+                  </button>
+                </div>
+                <div className="text-[8px] text-slate-400">
+                  Target ya loss cap hit hote hi nayi entries (auto + manual) band — khule trades deep-monitor me chalenge. Reset: agle desk-day (UTC midnight) par auto.
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
         {/* ================= DEDICATED ACTIVE-TRADE DEEP MONITOR PANEL (Sirf Active Traded Positions) ================= */}
         {activeTradedRows.length > 0 && (
           <div className="mt-2.5 pt-2.5 border-t border-emerald-500/30">
@@ -2066,28 +2199,28 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       </div>
 
       {/* ================= PHASE 3.3: 30-DAY MTF DIRECTION SCORECARD STRIP ================= */}
-      {board?.directionScorecard && (
+      {dualBoard?.directionScorecard && (
         <div data-testid="mtf-direction-scorecard" className="mt-2 rounded-xl border border-cyan-500/30 bg-slate-950/80 px-3 py-1.5 flex items-center justify-between flex-wrap gap-2 text-[9px] font-mono">
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-black text-cyan-300 uppercase">📊 MTF Direction Scorecard ({board.directionScorecard.windowDays}d):</span>
+            <span className="font-black text-cyan-300 uppercase">📊 MTF Direction Scorecard ({dualBoard.directionScorecard.windowDays}d):</span>
             <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700/70 text-slate-200">
-              Scans: <b>{board.directionScorecard.totalScans}</b> ({board.directionScorecard.resolvedCount} resolved · {board.directionScorecard.pendingCount} live)
+              Scans: <b>{dualBoard.directionScorecard.totalScans}</b> ({dualBoard.directionScorecard.resolvedCount} resolved · {dualBoard.directionScorecard.pendingCount} live)
             </span>
             <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 font-black">
-              Direction Hit: {board.directionScorecard.directionHitRate != null ? `${board.directionScorecard.directionHitRate}%` : 'calibrating…'}
+              Direction Hit: {dualBoard.directionScorecard.directionHitRate != null ? `${dualBoard.directionScorecard.directionHitRate}%` : 'calibrating…'}
             </span>
             <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 font-black">
-              T1 Hit: {board.directionScorecard.t1HitPct != null ? `${board.directionScorecard.t1HitPct}%` : '—'}
+              T1 Hit: {dualBoard.directionScorecard.t1HitPct != null ? `${dualBoard.directionScorecard.t1HitPct}%` : '—'}
             </span>
             <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/40 text-violet-200">
-              Avg R: {board.directionScorecard.avgR != null ? `${board.directionScorecard.avgR >= 0 ? '+' : ''}${board.directionScorecard.avgR}R` : '—'}
+              Avg R: {dualBoard.directionScorecard.avgR != null ? `${dualBoard.directionScorecard.avgR >= 0 ? '+' : ''}${dualBoard.directionScorecard.avgR}R` : '—'}
             </span>
             <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-200">
-              Wrong-Way: {board.directionScorecard.wrongWayRate != null ? `${board.directionScorecard.wrongWayRate}%` : '0%'}
+              Wrong-Way: {dualBoard!.directionScorecard.wrongWayRate != null ? `${dualBoard!.directionScorecard.wrongWayRate}%` : '0%'}
             </span>
           </div>
           <span className="text-[8px] text-slate-400">
-            {board.directionScorecard.calibrated ? '✓ Ledger-Calibrated (n ≥ 20)' : '⏳ Uncalibrated (<20 resolved scans)'}
+            {dualBoard!.directionScorecard.calibrated ? '✓ Ledger-Calibrated (n ≥ 20)' : '⏳ Uncalibrated (<20 resolved scans)'}
           </span>
         </div>
       )}
@@ -2096,7 +2229,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       <AccuracyFlagsPanel />
 
       {/* ================= v21.23.13 EARLY RADAR — leading setups BEFORE PAKKA verification ================= */}
-      {board?.earlyRadar && board.earlyRadar.length > 0 && (
+      {dualBoard?.earlyRadar && dualBoard.earlyRadar.length > 0 && (
         <div data-testid="mtf-early-radar" className="mt-2 rounded-xl border border-amber-500/35 bg-amber-500/5 px-3 py-2">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <span className="text-[10px] font-black text-amber-300 tracking-wider">
@@ -2107,7 +2240,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             </span>
           </div>
           <div className="mt-1.5 grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-            {board.earlyRadar.map(e => {
+            {dualBoard!.earlyRadar.map(e => {
               const isLong = e.side === 'LONG';
               const eIsUsd = e.quoteCcy === 'USDT' || e.quoteCcy === 'USD';
               const eCcy = eIsUsd ? '$' : '₹';
@@ -2141,7 +2274,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
       )}
 
       {/* ================= REAL-TIME CRYPTO TREND FOLLOW PULSE (BULLISH / BEARISH REGIME) ================= */}
-      {market !== 'INDIA' && market !== 'GLOBALFUTURES' && deskFilter !== 'EQUITY_SIM' && board?.cryptoPulse && board.cryptoPulse.totalScanned > 0 && (
+      {market !== 'INDIA' && market !== 'GLOBALFUTURES' && deskFilter !== 'EQUITY_SIM' && dualBoard?.cryptoPulse && dualBoard.cryptoPulse.totalScanned > 0 && (
         <div data-testid="mtf-crypto-pulse" className="mt-2 rounded-xl border border-cyan-500/30 bg-slate-950/70 p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap">
@@ -2151,34 +2284,34 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
               <span className="px-1.5 py-0.5 rounded text-[8px] font-mono border border-cyan-500/30 bg-cyan-500/10 text-cyan-200">
                 CRYPTO &amp; XAU/XAG ONLY
               </span>
-              <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-black border ${
-                board.cryptoPulse.majorChop
-                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
-                  : board.cryptoPulse.bullCount > board.cryptoPulse.bearCount
-                    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
-                    : board.cryptoPulse.bearCount > board.cryptoPulse.bullCount
-                      ? 'bg-rose-500/20 text-rose-200 border-rose-400/50'
+               <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-black border ${
+                 dualBoard!.cryptoPulse.majorChop
+                   ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                   : dualBoard!.cryptoPulse.bullCount > dualBoard!.cryptoPulse.bearCount
+                     ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                     : dualBoard!.cryptoPulse.bearCount > dualBoard!.cryptoPulse.bullCount
+                       ? 'bg-rose-500/20 text-rose-200 border-rose-400/50'
                       : 'bg-slate-700/40 text-slate-300 border-slate-500/40'
               }`}>
-                {board.cryptoPulse.marketVerdict}
+                {dualBoard!.cryptoPulse.marketVerdict}
               </span>
             </div>
             <div className="flex items-center gap-2 text-[10px] font-mono">
-              <span className="text-emerald-300 font-bold">BULL {board.cryptoPulse.marketBullishPct}% ({board.cryptoPulse.bullCount})</span>
+              <span className="text-emerald-300 font-bold">BULL {dualBoard!.cryptoPulse.marketBullishPct}% ({dualBoard!.cryptoPulse.bullCount})</span>
               <span className="text-slate-500">·</span>
-              <span className="text-rose-300 font-bold">BEAR {board.cryptoPulse.marketBearishPct}% ({board.cryptoPulse.bearCount})</span>
+              <span className="text-rose-300 font-bold">BEAR {dualBoard!.cryptoPulse.marketBearishPct}% ({dualBoard!.cryptoPulse.bearCount})</span>
               <span className="text-slate-500">·</span>
-              <span className="text-amber-300">CHOP {board.cryptoPulse.chopCount}/{board.cryptoPulse.totalScanned}</span>
+              <span className="text-amber-300">CHOP {dualBoard!.cryptoPulse.chopCount}/{dualBoard!.cryptoPulse.totalScanned}</span>
             </div>
           </div>
-          {board.cryptoPulse.majorChop && (
+          {dualBoard!.cryptoPulse.majorChop && (
             <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[10px] font-mono text-amber-200">
               ⚠ BTC &amp; ETH abhi SIDEWAYS / CHOP regime me hain — low ADX / low Efficiency Ratio ki wajah se choppy setups blocked/capped (≤74) hain. Clear SuperTrend breakout ka wait karein.
             </div>
           )}
-          {board.cryptoPulse.anchors.length > 0 && (
+          {dualBoard!.cryptoPulse.anchors.length > 0 && (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
-              {board.cryptoPulse.anchors.map(a => {
+              {dualBoard!.cryptoPulse.anchors.map(a => {
                 const liveAnchorQuote = resolveMtfLivePrice(livePrices, ssePrices, market, a);
                 const liveAnchorPx = liveAnchorQuote?.price ?? a.ltp;
                 const liveVsSt = liveAnchorPx != null && a.stTrigLine != null
@@ -2291,13 +2424,25 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
             const mainAiPct = Math.max(2, Math.min(100, mainAiScore ?? 0));
             // ✅ only when BOTH engines agree the row is tradeable: MTF gates
             // cleared AND the main ensemble signal is genuinely available.
-            const isAutoReady = r.autoEligible === true
-              && r.ensembleSignalAvailable === true
+            // STRONG rows carry `blockers` (not autoBlockers) and no
+            // ensembleSignalAvailable field — treat them as auto-ready
+            // when the strong gates passed (no blockers + trigger fired).
+            const isStrongRow = 'strongEligible' in r;
+            const strongReady = isStrongRow
+              && (r as unknown as { strongEligible?: boolean }).strongEligible === true
+              && Array.isArray((r as unknown as { blockers?: unknown[] }).blockers)
+              && ((r as unknown as { blockers?: unknown[] }).blockers as unknown[]).length === 0
               && (r.side === 'LONG' || r.side === 'SHORT')
               && r.triggerFired === true;
-            const autoBlockedLabel = r.ensembleSignalAvailable === false
-              ? 'AI ENSEMBLE NOT READY'
-              : (r.autoBlockers?.[0] || 'blocked');
+            const isAutoReady = strongReady || (r.autoEligible === true
+              && r.ensembleSignalAvailable === true
+              && (r.side === 'LONG' || r.side === 'SHORT')
+              && r.triggerFired === true);
+            const autoBlockedLabel = isStrongRow
+              ? (((r as unknown as { blockers?: string[] }).blockers || [])[0] || 'blocked')
+              : r.ensembleSignalAvailable === false
+                ? 'AI ENSEMBLE NOT READY'
+                : (r.autoBlockers?.[0] || 'blocked');
             const key = `${r.symbol}-${r.mode}`;
             const open = !!expanded[key];
             const canPaper = r.ok && !dirBlocked && (r.side === 'LONG' || r.side === 'SHORT') && p?.entry && p?.stopLoss && p?.t1
@@ -2522,6 +2667,14 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                       <span className={`px-1.5 py-0.5 rounded border text-[9px] font-black tracking-wider ${tierCls(r.tier)}`} title={(r.drivers || []).join(' · ') || 'MTF dual-timeframe fusion score (context 30% · trigger 25% · plan 20% · HTF bias 15% · board base 10%)'}>
                         {r.superScore ?? '—'} {r.tier}
                       </span>
+                      {r.labPromotion && r.labPromotion.delta !== 0 && (
+                        <span
+                          className={`px-1 py-0.5 rounded border text-[8px] font-black tracking-wider ${r.labPromotion.delta > 0 ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300' : 'border-rose-500/40 bg-rose-500/10 text-rose-300'}`}
+                          title={`★ Crypto Lab live-ready winner tilt ${r.labPromotion.delta > 0 ? '+' : ''}${r.labPromotion.delta} — ${r.labPromotion.hits.map(h => `${h.strategy} (${h.timeframe}) ${h.relation}${h.oosAvgR != null ? ` · OOS ${h.oosAvgR}R` : ''}`).join(', ')} — soft score tilt only, no hard gate.`}
+                        >
+                          ★ LAB {r.labPromotion.delta > 0 ? '+' : ''}{r.labPromotion.delta}
+                        </span>
+                      )}
                       {/* P3 display-only "near-STRONG" marker: rows 75–79 are one
                           additive bonus / cloud-CONFIRM away from STRONG (80+).
                           Pure watchlist hint — it changes no score or execution. */}
@@ -2853,6 +3006,11 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
                     {(r.drivers || []).map((d, i) => (
                       <div key={i} className="text-[9px] font-mono text-slate-400">· {d}</div>
                     ))}
+                    {r.labPromotion && r.labPromotion.delta !== 0 && (
+                      <div className="text-[9px] font-mono text-violet-300/90">
+                        ★ Crypto Lab promotion {r.labPromotion.delta > 0 ? '+' : ''}{r.labPromotion.delta} — {r.labPromotion.hits.map(h => `${h.strategy} (${h.timeframe}) ${h.relation}${h.oosN != null ? ` · OOS ${h.oosAvgR}R · n=${h.oosN}` : ''}`).join(' · ')}
+                      </div>
+                    )}
                     {(r.gates || []).length > 0 && (
                       <div className="text-[9px] font-mono text-amber-300/80">gates: {(r.gates || []).join(' · ')}</div>
                     )}

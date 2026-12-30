@@ -32,6 +32,7 @@ import {
   ingestAngelParsedTick,
   resolveAngelOptionContract,
   angelPublicStatus,
+  angelFunds,
   angelScripMasterStatus,
   getAngelContractTick,
   getAngelHubSnapshot,
@@ -95,6 +96,8 @@ export const DEFAULT_NSE_FNO_CFG = {
   liveArmedAt: null,
   underlyings: { NIFTY: true, SENSEX: true },
   lotsPerTrade: 1,
+  manualWalletINR: 0,   // operator-entered free margin when Angel rms/limits is blocked (0 = unset)
+  manualWalletAt: null,
   maxOpenPositions: 2,
   maxPerUnderlying: 1,
   dailyMaxTrades: 6,
@@ -103,6 +106,7 @@ export const DEFAULT_NSE_FNO_CFG = {
   minAiScore: 80,
   requireStrongBoard: true,
   allowPaperOnModelChain: false,
+  sensexLiveReadyGate: true, // Bot Lab live-ready proof gate for SENSEX paper entries (false = operator opt-out, normal minAiScore floor)
   cooldownMin: 15,
   postSlLockoutMin: 30,          // 🔒 Post-SL lockout — same underlying+side, measured from EXIT time (max of cooldownMin vs this)
   productType: 'INTRADAY', // 'INTRADAY' | 'MARGIN' (-> CARRYFORWARD on Angel One)
@@ -112,7 +116,54 @@ export const DEFAULT_NSE_FNO_CFG = {
   adverseProtectiveExit: 'enforce', // 🛡 APX ON ('enforce') | ⚪ shadow — 2026-12-25: paper audit, 17 FNO_GUARD + 1 APX_CUT ₹-thousands bleed from -1R bleed; enforce cuts confirmed-contra red trades at -0.35R/-0.22R never-green
   ucFlipReverse: true,          // 🔁 UC-FLIP ON — confirmed opposite Strong Signal flips & reverses
   profitBookPerLotINR: 600,     // 💰 Manual Profit Book ₹/lot (0 = OFF, default ₹600/lot in ₹500–700 zone)
+  // 🧾 FEE-AWARE COST GATE: entry block if round-trip charges > this fraction
+  // of 1R (per-lot SL risk). Ledger: INDIA cost/risk avg 142.7% of 1R.
+  // 0.30 = hard gate; 0 = OFF (legacy: score cap 76 only).
+  maxEntryCostR: 0.30,
+  // v21.58 [TREND-FLIP PAUSE]: when the index trend (SuperTrend 5m/15m
+  // + VWAP side + trendFollow.dir) flips against the card's side, NEW
+  // entries pause for flipPauseMin — a trend flip is a regime change,
+  // not a retest. 0 = OFF (legacy). Persisted value 10 in prod config.
+  flipPauseMin: 10,
 };
+
+export const FLIP_PAUSE_DEFAULT_MIN = 10;
+export const FLIP_PAUSE_MAX_MIN = 60;
+/**
+ * Pure trend-flip pause decision (unit-testable, no I/O).
+ * A flip = spot on the OPPOSITE side of the ST(5m) line AND VWAP from
+ * the card's side (same ultra-fast test as the spot invalidation
+ * guard), OR the board's trendFollow.dir explicitly opposite.
+ * Returns { paused, reason, freshFlip } — freshFlip is true when a
+ * SuperTrend 5m/15m freshFlip flag is set (entry window is widest
+ * right at the flip).
+ */
+export function fnoTrendFlipPause(candidate, indexSnap, opts = {}) {
+  const pauseMin = Number(opts.pauseMin);
+  if (!(pauseMin > 0) || !candidate || !indexSnap) return { paused: false, reason: null, freshFlip: false };
+  const sideSign = String(candidate.type || '').toUpperCase() === 'PE' ? -1 : 1;
+  const ml = indexSnap?.marketLab;
+  const st5 = ml?.indicators?.superTrend5m;
+  const st15 = ml?.indicators?.superTrend15m;
+  const spot = Number(indexSnap?.spot) > 0 ? Number(indexSnap.spot) : null;
+  const vwap = Number(ml?.vwap) > 0 ? Number(ml.vwap) : null;
+  const freshFlip = Boolean(st5?.freshFlip || st15?.freshFlip);
+  const st5Line = Number(st5?.line) > 0 ? Number(st5.line) : null;
+  const bothOpposite = spot != null && st5Line != null && vwap != null && (
+    (sideSign === 1 && spot < st5Line * 0.9997 && spot < vwap * 0.9997)
+    || (sideSign === -1 && spot > st5Line * 1.0003 && spot > vwap * 1.0003)
+  );
+  const tfDir = Number(ml?.trendFollow?.dir) || 0;
+  const tfOpposite = tfDir !== 0 && tfDir === -sideSign && ml?.trendFollow?.isChop !== true;
+  if (!bothOpposite && !tfOpposite) return { paused: false, reason: null, freshFlip };
+  return {
+    paused: true,
+    reason: bothOpposite
+      ? `trend flip: spot ${spot} opposite ST(5m) ${st5Line} & VWAP ${vwap} — entries paused ${pauseMin}m`
+      : `trend flip: trendFollow.dir ${tfDir} opposite ${sideSign === 1 ? 'CE' : 'PE'} — entries paused ${pauseMin}m`,
+    freshFlip,
+  };
+}
 
 function defaultState(day = istDateStr()) {
   return {
@@ -125,12 +176,32 @@ function defaultState(day = istDateStr()) {
     cooldowns: {},
     exitCooldowns: {},
     setupResets: {},
+    flipPauses: {},
     livePositions: [],
     events: [],
   };
 }
 
 let _lockChain = Promise.resolve();
+// Live-order circuit breaker: when Angel One rejects a placeOrder for a
+// persistent account-level reason (unregistered IP, insufficient
+// margin), the sniper retries every ~2.5s and floods LIVE_FAILED.
+// Pause live attempts for LIVE_BREAKER_MS after such a reject; entry
+// is blocked at the top of _openLiveOption while the breaker is open.
+let _liveBreakerUntil = 0;
+let _liveBreakerReason = null;
+const LIVE_BREAKER_MS = 5 * 60_000;
+function _liveBreakerOpen() { return Date.now() < _liveBreakerUntil; }
+function _tripLiveBreaker(reason) {
+  _liveBreakerUntil = Date.now() + LIVE_BREAKER_MS;
+  _liveBreakerReason = String(reason || 'unknown').slice(0, 120);
+}
+function _isPersistentLiveReject(msg) {
+  // Angel unregistered-IP is AG7002 (message variants seen: "IP address
+  // is not registered" / "not a registered IP" / "unregistered IP").
+  return /AG7002|AG1031|AG8002|not a registered IP|unregistered IP|IP address (is )?not registered|insufficient margin|session expired/i.test(String(msg || ''));
+}
+
 function _withLock(fn) {
   const next = _lockChain.then(fn);
   _lockChain = next.then(() => {}, () => {});
@@ -163,6 +234,7 @@ export function loadNseFnoState() {
     cooldowns: (s?.cooldowns && typeof s.cooldowns === 'object') ? s.cooldowns : {},
     exitCooldowns: (s?.exitCooldowns && typeof s.exitCooldowns === 'object') ? s.exitCooldowns : {},
     setupResets: (s?.setupResets && typeof s.setupResets === 'object') ? s.setupResets : {},
+    flipPauses: (s?.flipPauses && typeof s.flipPauses === 'object') ? s.flipPauses : {},
     livePositions: Array.isArray(s?.livePositions) ? s.livePositions : [],
     events: Array.isArray(s?.events) ? s.events.slice(-80) : [],
   };
@@ -174,6 +246,7 @@ export function loadNseFnoState() {
     base.cooldowns = {};
     base.exitCooldowns = {};
     base.setupResets = {};
+    base.flipPauses = {};
   }
   return base;
 }
@@ -216,17 +289,28 @@ export function updateNseFnoConfig(patch = {}) {
     else if (fallback != null) next[key] = fallback;
   };
   numClamp('lotsPerTrade', 1, 25);
+  if (patch.manualWalletINR != null) {
+    const v = Number(patch.manualWalletINR);
+    if (Number.isFinite(v)) { next.manualWalletINR = Math.max(0, Math.min(10_000_000, Math.round(v))); next.manualWalletAt = Date.now(); }
+  }
   numClamp('maxOpenPositions', 1, 6);
   numClamp('maxPerUnderlying', 1, 3);
   numClamp('dailyMaxTrades', 1, 30);
+  numClamp('flipPauseMin', 0, FLIP_PAUSE_MAX_MIN);
   numClamp('dailyMaxLossINR', 500, 500_000);
   numClamp('maxOrderNotionalINR', 1000, 1_000_000);
   numClamp('minAiScore', 60, 95);
   numClamp('cooldownMin', 1, 120);
+  // maxEntryCostR is a float (0..1 R); clamp manually.
+  if (patch.maxEntryCostR != null) {
+    const v = Number(patch.maxEntryCostR);
+    if (Number.isFinite(v)) next.maxEntryCostR = Math.max(0, Math.min(1, v));
+  }
   numClamp('postSlLockoutMin', 0, 240);
 
   if (typeof patch.requireStrongBoard === 'boolean') next.requireStrongBoard = patch.requireStrongBoard;
   if (typeof patch.allowPaperOnModelChain === 'boolean') next.allowPaperOnModelChain = patch.allowPaperOnModelChain;
+  if (typeof patch.sensexLiveReadyGate === 'boolean') next.sensexLiveReadyGate = patch.sensexLiveReadyGate;
   if (typeof patch.sniperMode === 'boolean') next.sniperMode = patch.sniperMode;
   if (typeof patch.ucFlipReverse === 'boolean') next.ucFlipReverse = patch.ucFlipReverse;
   if (patch.preTp1Trail !== undefined) {
@@ -555,6 +639,28 @@ export const FNO_RISK_LIMITS = Object.freeze({
   correlatedBucket: Object.freeze({ NIFTY: 'INDIA_INDEX', SENSEX: 'INDIA_INDEX' }),
 });
 
+/**
+ * Wallet source resolution (pure, unit-testable): live API wallet
+ * (angelFunds) wins; when Angel rms/limits is WAF-blocked, fall back to
+ * the operator-entered manualWalletINR. Returns a normalized
+ * { ok, available, used, net, source, fetchedAt } or null.
+ */
+export function resolveFnoWallet(cfg, apiWallet = null) {
+  if (apiWallet?.ok && Number(apiWallet.available) > 0) {
+    return { ...apiWallet, source: 'angel-rms-limits' };
+  }
+  const manual = Number(cfg?.manualWalletINR);
+  if (Number.isFinite(manual) && manual > 0) {
+    return { ok: true, available: manual, used: null, net: manual, source: 'manual', fetchedAt: cfg?.manualWalletAt || null };
+  }
+  // No API wallet and no manual wallet → UNVERIFIED. Callers that
+  // authorize real orders (e.g. _openLiveOption) must fail CLOSED on
+  // this; the old seed fallback sized live lots against invented funds
+  // (maxOrderNotionalINR is a CAP, not a balance). Status display still
+  // surfaces `available: 0 / source: 'seed'` so the UI shows the cap
+  // as an estimate, never as real money.
+  return { ok: false, available: 0, used: null, net: null, source: 'seed', fetchedAt: null };
+}
 export function computeFnoRiskCaps(cfg = {}) {
   const daily = Math.max(0, Number(cfg?.dailyMaxLossINR) || 0);
   return {
@@ -614,6 +720,68 @@ export function computePaperFnoDayNetPnl(closedToday = []) {
     net += Number.isFinite(netPnl) ? netPnl : (Number(t.realizedPnl) || 0);
   }
   return +net.toFixed(2);
+}
+
+// v21.56+ [PAPER AUTO GATES — LEDGER-MEASURED]: pure gate helpers, shared
+// by the auto-pick loop (inline) and unit tests. The 22-trade ledger
+// favoured ≥90 (net +₹2,576 vs <90 −₹7,494) — but the floor is now
+// OPERATOR-OWNED: minAiScore in config is honoured as-is (clamped
+// 40–99). The earlier hard 90 floor made tab edits to 80 silently
+// ineffective ("minScore 90" stayed in decisions) — operator choice
+// wins; the deep-SL ≤30% gate (11 deep stops netted −₹6,716 vs 11
+// shallow stops +₹1,799) stays hard for PAPER. LIVE keeps its own
+// 80 hard floor.
+export const FNO_PAPER_MIN_SCORE = 80; // default only — config.minAiScore rules
+export const FNO_PAPER_MAX_SL_PCT = 30;
+export function fnoAutoMinScore(cfg = {}) {
+  if (cfg?.mode === 'live') return Math.max(80, Number(cfg.minAiScore) || 80);
+  const v = Number(cfg.minAiScore);
+  return Number.isFinite(v) ? Math.min(99, Math.max(40, v)) : FNO_PAPER_MIN_SCORE;
+}
+export function fnoPaperSlPctOk(candidate, cfg = {}) {
+  if (cfg?.mode !== 'paper') return true;
+  const entry = Number(candidate?.entry);
+  const sl = Number(candidate?.stopLoss);
+  if (!(entry > 0) || !(sl > 0)) return true;
+  return Math.abs(entry - sl) / entry * 100 <= FNO_PAPER_MAX_SL_PCT;
+}
+// v21.57+ [BOT-LAB LIVE-READY GATE]: Bot Lab (fno-backtest) is the
+// proof layer for F&O strategies — a symbol with ZERO live-ready
+// strategies has no strategy with IS + OOS + fold-stability proof.
+// SENSEX currently has 0 live-ready (best: 1d donchian, IS avgR −0.36,
+// OOS +0.27 only on the last fold — luck, not edge), so PAPER auto
+// entries for SENSEX are BLOCKED until a strategy earns live-ready
+// status (or the operator opts out with SENSEX_MIN_SCORE=0 /
+// FNO_SENSEX_NO_LIVE_READY=0). Live mode is unaffected (operator-armed).
+// Reads the persisted fno-backtest-latest.json — never a fresh
+// backtest on the entry path.
+export const FNO_SENSEX_MIN_SCORE = 95;
+export function fnoSensexLiveReadyGateEnabled(cfg = {}) {
+  if (cfg?.mode !== 'paper') return false;
+  if (cfg?.sensexLiveReadyGate === false) return false; // operator opt-out via UI config
+  const env = String(process.env.FNO_SENSEX_NO_LIVE_READY || '').trim().toLowerCase();
+  if (['0', 'false', 'off', 'no'].includes(env)) return false;
+  return true;
+}
+function _fnoSensexLiveReady() {
+  try {
+    const latest = loadJSON('fno-backtest-latest.json', null, { readOnly: true });
+    const sensex = (latest?.runs || []).find((r) => r.symbol === 'SENSEX');
+    if (!sensex) return null; // unknown — never invent a proof state
+    return (sensex.liveReady || []).length > 0;
+  } catch { return null; }
+}
+export function fnoSensexPaperScoreFloor(cfg = {}) {
+  if (!fnoSensexLiveReadyGateEnabled(cfg)) return FNO_PAPER_MIN_SCORE;
+  const env = String(process.env.FNO_SENSEX_MIN_SCORE || '').trim();
+  if (env) {
+    const floor = Number(env);
+    if (Number.isFinite(floor) && floor > 0) return Math.max(FNO_PAPER_MIN_SCORE, floor);
+    return FNO_PAPER_MIN_SCORE; // explicit 0 / invalid → operator opted out
+  }
+  if (_fnoSensexLiveReady() === true) return FNO_PAPER_MIN_SCORE; // proven — normal floor
+  if (_fnoSensexLiveReady() === null) return FNO_SENSEX_MIN_SCORE; // unknown → strict 95, never fully block
+  return null; // no live-ready proof → blocked (null = no floor passes)
 }
 
 /**
@@ -705,7 +873,9 @@ function _isNseFnoCooldownBlocked(state, cfg, symbol, optType, nowMs = Date.now(
 /** True when the board currently carries a qualifying setup for symbol+side. */
 function _hasQualifyingSetupForSide(trades, cfg, symbol, optType) {
   const mode = cfg.mode === 'live' ? 'live' : 'paper';
-  const minScore = mode === 'live' ? Math.max(80, cfg.minAiScore) : cfg.minAiScore;
+  // Same floor as the pick loop (v21.56+): a <90 paper card must not
+  // count as a "fresh setup" that clears a post-SL reset.
+  const minScore = fnoAutoMinScore(cfg);
   return (Array.isArray(trades) ? trades : []).some((c) => {
     if (!c || c.symbol !== symbol || c.type !== optType) return false;
     if (mode === 'live') {
@@ -997,6 +1167,9 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
   const globalCfg = loadConfig();
   if (globalCfg.killSwitch) return { ok: false, error: 'Global Kill Switch is ON' };
   if (!angelConnected()) return { ok: false, error: 'Angel One SmartAPI not connected' };
+  if (_liveBreakerOpen()) {
+    return { ok: false, error: `Live circuit breaker open (${Math.ceil((_liveBreakerUntil - Date.now()) / 1000)}s) — last reject: ${_liveBreakerReason}` };
+  }
 
   const dte = candidate.dte ?? (candidate.expiry ? daysToExpiry(candidate.expiry) : null);
   const win = isEntryWindowOpen(dte);
@@ -1038,6 +1211,29 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
   watchAngelOptionContracts([contract]);
 
   const lotSize = contract.lotSize || candidate.lotSize || (candidate.symbol === 'SENSEX' ? 20 : 75);
+  const lv0 = recomputeLevelsFromLtp(liveLtp, candidate.entry, candidate.stopLoss, candidate.target);
+
+  // Wallet-based sizing BEFORE qty/notional are fixed: API wallet
+  // (angelFunds) preferred; operator manualWalletINR fallback when
+  // Angel rms/limits is blocked. NO seed fallback — an unverified
+  // wallet blocks the live order (fail closed). Lots are clamped DOWN
+  // to what the wallet can fund (notional AND SL risk), never up.
+  const wallet = resolveFnoWallet(cfg, await angelFunds().catch(() => null));
+  if (!wallet?.ok || !(Number(wallet.available) > 0)) {
+    return { ok: false, error: `Broker wallet unverified (Angel rms/limits blocked, no manual wallet set) — live order blocked until funds verify` };
+  }
+  const perLotNotional = r2(liveLtp * lotSize);
+  const perLotRisk = Math.max(0, (liveLtp - lv0.stopLoss) * lotSize);
+  const maxLotsByWallet = Math.max(0, Math.min(
+    perLotNotional > 0 ? Math.floor(wallet.available / perLotNotional) : 0,
+    perLotRisk > 0 ? Math.floor(wallet.available / perLotRisk) : 0,
+  ));
+  if (maxLotsByWallet < 1) {
+    return { ok: false, error: `Broker wallet ₹${wallet.available} cannot fund even 1 lot (notional/lot ₹${perLotNotional}, SL risk/lot ₹${r2(perLotRisk)}) — fund account or lower lots` };
+  }
+  if (lots > maxLotsByWallet) {
+    lots = maxLotsByWallet;
+  }
   const qty = lots * lotSize;
   const notional = r2(liveLtp * qty);
   if (notional > cfg.maxOrderNotionalINR) {
@@ -1067,7 +1263,7 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
     return { ok: false, error: `Daily live F&O loss cap hit (₹${dayRealized})` };
   }
 
-  const lv = recomputeLevelsFromLtp(liveLtp, candidate.entry, candidate.stopLoss, candidate.target);
+  const lv = lv0;
 
   if (loadConfig().killSwitch) return { ok: false, error: 'Kill switch active' };
   if (automatic) {
@@ -1110,6 +1306,7 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
       productType: cfg.productType || 'INTRADAY',
     });
   } catch (e) {
+    if (_isPersistentLiveReject(e?.message || e)) _tripLiveBreaker(e?.message || e);
     pushEvent(state, { kind: 'LIVE_FAILED', symbol: candidate.symbol, contract: contract.tradingSymbol, reason: e?.message || String(e) });
     saveNseFnoState(state);
     return { ok: false, error: `Angel One F&O order rejected: ${e?.message || e}` };
@@ -1156,10 +1353,34 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
       target1: lv.target1,
       target2: lv.target2,
       peakPrice: lv.entry,
-      entryOrderId: entryResp?.orderId || null,
+      entryOrderId,
       slOrderId: null,
       openedAt: Date.now(),
       note: `Fill verification timed out (${verify.status}) — verify in Angel One before managing`,
+    };
+    state.livePositions.push(unknownRow);
+    pushEvent(state, { kind: 'LIVE_UNKNOWN', symbol: candidate.symbol, contract: contract.tradingSymbol, reason: unknownRow.note });
+    saveNseFnoState(state);
+    return { ok: false, error: unknownRow.note, position: unknownRow };
+  }
+
+  // Partial fill: only a fully-filled qty may be booked as a position
+  // with a full-qty SL. A partial fill would leave the remainder
+  // unprotected (or the SL over-covering) — go UNKNOWN for reconcile.
+  if (verify.status === 'PART_TRADED' && Number.isFinite(Number(verify.filledQty)) && Number(verify.filledQty) > 0 && Number(verify.filledQty) < Number(qty)) {
+    const unknownRow = {
+      id: `fno-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      day: istDateStr(), status: 'UNKNOWN', mode: 'live', broker: 'angelone',
+      underlying: candidate.symbol, name: candidate.name,
+      tradingSymbol: contract.tradingSymbol, token: contract.token,
+      exchange: contract.exchange, exchangeSegment: contract.exchange === 'BFO' ? 'BSE_FNO' : 'NSE_FNO',
+      expiry: contract.expiry || candidate.expiry, dte, strike: candidate.strike,
+      optType: candidate.type, lots, initialLots: lots, lotSize, qty,
+      entryPrice: verify.avgPrice || lv.entry, sl: lv.stopLoss, initialSl: lv.stopLoss,
+      initialRisk: lv.risk, target1: lv.target1, target2: lv.target2,
+      peakPrice: lv.entry, entryOrderId,
+      slOrderId: null, openedAt: Date.now(),
+      note: `Partial fill ${verify.filledQty}/${qty} — verify in Angel One before managing`,
     };
     state.livePositions.push(unknownRow);
     pushEvent(state, { kind: 'LIVE_UNKNOWN', symbol: candidate.symbol, contract: contract.tradingSymbol, reason: unknownRow.note });
@@ -1193,6 +1414,29 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
   } catch (e) {
     slNote = `SL order failed (${e?.message || e}) — tick watcher guarding`;
   }
+  if (!slOrderId) {
+    // Entry filled but protective SL is NOT confirmed armed. Record as
+    // UNKNOWN (not OPEN) so the reconciler re-checks the broker book
+    // instead of trusting a local position whose stop may not exist.
+    const unknownRow = {
+      id: `fno-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      day: istDateStr(), status: 'UNKNOWN', mode: 'live', broker: 'angelone',
+      underlying: candidate.symbol, name: candidate.name,
+      tradingSymbol: contract.tradingSymbol, token: contract.token,
+      exchange: contract.exchange, exchangeSegment: contract.exchange === 'BFO' ? 'BSE_FNO' : 'NSE_FNO',
+      expiry: contract.expiry || candidate.expiry, dte, strike: candidate.strike,
+      optType: candidate.type, lots, initialLots: lots, lotSize, qty,
+      entryPrice: finalLv.entry, sl: finalLv.stopLoss, initialSl: finalLv.stopLoss,
+      initialRisk: finalLv.risk, target1: finalLv.target1, target2: finalLv.target2,
+      peakPrice: finalLv.entry, entryOrderId,
+      slOrderId: null, openedAt: Date.now(),
+      note: `Entry filled but SL not armed (${slNote}) — verify in Angel One before managing`,
+    };
+    state.livePositions.push(unknownRow);
+    pushEvent(state, { kind: 'LIVE_UNKNOWN', symbol: candidate.symbol, contract: contract.tradingSymbol, reason: unknownRow.note });
+    saveNseFnoState(state);
+    return { ok: false, error: unknownRow.note, position: unknownRow };
+  }
 
   const pos = {
     id: `fno-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1224,7 +1468,7 @@ async function _openLiveOption(candidate, lots, cfg, state, automatic = false) {
     trailing: null,
     peakPrice: finalLv.entry,
     bookedPnlINR: 0,
-    entryOrderId: entryResp?.orderId || null,
+    entryOrderId,
     slOrderId,
     slNote,
     score: candidate.fusedScore ?? candidate.aiScore,
@@ -1275,9 +1519,17 @@ export async function executeNseFnoOrder(deps, reqBody = {}, sendTelegram = null
     }
 
     if (mode === 'live') {
+      // TWO-STEP ARMING (invariant): the LIVE config must already be
+      // armed via updateNseFnoConfig (mode:'live' + liveArmedAt +
+      // connected Angel). A request-local phrase must NEVER be able to
+      // place a real order on its own — the phrase only confirms an
+      // already-armed config.
+      if (!(cfg.mode === 'live' && cfg.liveArmedAt)) {
+        return { ok: false, error: 'LIVE order blocked — arm LIVE mode first (Config → mode LIVE + type LIVE). Request phrase alone cannot arm.' };
+      }
       const phrase = String(reqBody?.confirmPhrase || '').trim().toUpperCase();
-      if (!(cfg.mode === 'live' && cfg.liveArmedAt) && phrase !== 'LIVE') {
-        return { ok: false, error: 'LIVE order blocked — arm LIVE mode (type LIVE) first' };
+      if (phrase !== 'LIVE') {
+        return { ok: false, error: 'LIVE order blocked — confirm with phrase LIVE' };
       }
       if (!candidate.strongBoardQualified) {
         return { ok: false, error: `LIVE blocked — ${candidate.name} is ${candidate.tier} (score ${candidate.fusedScore}), Strong Board qualification required` };
@@ -1645,8 +1897,12 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
             });
             p.slOrderId = newSl?.orderId || null;
           } catch { /* watcher guards */ }
-          p.sl = beSl;
-          p.trailing = 'BE';
+          // Only claim the BE stop when the broker confirmed it — a null
+          // order id means the SL is NOT armed; keep the old stop.
+          if (p.slOrderId) {
+            p.sl = beSl;
+            p.trailing = 'BE';
+          }
         }
       }
 
@@ -1682,9 +1938,12 @@ export async function watchNseFnoLivePositions(sendTelegram = null, deps = null)
             });
             p.slOrderId = newSl?.orderId || null;
           } catch { /* watcher still guards */ }
-          p.sl = decision.proposedSl;
-          p.trailing = decision.trailKind || 'TRAIL';
-          pushEvent(state, { kind: 'LIVE_TRAIL', symbol: p.underlying, contract: p.tradingSymbol, sl: decision.proposedSl, reason: `${p.trailing} moved SL to ₹${decision.proposedSl}` });
+          // Only claim the trailed stop when the broker confirmed it.
+          if (p.slOrderId) {
+            p.sl = decision.proposedSl;
+            p.trailing = decision.trailKind || 'TRAIL';
+            pushEvent(state, { kind: 'LIVE_TRAIL', symbol: p.underlying, contract: p.tradingSymbol, sl: decision.proposedSl, reason: `${p.trailing} moved SL to ₹${decision.proposedSl}` });
+          }
         }
       }
 
@@ -1980,7 +2239,12 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
     if (istMin < 9 * 60 + 20) {
       return { ok: true, idle: 'pre-0920-noise-filter', mode: cfg.mode };
     }
-    const modeEntriesToday = cfg.mode === 'live' ? state.liveEntriesToday : state.paperEntriesToday;
+    // v21.56+ [AUTO-ONLY QUOTA]: `paperEntriesToday` counts manual opens
+    // too (they increment it in _openPaperOption callers), so an active
+    // manual user starved the auto engine — 2026-12-28: 9 manual + 6 auto
+    // = 15/15 quota and the auto loop stopped scanning entirely. The
+    // auto loop's quota must count only AUTO entries (`autoTradesToday`).
+    const modeEntriesToday = cfg.mode === 'live' ? state.liveEntriesToday : state.autoTradesToday;
     if (modeEntriesToday >= cfg.dailyMaxTrades) {
       return { ok: true, idle: 'daily-quota-done', tradesToday: modeEntriesToday, mode: cfg.mode };
     }
@@ -2040,7 +2304,16 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       return { ok: true, idle: 'max-open-positions', openCount: autoModeOpen.length };
     }
 
-    const minScore = cfg.mode === 'live' ? Math.max(80, cfg.minAiScore) : cfg.minAiScore;
+    // v21.56+ [PAPER SCORE FLOOR 90 + DEEP-SL GATE]: see
+    // fnoAutoMinScore / fnoPaperSlPctOk — ledger-measured, paper-only.
+    const minScore = fnoAutoMinScore(cfg);
+    const slPctOk = (c) => fnoPaperSlPctOk(c, cfg);
+    // FEE-AWARE COST GATE (hard re-check at entry): board scores with the
+    // same cap, but re-verify here so a stale board snapshot or manual
+    // board call can never open a cost-toxic trade. costR > maxEntryCostR
+    // (0 disables) = skip candidate, try next.
+    const maxCostR = Number(cfg.maxEntryCostR);
+    const costGateOn = Number.isFinite(maxCostR) && maxCostR > 0;
     const pickCaps = computeFnoRiskCaps(cfg);
     // Risk budget still sees ALL open F&O positions (manual included).
     const modeOpen = cfg.mode === 'live' ? liveOpen : fnoPaperOpen;
@@ -2063,8 +2336,85 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       return true;
     };
 
+    // v21.58 [TREND-FLIP PAUSE]: superfast regime-change gate. Uses the
+    // LIVE spot + ST(5m)/VWAP from the board snapshot (freshest 5s
+    // cache, not the 20s tick), so a flip is caught on the tick
+    // right after it happens. A fresh ST flip is an absolute block
+    // for this candidate; a sustained flip pauses it for flipPauseMin
+    // (stamped in state.flipPauses so the next ticks also skip it
+    // even if the ST line re-joins). Applies to PAPER and LIVE.
+    const flipPauseMin = Number(cfg.flipPauseMin) > 0 ? Number(cfg.flipPauseMin) : 0;
+    const flipPauseOk = (c) => {
+      if (!flipPauseMin || !board?.indices?.[c.symbol]) return true;
+      const d = fnoTrendFlipPause(c, board.indices[c.symbol], { pauseMin: flipPauseMin });
+      if (!d.paused) return true;
+      if (d.freshFlip) {
+        pushEvent(state, { kind: 'FLIP_PAUSE', symbol: c.symbol, contract: c.name, reason: d.reason });
+        return false;
+      }
+      if (!state.flipPauses || typeof state.flipPauses !== 'object') state.flipPauses = {};
+      const until = Number(state.flipPauses[c.symbol]) || 0;
+      if (until > Date.now()) return false;
+      state.flipPauses[c.symbol] = Date.now() + flipPauseMin * 60_000;
+      pushEvent(state, { kind: 'FLIP_PAUSE', symbol: c.symbol, contract: c.name, reason: d.reason });
+      return false;
+    };
+    // v21.58+ [GATE DIAGNOSTICS]: when no pick clears, record the FIRST failing
+    // gate per candidate (same order as the pick predicate) so "none cleared"
+    // is debuggable from lastDecision alone. Pure reads only — flip/risk side
+    // effects stay inside flipPauseOk / pickRiskOk, never re-run here.
+    const _diagFlipBlocked = (c) => {
+      if (!flipPauseMin || !board?.indices?.[c.symbol]) return false;
+      if (fnoTrendFlipPause(c, board.indices[c.symbol], { pauseMin: flipPauseMin }).paused) return true;
+      return (Number(state.flipPauses?.[c.symbol]) || 0) > Date.now();
+    };
+    const _diagRiskFail = (c) => {
+      if (!(pickCaps.dailyMaxLossINR > 0)) return false;
+      const r = computeFnoCandidateRiskINR(c, cfg.lotsPerTrade);
+      if (r <= 0) return false;
+      return r > pickCaps.perTradeMaxRiskINR || modeOpenRiskINR + r > pickCaps.combinedOpenRiskMaxINR;
+    };
+    const _gateDiag = () => trades.map((c) => {
+      const reasons = [];
+      if (!cfg.underlyings?.[c.symbol]) reasons.push('underlying-off');
+      if (_diagFlipBlocked(c)) reasons.push('flip-pause');
+      if (cfg.mode === 'live') {
+        if (!c.strongBoardQualified) reasons.push('not-strong-board');
+        if (!c.liveEligibleNow) reasons.push('not-live-eligible');
+      } else {
+        if (cfg.requireStrongBoard && !c.strongBoardQualified) reasons.push('not-strong-board');
+        if (!cfg.allowPaperOnModelChain && !c.liveChain) reasons.push('no-live-chain');
+        if (!c.paperEligibleNow) reasons.push('not-paper-eligible');
+      }
+      if (!Number.isFinite(Number(c.fusedScore)) || (c.fusedScore || 0) < minScore) reasons.push(`score ${c.fusedScore ?? '—'} < ${minScore}`);
+      if (cfg.mode === 'paper' && String(c.symbol).toUpperCase() === 'SENSEX') {
+        const sFloor = fnoSensexPaperScoreFloor(cfg);
+        if (sFloor == null || (c.fusedScore || 0) < sFloor) reasons.push(sFloor == null ? 'sensex-live-ready-block' : `score ${c.fusedScore ?? '—'} < sensex-floor ${sFloor}`);
+      }
+      if (!slPctOk(c)) reasons.push('sl-pct>30');
+      if (costGateOn) {
+        const est = c.costEstimate && Number.isFinite(Number(c.costEstimate.costR))
+          ? c.costEstimate
+          : computeOptionCostEstimate({
+            venue: c.symbol === 'SENSEX' ? 'BSE' : 'NSE',
+            entry: c.entry || c.ltp, target: c.target || c.target1, lotSize: c.lotSize,
+            perLotRisk: c.perLotRisk, maxCostR,
+          });
+        if (!est.costOk) reasons.push(`costR ${est.costR ?? '—'} > ${maxCostR}`);
+      }
+      if (!isEntryWindowOpen(c.dte).ok) reasons.push('entry-window-closed');
+      if (!freshEntriesAllowedFor('INDIA', { isOption: true, isExpiryDay: c.dte === 0 })) reasons.push('fresh-entries-blocked');
+      const bucket = fnoCorrelatedBucket(c.symbol);
+      if (autoModeOpen.filter(p => fnoCorrelatedBucket(p.underlying || p.symbol) === bucket).length >= Math.max(cfg.maxOpenPositions, cfg.maxPerUnderlying)) reasons.push('bucket-full');
+      if (autoModeOpen.some(p => p.underlying === c.symbol && p.optType === c.type && Math.round(p.strike) === Math.round(c.strike))) reasons.push('dup-strike');
+      if (_diagRiskFail(c)) reasons.push('risk-cap');
+      if (_isNseFnoCooldownBlocked(state, cfg, c.symbol, c.type, Date.now())) reasons.push('cooldown');
+      const gateFails = Object.entries(c.gates || {}).filter(([_k, v]) => v === false).map(([k]) => k).join(',');
+      return { symbol: c.symbol, name: c.name, score: c.fusedScore ?? null, tier: c.tier ?? null, strong: c.strongBoardQualified === true, liveElig: c.liveEligibleNow === true, fails: reasons, gateFails: gateFails || undefined };
+    });
     const pick = trades.find((c) => {
       if (!cfg.underlyings?.[c.symbol]) return false;
+      if (!flipPauseOk(c)) return false;
       if (cfg.mode === 'live') {
         if (!c.strongBoardQualified || !c.liveEligibleNow) return false;
       } else {
@@ -2073,6 +2423,24 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
         if (!c.paperEligibleNow) return false;
       }
       if (!Number.isFinite(Number(c.fusedScore)) || (c.fusedScore || 0) < minScore) return false;
+      // v21.57+ [SENSEX LIVE-READY GATE]: SENSEX paper entries need a
+      // higher floor (95) or are blocked entirely when Bot Lab has no
+      // live-ready SENSEX strategy. See fnoSensexPaperScoreFloor.
+      if (cfg.mode === 'paper' && String(c.symbol).toUpperCase() === 'SENSEX') {
+        const sFloor = fnoSensexPaperScoreFloor(cfg);
+        if (sFloor == null || (c.fusedScore || 0) < sFloor) return false;
+      }
+      if (!slPctOk(c)) return false;
+      if (costGateOn) {
+        const est = c.costEstimate && Number.isFinite(Number(c.costEstimate.costR))
+          ? c.costEstimate
+          : computeOptionCostEstimate({
+            venue: c.symbol === 'SENSEX' ? 'BSE' : 'NSE',
+            entry: c.entry || c.ltp, target: c.target || c.target1, lotSize: c.lotSize,
+            perLotRisk: c.perLotRisk, maxCostR,
+          });
+        if (!est.costOk) return false;
+      }
       const win = isEntryWindowOpen(c.dte);
       if (!win.ok) return false;
       if (!freshEntriesAllowedFor('INDIA', { isOption: true, isExpiryDay: c.dte === 0 })) return false;
@@ -2100,15 +2468,17 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
     });
 
     if (!pick) {
+      const diag = trades.length ? _gateDiag() : [];
       state.lastDecision = {
         at: Date.now(),
         action: 'SCAN',
         reason: trades.length > 0
           ? `Scanned ${trades.length} setup(s) — none cleared ${cfg.mode.toUpperCase()} gates (minScore ${minScore}${cfg.mode === 'live' || cfg.requireStrongBoard ? ', Strong Board required' : ''})`
           : 'No index option candidates on board',
+        diagnostics: diag.length ? diag : undefined,
       };
       saveNseFnoState(state);
-      return { ok: true, idle: 'no-qualified-setup', scanned: trades.length };
+      return { ok: true, idle: 'no-qualified-setup', scanned: trades.length, diagnostics: diag };
     }
 
     if (cfg.mode === 'live') {
@@ -2122,7 +2492,7 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       state.lastDecision = { at: Date.now(), action: 'ENTERED_LIVE', contract: pick.name, score: pick.fusedScore, entry: liveRes.position.entryPrice };
       saveNseFnoState(state);
       if (typeof sendTelegram === 'function') {
-        sendTelegram(`🤖⚡ <b>NSE F&O AUTO LIVE (ANGEL ONE)</b>\n${pick.name} (${pick.tier} ${pick.fusedScore})\nLots: ${cfg.lotsPerTrade} · Entry ₹${liveRes.position.entryPrice}\nSL ₹${liveRes.position.sl} · T1 ₹${liveRes.position.target1} · T2 ₹${liveRes.position.target2}`).catch(() => {});
+        sendTelegram(`🤖⚡ <b>NSE F&O AUTO LIVE (ANGEL ONE)</b>\n${pick.name} (${pick.tier} ${pick.fusedScore})\nLots: ${liveRes.position.lots} · Entry ₹${liveRes.position.entryPrice}\nSL ₹${liveRes.position.sl} · T1 ₹${liveRes.position.target1} · T2 ₹${liveRes.position.target2}`).catch(() => {});
       }
       return { ok: true, mode: 'live', entered: pick.name, position: liveRes.position };
     }
@@ -2161,8 +2531,11 @@ export async function nseFnoAutoTick(deps, sendTelegram = null, opts = {}) {
       if (typeof sendTelegram === 'function') {
         sendTelegram(`🧪 <b>NSE F&O AUTO PAPER</b>\n${pick.name} (${pick.tier} ${pick.fusedScore})\nLots: ${cfg.lotsPerTrade} · Entry ₹${paperRes.levels.entry} · SL ₹${paperRes.levels.stopLoss} · T2 ₹${paperRes.levels.target2}`).catch(() => {});
       }
+      return { ...paperRes, mode: 'paper', entered: pick.name };
     }
-    return { ...paperRes, mode: 'paper', entered: pick.name };
+    state.lastDecision = { at: Date.now(), action: 'SKIP_PAPER', contract: pick.name, reason: paperRes.error };
+    saveNseFnoState(state);
+    return { ...paperRes, mode: 'paper', skipped: pick.name };
   });
 }
 
@@ -2350,6 +2723,7 @@ export async function nseFnoStatus() {
     liveEntriesToday: state.liveEntriesToday,
     paperEntriesToday: state.paperEntriesToday,
     liveDayRealizedPnlINR: livePositionsDayRealizedPnl(state),
+    brokerWallet: resolveFnoWallet(cfg, await angelFunds().catch(() => null)),
     lastRunAt: state.lastRunAt,
     lastDecision: state.lastDecision,
     spotTicks: {
@@ -2626,6 +3000,8 @@ export function ensureNseFnoSniperArmed(deps, sendTelegram = null) {
         return ltp <= Number(c.entry || ltp) * 1.03 && ltp >= Number(c.stopLoss || 0) * 1.02;
       });
       if (hitCand) {
+        // FEE-AWARE COST GATE: sniper delegates to nseFnoAutoTick, but the
+        // cost re-check runs there too — no separate sniper entry path.
         _sniperLastEntryAt = now;
         void nseFnoAutoTick(deps, sendTelegram).catch(() => {});
       }
@@ -2642,6 +3018,8 @@ export function __resetNseFnoEngineForTests() {
   _paperPeakMap.clear();
   _liveSlModifiedAt.clear();
   _sniperLastWatch.clear();
+  _liveBreakerUntil = 0;
+  _liveBreakerReason = null;
   _lockChain = Promise.resolve();
   saveNseFnoConfig(DEFAULT_NSE_FNO_CFG);
   saveNseFnoState(defaultState(istDateStr()));

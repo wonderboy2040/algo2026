@@ -22,6 +22,7 @@
 //     the persisted JSON files; never recomputed per card.
 // ============================================================
 import { loadJSON } from '../lib/store.js';
+import { loadFeedbackLedger, demotedStrategies } from './labFeedback.js';
 
 export function labPromotionEnabled() {
   return ['true', '1', 'on', 'yes'].includes(String(process.env.AI_LAB_PROMOTION || '').trim().toLowerCase());
@@ -31,18 +32,31 @@ const MAX_AGE_MS = 48 * 3600_000;
 const _cache = { at: 0, table: null };
 
 // id → { timeframe, symbol, oosAvgR, oosWinPct, oosN, generatedAt }
+// Desk key for the realized-feedback demotion guardrail:
+// 'coindcx' for BTC/ETH/XAU/XAG, 'fno' for NIFTY/SENSEX.
+const _deskFor = (symbol) => (['NIFTY', 'SENSEX'].includes(String(symbol || '').toUpperCase()) ? 'fno' : 'coindcx');
+
 function _buildTable() {
   const table = new Map();
   const now = Date.now();
+  // Realized-feedback guardrail: a backtest winner that lost money
+  // on ≥8 REAL trades (avgR < 0) is demoted — backtest winners that
+  // fail live should stop tilting live scores. Computed once per
+  // rebuild (5-min cache), never per card.
+  let demoted = new Set();
+  try { demoted = demotedStrategies(loadFeedbackLedger().entries); } catch { /* ledger unreadable — backtest-only promotion */ }
   const ingest = (file) => {
     try {
       const state = loadJSON(file, null, { readOnly: true });
       if (!state?.runs?.length) return;
       for (const run of state.runs) {
         if (!run?.ok || !run.liveReady?.length) continue;
-        if (now - Date.parse(run.generatedAt || state.generatedAt || 0) > MAX_AGE_MS) continue;
+        const runTs = Date.parse(run.generatedAt || state.generatedAt || '');
+        if (!Number.isFinite(runTs) || now - runTs > MAX_AGE_MS) continue;
         for (const w of run.liveReady) {
-          table.set(`${run.symbol}|${w.timeframe}|${w.strategy}`, {
+          const key = `${run.symbol}|${w.timeframe}|${w.strategy}`;
+          if (demoted.has(`${_deskFor(run.symbol)}|${run.symbol}|${w.timeframe}|${w.strategy}`)) continue;
+          table.set(key, {
             symbol: run.symbol, timeframe: w.timeframe, strategy: w.strategy,
             oosAvgR: w.oos?.avgR ?? null, oosWinPct: w.oos?.winPct ?? null,
             oosN: w.oos?.n ?? null, generatedAt: run.generatedAt || state.generatedAt,

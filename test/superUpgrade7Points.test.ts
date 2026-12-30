@@ -73,9 +73,9 @@ function makeCandles(dir = 1, count = 110, start = 50000) {
 function mkCandidate(symbol: string, over: Record<string, any> = {}) {
   const isMetal = symbol === 'XAU' || symbol === 'XAG';
   const entry = symbol === 'BTC' ? 90000 : symbol === 'ETH' ? 3100 : symbol === 'XAU' ? 2700 : symbol === 'XAG' ? 32 : 140;
-  const sl = +(entry * 0.99).toFixed(4);
-  const t1 = +(entry * 1.015).toFixed(4);
-  const t2 = +(entry * 1.03).toFixed(4);
+  const sl = +(entry * 0.975).toFixed(4);
+  const t1 = +(entry + entry * 0.025 * 1.5).toFixed(4);
+  const t2 = +(entry + entry * 0.025 * 3.0).toFixed(4);
   return {
     ok: true,
     symbol,
@@ -323,7 +323,7 @@ describe('7-Point Upgrade Verification Suite', () => {
         tier: 'ELITE',
         superScore: 91,
         context: { atrPct: 0.65, volClass: 'LOW' },
-        plan: { entry: 2700, stopLoss: 2684, t1: 2722, t2: 2742 },
+        plan: { entry: 2700, stopLoss: 2632.5, t1: 2797.5, t2: 2902.5 },
       }),
       wallet: { mode: 'live', totalWalletINR: 20000, availableWalletINR: 20000, fxRate: 106, consecutiveLosses: 0 },
       caps: { userMaxDeployPct: 50, maxRiskPerTradePct: 2.0 },
@@ -333,7 +333,7 @@ describe('7-Point Upgrade Verification Suite', () => {
         tier: 'ACTION',
         superScore: 76,
         context: { atrPct: 4.1, volClass: 'EXTREME' },
-        plan: { entry: 140, stopLoss: 135, t1: 146, t2: 150 }, // 3.57% SL
+        plan: { entry: 140, stopLoss: 136.5, t1: 146, t2: 150 }, // 3.57% SL
       }),
       wallet: { mode: 'paper', totalWalletINR: 20000, availableWalletINR: 20000, fxRate: 106, consecutiveLosses: 2 },
       caps: { userMaxDeployPct: 50, maxRiskPerTradePct: 2.0 },

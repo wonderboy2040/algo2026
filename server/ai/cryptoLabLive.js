@@ -16,7 +16,7 @@
 //   plus the raw tick (price/atMs) and book liveness.
 // • getCryptoLabLiveStatus() — for the UI badge.
 // ============================================================
-import { fetchCryptoLabBars } from './cryptoBacktest.js';
+import { fetchCryptoLabBarsRecent } from './cryptoBacktest.js';
 import { promotionStatus } from './labPromotion.js';
 import { cxFutOverlayCandles, cxWsCandlesStatus } from './cxWsCandles.js';
 import { ensureCxRtSubscribed, releaseCxRtSubscribed, cxRtWsStatus } from './cxRtStream.js';
@@ -25,7 +25,7 @@ import { futBookSnapshot } from './cxBookState.js';
 export const CRYPTO_LAB_LIVE_SYMBOLS = ['BTC', 'ETH', 'XAU', 'XAG'];
 const LIVE_TFS = ['1m', '5m', '15m', '1h', '4h'];
 
-const _subscribed = new Set();
+const _subCounts = new Map();
 let _refcount = 0;
 let _subscribedAt = null;
 
@@ -33,19 +33,32 @@ let _subscribedAt = null;
  *  (XAU/XAG) have no futures book — they subscribe nothing but
  *  are recorded as REST-only so the UI says so honestly. */
 export function subscribeCryptoLabLive(symbols = ['BTC', 'ETH']) {
-  const fut = (symbols || []).map((s) => String(s).toUpperCase()).filter((s) => ['BTC', 'ETH'].includes(s));
+  const fut = [...new Set((symbols || []).map((s) => String(s).toUpperCase()).filter((s) => ['BTC', 'ETH'].includes(s)))];
   if (fut.length) {
     ensureCxRtSubscribed({ fut });
-    for (const s of fut) _subscribed.add(s);
+    for (const s of fut) _subCounts.set(s, (_subCounts.get(s) || 0) + 1);
     _refcount++;
     _subscribedAt = _subscribedAt || Date.now();
   }
-  return { subscribed: [..._subscribed], restOnly: (symbols || []).filter((s) => ['XAU', 'XAG'].includes(String(s).toUpperCase())) };
+  return { subscribed: [..._subCounts.keys()], restOnly: (symbols || []).filter((s) => ['XAU', 'XAG'].includes(String(s).toUpperCase())) };
 }
 
-export function releaseCryptoLabLive() {
-  if (_subscribed.size) releaseCxRtSubscribed({ fut: [..._subscribed] });
-  _subscribed.clear();
+export function releaseCryptoLabLive(symbols = null) {
+  const list = Array.isArray(symbols) && symbols.length
+    ? [...new Set(symbols.map((s) => String(s).toUpperCase()))]
+    : [..._subCounts.keys()];
+  const toRelease = [];
+  for (const s of list) {
+    const cur = _subCounts.get(s) || 0;
+    if (cur <= 0) continue;
+    if (cur === 1) {
+      _subCounts.delete(s);
+      toRelease.push(s);
+    } else {
+      _subCounts.set(s, cur - 1);
+    }
+  }
+  if (toRelease.length) releaseCxRtSubscribed({ fut: toRelease });
   _refcount = Math.max(0, _refcount - 1);
   if (_refcount === 0) _subscribedAt = null;
 }
@@ -64,7 +77,10 @@ export async function getCryptoLabLiveFrame(symbol, tf = '15m') {
   if (!CRYPTO_LAB_LIVE_SYMBOLS.includes(sym) || !LIVE_TFS.includes(tf)) {
     return { ok: false, reason: `symbol must be ${CRYPTO_LAB_LIVE_SYMBOLS.join('/')} and tf one of ${LIVE_TFS.join('/')}` };
   }
-  const bars = await fetchCryptoLabBars(sym).catch(() => null);
+  // Recent single-TF window only (30d) — the full 6-TF fetch took 50–60s
+  // per poll and the live frame never refreshed. The WS overlay still
+  // updates the forming bar from the futures book tick.
+  const bars = await fetchCryptoLabBarsRecent(sym, tf).catch(() => null);
   if (!bars || !bars.frames[tf]?.length) return { ok: false, reason: 'no history available for frame' };
   const anchor = bars.frames[tf];
   const isCrypto = sym === 'BTC' || sym === 'ETH';
@@ -95,11 +111,11 @@ export function getCryptoLabLiveStatus() {
   const overlay = (() => { try { return cxWsCandlesStatus(); } catch { return null; } })();
   const promotion = (() => { try { return promotionStatus(); } catch { return null; } })();
   return {
-    subscribed: [..._subscribed],
+    subscribed: [..._subCounts.keys()],
     refcount: _refcount,
     subscribedAt: _subscribedAt,
     metalsRestOnly: true,
-    ws: ws ? { connected: ws.connected ?? ws.state ?? null, futSubscribed: ws.domains?.fut ?? null } : null,
+    ws: ws ? { connected: ws.connected === true, futSubscribed: ws.domains?.fut ?? null } : null,
     overlay: overlay ? { enabled: overlay.enabled, spotFresh: overlay.books?.spotFresh, futFresh: overlay.books?.futFresh, liveBar: overlay.liveBar } : null,
     promotion,
     asOf: Date.now(),

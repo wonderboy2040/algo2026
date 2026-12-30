@@ -96,7 +96,7 @@ function boardFixture() {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+      plan: { entry: 100, stopLoss: 97.5, t1: 101, t2: 102 },
     }],
   };
 }

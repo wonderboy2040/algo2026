@@ -48,7 +48,7 @@ async function _ensureSession(url) {
       await _rpc(url, 'initialize', {
         protocolVersion: '2025-03-26',
         capabilities: {},
-        clientInfo: { name: 'SmartAI-Trading-Suite', version: '21.54.0' },
+        clientInfo: { name: 'SmartAI-Trading-Suite', version: '21.55.0' },
       });
       _initialized = true;
       __noteNseMcpSuccess();

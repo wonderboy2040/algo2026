@@ -67,6 +67,8 @@ vi.mock('../server/ai/angelOne.js', async (importOriginal) => {
     angelCancelOrder: (...a: unknown[]) => mockAngelCancel(...a),
     angelOrderStatus: (...a: unknown[]) => mockAngelStatus(...a),
     angelPositions: (...a: unknown[]) => mockAngelPositions(...a),
+    // Wallet guard is fail-closed; fund the account so live entries pass.
+    angelFunds: async () => ({ ok: true, available: 100000, used: 0, net: 100000, source: 'test', fetchedAt: Date.now() }),
     getAngelContractTick: (q: { tradingSymbol?: string; underlying?: string; expiry?: string; strike?: number; optType?: string }) => {
       if (q?.tradingSymbol && _angelTicks.has(q.tradingSymbol)) return _angelTicks.get(q.tradingSymbol);
       const k = `${q?.underlying}|${q?.expiry}|${Math.round(Number(q?.strike || 0))}|${q?.optType}`;
@@ -124,8 +126,8 @@ const CARD_CE = {
   ltp: 120,
   iv: 13.5,
   lotSize: 75,
-  fusedScore: 86,
-  aiScore: 86,
+  fusedScore: 91,
+  aiScore: 91,
   tier: 'ELITE',
   strongBoardQualified: true,
   liveEligibleNow: true,

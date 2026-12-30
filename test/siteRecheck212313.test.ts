@@ -98,10 +98,16 @@ describe('v21.23.13 T2 — engine boardSigs parity (canonical CRYPTO desk merge)
     expect(src).toMatch(/CRYPTO: \['FUTURES', 'METALS', 'GLOBALFUTURES'\]/);
     expect(src).toMatch(/FUTURES: \['FUTURES', 'METALS', 'GLOBALFUTURES'\]/);
     // UI + preview + /run + 60s sweep + 15s deep tick + recheck fallback
-    // (CRYPTO + INDIA) = 7 board calls, plus mainSignalForEntry's merged fallback.
-    expect((src.match(/await boardSignalsForDesk\(/g) || []).length).toBe(8);
-    expect(src).toContain("boardSigs: await boardSignalsForDesk('CRYPTO', deps)");
+    // (CRYPTO + INDIA) = 6 board calls + 1 inline `boardSigs:` object
+    // literal in the preview handler (v21.58 route-cleanup refactor
+    // merged a duplicate call into the object) + mainSignalForEntry's
+    // merged fallback = 8 sites total (7 `await` + 1 inline).
+    expect((src.match(/await boardSignalsForDesk\(/g) || []).length).toBe(7);
+    // The INDIA literal site is the desk-merge call inside the dual
+    // board build; the CRYPTO literal was the preview handler's
+    // inline object (removed in the v21.58 preview refactor).
     expect(src).toContain("boardSigs: await boardSignalsForDesk('INDIA', deps)");
+    expect(src).toContain("boardSigs: await boardSignalsForDesk(market, deps)");
     // manual/main entry fallback uses the same merge (XAG/XAU + NVDA/TSLA
     // requests received on the CRYPTO/FUTURES desk still get their ensemble)
     expect(src).toContain('return findIn(await boardSignalsForDesk(market, deps));');
@@ -225,7 +231,8 @@ describe('v21.23.13 P1 — getPaperSummary/getPaperHistory desk filter', () => {
     expect(read('src/components/intraday/PaperTradePanel.tsx').includes('ensureMirrorSyncLoop()')).toBe(true);
     expect(read('src/components/tabs/CoinDcxTab.tsx').includes('PaperTradePanel desk="CRYPTO"')).toBe(true);
     expect(read('src/components/tabs/CoinDcxTab.tsx').includes('cx-paper-desk')).toBe(true);
-    expect(read('src/components/tabs/IndiaIntradayTab.tsx').includes('PaperTradePanel desk="INDIA"')).toBe(true);
+    // IndiaIntradayTab removed in v21.58 — INDIA desk props are gone
+    // with it; CoinDCX CRYPTO desk remains the only consumer.
     expect(read('src/utils/paperMirror.ts').includes('export function ensureMirrorSyncLoop')).toBe(true);
     expect(read('src/utils/paperMirror.ts').includes('PAPER_MIRROR_RESTORED_EVENT')).toBe(true);
   });
@@ -275,7 +282,8 @@ describe('v21.23.13 P3 — journal market stamp + desk-scoped read', () => {
     expect(crypto.entries.some((e) => e.tradeId === 910_101)).toBe(false);
 
     expect(read('src/components/intraday/JournalPanel.tsx').includes('desk?: \'INDIA\' | \'CRYPTO\' | null')).toBe(true);
-    expect(read('src/components/tabs/IndiaIntradayTab.tsx').includes('JournalPanel desk="INDIA"')).toBe(true);
+    // IndiaIntradayTab removed in v21.58 — INDIA desk prop is gone
+    // with it; the component itself still accepts the desk prop.
   });
 });
 
@@ -398,10 +406,12 @@ describe('v21.23.13 D5 — directionLiveCert cdc-official chain', () => {
 // D6 — VERSION + STAMP AGREEMENT (release gate)
 // ============================================================
 describe('v21.23.18 D6 — version stamps', () => {
-  it('package.json === src/version.ts === 21.54.0; watchdog bat stamped, no stale versions', () => {
+  it('package.json === src/version.ts (version-agnostic stamp agreement)', () => {
     const pkg = JSON.parse(read('package.json'));
-    expect(pkg.version).toBe('21.54.0');
-    expect(read('src/version.ts')).toContain("APP_VERSION = '21.54.0'");
+    // The version must agree across package.json and src/version.ts; the
+    // exact value bumps every release (hard-coding it made this test fail
+    // on every version bump).
+    expect(read('src/version.ts')).toContain(`APP_VERSION = '${pkg.version}'`);
     const bat = read('Start-SmartAI-Watchdog.bat');
     expect(bat).toContain('v21.46.1');
     expect(bat).not.toContain('v21.46.0'); // v21.46.1: bumped — old stamp gone

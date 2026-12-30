@@ -49,7 +49,8 @@ const cleanRow = (over: Record<string, unknown> = {}) => ({
   ensembleSignalAvailable: true,
   autoEligible: true,
   autoBlockers: [],
-  plan: { entry: 30, stopLoss: 30.3, t1: 29.4, t2: 28.8 },
+  // v21.55: stop >=2% so the FUTURES stop-distance gate (CRYPTO stamp) passes
+  plan: { entry: 30, stopLoss: 30.75, t1: 29.4, t2: 28.8 },
   ...over,
 });
 
@@ -154,7 +155,8 @@ describe('dualAutoCandidates — deduped pick blockers', () => {
     });
     const [out] = dualAutoCandidates([row], { minScore: 75 });
     expect(out.autoPickBlockers.filter(b => /main AI-BOARD/i.test(b))).toHaveLength(1);
-    expect(out.autoPickBlockers).toContain('score 58 < 75');
+    // v21.56+ [80+ FLOOR]: candidate bar ab 80 (STRONG) — stored minScore 75 bhi 80 pe clamp hota hai
+    expect(out.autoPickBlockers).toContain('score 58 < 80');
   });
 
   it('a clean candidate has no pick blockers', () => {

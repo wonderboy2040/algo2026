@@ -57,6 +57,11 @@ import { evaluateMetaGate } from './metaModel.js';
 import {
   evaluateStrategies, strategyFitScore, compactStrategyConsensus,
 } from './lib/strategies/index.js';
+// v21.57+ [LAB→COINDX PROMOTION]: Crypto Lab live-ready winners tilt the
+// fused superScore ±3 when the 25-strategy consensus fired that winner
+// on the trigger TF (soft only — never a hard block; flag-gated OFF by
+// default in labPromotion.labPromotionEnabled).
+import { promotionDelta } from './labPromotion.js';
 // v21.32.0 [PHASE B3]: tick→row latency P50/P95 recorder (honest measurement).
 import { latencyRecorder } from './lib/latencyStats.js';
 // v21.23.11 MIRROR-SHIELD L2: live-tick stamp forming bar = TRUE newest.
@@ -374,6 +379,34 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
         drivers.push(`25-strategy consensus ${strat.side} ${strat.confidence}% vs MTF ${side} (−${penalty})`);
       }
     }
+  }
+
+  // v21.57+ [LAB→COINDX PROMOTION]: Crypto Lab live-ready winners tilt the
+  // fused score ±3 when the strategy fired on the trigger TF in the row's
+  // direction (or opposed it). Soft only — applied AFTER the strategy
+  // consensus block but BEFORE the final clamp, so quality caps still
+  // bind; flag-gated (AI_LAB_PROMOTION, default OFF → delta 0).
+  // Promotion is applied to the trigger TF (the lab-validated entry
+  // frame for PRIMARY_5M/INTRADAY/SCALP; 15m for SWING).
+  let labPromotion = null;
+  if (strat && dir !== 0 && ['CRYPTO', 'FUTURES', 'METALS'].includes(String(market || '').toUpperCase())) {
+    try {
+      const dirById = {};
+      for (const v of strat.votes || []) {
+        if (v && v.id && Number(v.dir) !== 0) dirById[v.id] = Number(v.dir);
+      }
+      const promo = promotionDelta({
+        symbol: String(symbol || '').toUpperCase(),
+        timeframe: plan?.trigger?.tf || modeId,
+        sideSign: dir,
+        dirById,
+      });
+      if (promo && promo.delta !== 0 && Array.isArray(promo.hits) && promo.hits.length) {
+        labPromotion = promo;
+        score += promo.delta;
+        drivers.push(`★ LAB PROMOTION ${promo.delta > 0 ? '+' : ''}${promo.delta} — ${promo.hits.map(h => `${h.strategy} (${h.timeframe}) ${h.relation}`).join(', ')}`);
+      }
+    } catch { /* promotion is advisory — a bad table never breaks the fuse */ }
   }
 
   // ---- P0 DIRECTION GUARDS (audit/direction-guards) -------------------------
@@ -1053,6 +1086,7 @@ export function fuseDualTf({ symbol, market, boardSig = null, plan = null, snap 
     counterHtf,
     dualAligned, tripleAligned,
     earlyIgnition, reversalRisk,
+    labPromotion,
     triggerFired: effectiveTriggerFired,
     rawTriggerFired: !!plan?.triggerFired,
     tfFit: fit ?? null,
@@ -2095,7 +2129,7 @@ function _candidateUniverseSize(mkt, includeExtended = false) {
 
 // v21.47.x [CRYPTO UNIVERSE RESTORE]: full liquid perps list for board + auto.
 // USER SPEC: "Crypto Universal" button — BTC/ETH/XAU/XAG exclude, top 4 LONG + top 4 SHORT trending.
-// PINNED assets (BTC/ETH/XAU/XAG) board me sticky rehti hain via PINNED_SYMBOLS;
+// PINNED assets (BTC/ETH/SOL/XAU/XAG) board me sticky rehti hain via PINNED_SYMBOLS;
 // universal view me unko EXCLUDE karke sirf trending mid-caps dikhate hain.
 const _CRYPTO_UNIVERSE = [
   'BTC','ETH','SOL','BNB','XRP','DOGE','ADA','AVAX','LINK',
@@ -2115,7 +2149,7 @@ export const DEFAULT_DUAL_SYMBOLS = {
   INDIA: ['RELIANCE', 'TCS', 'HDFCBANK', 'ICICIBANK', 'INFY', 'SBIN', 'BHARTIARTL', 'LT', 'AXISBANK', 'KOTAKBANK', 'ITC', 'SUNPHARMA', 'BAJFINANCE', 'MARUTI'],
 };
 
-function rankDualRows(rows, minBar = 75) {
+function rankDualRows(rows, minBar = 80) {
   // DIRECTION HONESTY: NEUTRAL/sub-WATCH rows (score < 50) must never render as
   // LONG/SHORT calls — the board shows only WATCH+ directional setups.
   const watchFloor = Number(SUPER_TIERS.WATCH) || 50;
@@ -2216,7 +2250,7 @@ export function buildEarlyRadar(rows, limit = 3) {
     }));
 }
 
-export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', holdMin = null, boardSigs = [], minScore = 75, entryFloor = null, limit = TOP_DEEP_TREND_LIMIT, includeExtended = false, fx = null, fresh = false, force = false, candlesFor = null, deepFor = null } = {}) {
+export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', holdMin = null, boardSigs = [], minScore = 80, entryFloor = null, limit = TOP_DEEP_TREND_LIMIT, includeExtended = false, fx = null, fresh = false, force = false, candlesFor = null, deepFor = null } = {}) {
   ensureMtfLedgerHydrated();
   const rawMkt = String(market || 'INDIA').toUpperCase();
   const mkt = rawMkt === 'EQUITY_SIM' ? 'GLOBALFUTURES' : rawMkt;
@@ -2440,7 +2474,7 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   // and fire the moment PAKKA + trigger + score≥75 lands. `metalsRowsAll` is
   // the unfiltered source array; existing consumers are untouched.
   const metalsRowsAll = metalsRowsRaw.filter(Boolean).map(r => ({ ...r, checklist: undefined }));
-  const metalsRows = rankDualRows(metalsRowsAll, Number(minScore || 75)).map(r => ({ ...r, checklist: undefined }));
+  const metalsRows = rankDualRows(metalsRowsAll, Number(minScore || 80)).map(r => ({ ...r, checklist: undefined }));
   // v21.54.3 [PINNED XAU/XAG VISIBLE]: a built-but-neutral XAU/XAG row must
   // still render in the Gold & Silver lane (same sticky contract as the main
   // trimmed array below) — never hide gold/silver just because score < bar.
@@ -2450,9 +2484,9 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     if (metalsRows.some(x => String(x?.symbol || '').toUpperCase() === s)) continue;
     metalsRows.push({ ...r, checklist: undefined, pinned: true, pinnedReason: 'STICKY — always on board' });
   }
-  const equitySimRows = rankDualRows(equitySimRowsRaw.filter(Boolean), Number(minScore || 75)).slice(0, 6).map(r => ({ ...r, checklist: undefined }));
+  const equitySimRows = rankDualRows(equitySimRowsRaw.filter(Boolean), Number(minScore || 80)).slice(0, 6).map(r => ({ ...r, checklist: undefined }));
 
-  const minBar = Number(minScore || 75);
+  const minBar = Number(minScore || 80);
   const candidateRows = rankDualRows(rows, minBar);
   let trimmed = candidateRows.slice(0, maxRows);
 
@@ -2462,7 +2496,9 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
   // unke liye always fire.
   // NOTE: XAU/XAG live in metalsRowsRaw (METALS lane), not in main `rows`.
   // We merge pinned symbols from ALL lanes into the main `trimmed` array.
-  const PINNED_SYMBOLS = new Set(['BTC', 'ETH', 'XAU', 'XAG']);
+  // v21.56+ [SOL PINNED]: SOL bhi sticky — user spec: BTC/ETH/XAU/XAG/SOL
+  // hamesha board pe (score < minScore pe bhi), deep analysis always fire.
+  const PINNED_SYMBOLS = new Set(['BTC', 'ETH', 'SOL', 'XAU', 'XAG']);
   const pinnedPool = new Map();
   // Scan ALL source lanes for pinned symbols
   for (const src of [rows, metalsRowsRaw, equitySimRowsRaw]) {
@@ -2595,13 +2631,15 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
       const sym = String(r?.symbol || '').toUpperCase();
       if (!r?.ok || !sym || autoPoolSeen.has(sym) || !SIDEABLE.has(r.side)) return false;
       const tier = String(r.tier || '').toUpperCase();
-      return tier === 'ELITE' || tier === 'STRONG' || Number(r.superScore) >= Math.min(minBar, 75);
+      // Operator-tunable floor: ACTION (65+) rows enter the auto pool when
+      // the board minScore allows (was hard-clamped to 80).
+      return tier === 'ELITE' || tier === 'STRONG' || Number(r.superScore) >= Math.max(minBar, 65);
     })
     .slice(0, 24)
     .map(r => ({ ...r, checklist: undefined }));
   const entryFloorN = Number(entryFloor) > 0
     ? Number(entryFloor)
-    : (Number(minScore) > 0 ? Number(minScore) : 75);
+    : (Number(minScore) > 0 ? Number(minScore) : 80);
   for (const r of [...trimmed, ...autoPoolRows, ...metalsRows, ...equitySimRows]) {
     if (r && typeof r === 'object') r.entryReadiness = computeEntryReadiness(r, entryFloorN);
   }
@@ -2781,7 +2819,7 @@ export async function getDualMtfBoard({ market = 'INDIA', mode = 'PRIMARY_5M', h
     quoteCcy: isUsdtPerpDesk ? 'USDT' : isGlobalEqDesk ? 'USD' : 'INR',
     fx: rows.find(r => r?.fx != null)?.fx ?? (Number(fx) > 40 ? Number(fx) : 94.95),
     contextTf: mode0.contextTf, triggerTf: mode0.triggerTf, holdMin: hold,
-    minScore: Number(minScore) || 75,
+    minScore: Number(minScore) || 80,
     topDeepTrendLimit: TOP_DEEP_TREND_LIMIT,
     scannedCount: rows.length,
     directionScorecard,
@@ -3042,11 +3080,11 @@ function _blockerStage(msg) {
  * question: "would the configured entry floor + every blocker allow a trade?"
  * Additive only — execution still uses mtfProEntryGate.
  */
-export function computeEntryReadiness(row = {}, floor = 75) {
-  const f = Number(floor) > 0 ? Number(floor) : 75;
+export function computeEntryReadiness(row = {}, floor = 80) {
+  const f = Number(floor) > 0 ? Number(floor) : 80;
   const score = Number(row?.superScore);
   // The entry floor is authoritative for this view; replace the row's
-  // ACTION-floor score blocker (65) with the configured floor (e.g. 75).
+  // ACTION-floor score blocker (65) with the configured floor (e.g. 80).
   const blockers = (Array.isArray(row?.autoBlockers) ? row.autoBlockers : [])
     .filter(b => !/^score \d+ < /.test(String(b)));
   if (Number.isFinite(score) && score < f) blockers.push(`score ${score} < entry floor ${f}`);
@@ -3194,14 +3232,25 @@ export function mtfProEntryGate(row, {
  * @param {object} ctx      { openSymbols:Set, lastEntryAt:{sym:epoch}, market }
  */
 export function dualAutoCandidates(rows, cfg = {}, ctx = {}) {
-  // v21.35.7 [UNIVERSAL-LIVE FLOOR completion]: candidate-stage floor dropped
-  // from ACTION (65) to WATCH (50) so `universalLiveFloor: 50` in the MTF
-  // auto-link actually lets 50–64 board signals become candidates. Default
-  // minScore 75 clamps identically as before (clamp(75,50,95) = 75), so the
-  // legacy paper/live flows are unchanged; only the explicit lower-floor path
-  // gains the extra candidates. Trade QUALITY is still gated downstream by
-  // triggerFired + directionVerified + autoBlockers + the pre-trade gates.
-  const minScore = clamp(Number(cfg.minScore) || 75, Number(SUPER_TIERS.WATCH), 95);
+  // Operator-tunable floor: ACTION (65+) — 65-79 ACTION rows become
+  // auto candidates when cfg.minScore allows. (Was STRONG 80+ clamped.)
+  // Trade QUALITY is still gated downstream by triggerFired +
+  // directionVerified + autoBlockers + the pre-trade gates.
+  const minScore = clamp(Number(cfg.minScore) || 65, Number(SUPER_TIERS.ACTION) || 65, 95);
+  // v21.57+ [FUTURES STOP-DISTANCE GATE]: ledger backtest (143 entries,
+  // FUTURES n=70) — tight stops (<2% of entry) were whipsawed: STOP-LOSS
+  // hits avgR -1.29 vs Time-exit +0.03. conf>=70 + SL>=2% subset: avgR
+  // -0.131 -> +0.050, PF 0.56 -> 1.52. The 80+ floor already enforces the
+  // score half; this enforces the stop half. FUTURES ONLY — the same
+  // gate hurts INDIA (pass -0.112 vs blocked +0.027) and GLOBALFUTURES
+  // (pass -0.08 vs blocked +0.095) in the ledger, so other markets keep
+  // their own gates. Tunable: cfg.futuresStopMinPct (0 disables).
+  const futuresStopMinPct = Number(cfg.futuresStopMinPct);
+  // Explicit 0 disables the gate; any other finite value is the minimum
+  // stop distance in percent; unset/invalid defaults to 2.0.
+  const futuresStopGateOn = Number.isFinite(futuresStopMinPct)
+    ? futuresStopMinPct
+    : 2.0;
   const openSymbols = ctx.openSymbols instanceof Set ? ctx.openSymbols : new Set(ctx.openSymbols || []);
   const lastEntryAt = ctx.lastEntryAt || {};
   const now = Number(ctx.now) || Date.now();
@@ -3218,6 +3267,31 @@ export function dualAutoCandidates(rows, cfg = {}, ctx = {}) {
     const reasons = [];
     if (!row?.ok) reasons.push('plan unavailable');
     if (!(row?.superScore >= minScore)) reasons.push(`score ${row?.superScore ?? '—'} < ${minScore}`);
+    // FUTURES STOP-DISTANCE GATE (see config above): tight stops are the
+    // dominant FUTURES loss source in the ledger. Entry/plan missing =>
+    // gate cannot prove distance — fail closed only when the row claims
+    // FUTURES and a plan is present but unusable.
+    // v21.55 [MARKET-STAMP FIX]: board rows carry the SOURCE desk stamp
+    // (CRYPTO for USDT perps, METALS for XAU/XAG, GLOBALFUTURES for equity
+    // SIM) — the tick maps them to the FUTURES exec domain at commit
+    // (rowExecMarket, mtfAutoLink.js), but the old `=== 'FUTURES'` check
+    // matched NO real board row, so the gate never fired and sub-2% stops
+    // (DOGE 0.82% etc.) opened live. The ledger evidence is about USDT-perp
+    // stops, so the gate now keys on the same USDT-perp source stamps
+    // (CRYPTO/FUTURES/METALS) — GLOBALFUTURES/INDIA keep their own gates.
+    const _isFuturesDesk = ['CRYPTO', 'FUTURES', 'METALS'].includes(String(row?.market || '').toUpperCase());
+    if (_isFuturesDesk && futuresStopGateOn > 0) {
+      const entry = Number(row?.plan?.entry);
+      const sl = Number(row?.plan?.stopLoss);
+      if (entry > 0 && sl > 0) {
+        const stopPct = Math.abs(entry - sl) / entry * 100;
+        if (stopPct < futuresStopGateOn) {
+          reasons.push(`FUTURES stop too tight: ${stopPct.toFixed(2)}% < ${futuresStopGateOn}%`);
+        }
+      } else if (row?.ok) {
+        reasons.push('FUTURES plan entry/stopLoss missing — stop distance unprovable');
+      }
+    }
     // v21.40.0: when the row already carries the richer main-AI-BOARD reason
     // (grade/confidence/side), don't repeat it as a generic "unavailable".
     const hasMainBoardBlocker = Array.isArray(row?.autoBlockers)

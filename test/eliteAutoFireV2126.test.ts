@@ -56,7 +56,7 @@ function eliteRow(over = {}) {
     directionVerified: true, trigger: {}, context: {},
     autoEligible: true, autoBlockers: [],
     ensembleSignalAvailable: false,
-    plan: { entry: 100, stopLoss: 101, t1: 98, t2: 96 },
+    plan: { entry: 100, stopLoss: 102.5, t1: 98, t2: 96 },
     drivers: ['dual-TF confirm (+4)'],
     ...over,
   };
@@ -221,7 +221,7 @@ describe('shipped — flat main-signal stability gate (minMainSignalAgeMs = 5m d
     ok: true, side: 'LONG', superScore: score, tier,
     directionVerified: true, triggerFired: true, counterHtf: false, counterTrend: false,
     autoEligible: true, autoBlockers: [], ensembleSignalAvailable: true,
-    plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+    plan: { entry: 100, stopLoss: 97.5, t1: 101, t2: 102 },
   });
   const main = (ageMs) => ({
     side: 'LONG', grade: 'STRONG', confidence: 84,

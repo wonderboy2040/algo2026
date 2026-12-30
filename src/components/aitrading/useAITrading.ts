@@ -474,7 +474,8 @@ export function useAITrading(active: boolean, scope?: { markets?: Array<'INDIA' 
     try {
       // v21.1.1 [audit A5]: walk-forward toggle — server pe ?walkForward=1
       // tha par UI se kabhi send nahi hota tha (Phase-4 feature browser
-      // se unreachable tha). BacktestPanel ab toggle deta hai.
+      // se unreachable tha). Toggle UI ke saath ship hota tha (v21.58 me
+      // India desk ke saath hata diya gaya).
       const wf = opts.walkForward ? '&walkForward=1' : '';
       const r = await apiFetch(`${getProxyBase()}/api/ai/backtest?market=${market}&minGrade=${minGrade}${wf}&t=${Date.now()}`, {
         signal: AbortSignal.timeout(90000),
@@ -858,7 +859,28 @@ export async function fetchSwingBoard(market: MarketKind): Promise<SwingBoard | 
 }
 
 // ---------------- v21.15.0 MTF TRADE PLAN (15m→5m · 1h→15m · 5m→1m) ----------------
-export type TradePlanModeId = 'PRIMARY_5M' | 'INTRADAY' | 'SWING' | 'SCALP';
+export type TradePlanModeId = 'PRIMARY_5M' | 'INTRADAY' | 'SWING' | 'SCALP' | 'STRONG_15_5';
+
+export interface StrongBoardView {
+  ok: boolean; error?: string;
+  market?: string; mode?: string; label?: string;
+  asOf?: number; scanned?: number; strongCount?: number; minScore?: number;
+  counts?: { rows: number; overBar: number; eligible: number; strong: number; fired: number; unavailable: number };
+  rows?: MtfDualRow[];
+  strongRows?: MtfDualRow[];
+  scanRows?: MtfDualRow[];
+}
+
+/** v22.0 [SINGLE STRONG BOARD]: CRYPTO desk ke liye ek hi board
+ *  (15m context + 5m trigger, score >= 80). Dual-board endpoint
+ *  `market=CRYPTO` par bhi ye hi payload return karta hai. */
+export async function fetchStrongBoard(limit = 6, fresh = false): Promise<StrongBoardView | null> {
+  try {
+    const r = await apiFetch(`${getProxyBase()}/api/ai/mtf-dual/board?market=CRYPTO&limit=${Math.round(limit)}&fresh=${fresh ? '1' : '0'}&t=${Date.now()}`, { signal: AbortSignal.timeout(60000) });
+    const j = await r.json().catch(() => null);
+    return j as StrongBoardView | null;
+  } catch { return null; }
+}
 
 export interface TradePlanView {
   ok: boolean;
@@ -1230,6 +1252,11 @@ export interface MtfDualRow {
   } | null;
   suggestedHoldMin?: number | null; expectedTravelPct?: number | null;
   earlyIgnition?: boolean; reversalRisk?: boolean;
+  /** v21.57+ [LAB→COINDX PROMOTION]: Crypto Lab live-ready winner tilt on this row. */
+  labPromotion?: {
+    delta: number;
+    hits: Array<{ symbol: string; timeframe: string; strategy: string; oosAvgR: number | null; oosWinPct: number | null; oosN: number | null; generatedAt?: string; relation: 'aligned' | 'opposed' | string }>;
+  } | null;
   counterTrend?: boolean; costR?: number | null;
   drivers?: string[]; gates?: string[];
   components?: Array<{ k: string; w: number; v: number; contrib: number | null }>;
@@ -1503,6 +1530,23 @@ export async function fetchCryptoUniversalBoard(opts: { mode?: TradePlanModeId; 
   } catch { return null; }
 }
 
+/** v21.55.0: one lane's daily profit-book / loss-cap state (₹, IST desk-day). */
+export interface DailyCapState {
+  liveOnly: boolean;
+  dayKey: string;
+  walletINR: number;
+  realizedINR: number;
+  profitTargetINR: number | null;
+  fixedLossCapINR: number | null;
+  pctLossCapINR: number | null;
+  profitHit: boolean;
+  lossHit: boolean;
+  fixedLossHit: boolean;
+  pctLossHit: boolean;
+  stopped: boolean;
+  reason: string | null;
+}
+
 export interface MtfAutoStatus {
   ok: boolean; enabled: boolean; mode?: TradePlanModeId; holdMin?: number | null;
   /** v21.24.0 Phase 0: naye LIVE/UC-flip entries paused; existing positions managed. */
@@ -1543,6 +1587,12 @@ export interface MtfAutoStatus {
     effectiveWalletDeployPct: number;
     dailyLossPct: number;
     dailyLossCapINR: number | null;
+    dailyProfitBookINR: number | null;
+    fixedDailyLossCapINR: number | null;
+    paperDailyProfitBookINR: number | null;
+    paperDailyLossCapINR: number | null;
+    liveDailyProfitBookINR: number | null;
+    liveDailyLossCapINR: number | null;
   };
   effectiveWalletDeployPct?: number;
   /** v21.24.0 WALLET HONESTY: wallet those caps were computed from (actual live equity when connected). */
@@ -1605,6 +1655,20 @@ export interface MtfAutoStatus {
   walletAmountINR?: number;
   walletDeployPct?: number;
   paperWalletAmountINR?: number | null;
+  /** v21.55.0: fixed ₹ daily profit-book / loss-cap (0 = off). Lane-specific
+   *  (paper* / live*) set ho to shared daily* ko override karta hai. */
+  dailyProfitBookINR?: number;
+  dailyLossCapINR?: number;
+  paperDailyProfitBookINR?: number;
+  paperDailyLossCapINR?: number;
+  liveDailyProfitBookINR?: number;
+  liveDailyLossCapINR?: number;
+  dailyCaps?: {
+    paper: DailyCapState | null;
+    live: DailyCapState | null;
+  };
+  dailyCapsPaper?: DailyCapState | null;
+  dailyCapsLive?: DailyCapState | null;
   paperWallet?: {
     customConfigured: boolean;
     configuredINR: number;

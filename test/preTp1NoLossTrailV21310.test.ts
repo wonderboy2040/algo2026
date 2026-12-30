@@ -60,16 +60,19 @@ function dmTrade(over: Record<string, any> = {}) {
 }
 
 describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
-  it('T1 LONG arms at +0.38R and locks real profit above fee-breakeven (v21.54: 0.6R peak → 0.33R floor)', () => {
+  it('T1 LONG arms at +0.26R and locks real profit above fee-breakeven (v21.54: 0.6R peak → 0.33R floor)', () => {
     const out = evaluatePreTp1NoLossTrail({ ...base, peakPrice: 100.6, ltp: 100.6 });
     expect(out.mode).toBe('enforce');
     expect(out.armed).toBe(true);
     expect(out.applied).toBe(true);
-    expect(out.armR).toBe(0.38);
+    // 2026-12-25 INJ fix: NORMAL arm floor lowered 0.38R -> 0.26R so a
+    // fee-covered peak (0.31R) locks before a micro-pullback exits it.
+    expect(out.armR).toBe(0.27);
     expect(out.noLossSl).toBeCloseTo(100.22, 6);
     // v21.54 [PROFIT-PROTECTION TRAIL]: at +0.6R peak the progressive lock
     // (0.55 × 0.6 = 0.33R) is the binding floor → proposed SL 100.33, i.e. it
     // books +0.33R instead of the old fee-floor+buffer 100.22 (+0.22R).
+    // armR = max(NORMAL floor 0.26, feeR 0.12 + 0.15 pad) = 0.27.
     expect(out.progressiveLockR).toBeCloseTo(0.33, 2);
     expect(out.proposedSl).toBeCloseTo(100.33, 6);
     expect(out.lockedProfitR).toBe(0.33);
@@ -95,6 +98,44 @@ describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
     const tiny = evaluatePreTp1NoLossTrail({ ...base, peakPrice: 100.4, ltp: 100.4 });
     expect(tiny.peakR).toBeCloseTo(0.4, 2);
     expect(tiny.givebackR).toBeLessThanOrEqual(tiny.peakR);
+  });
+
+  it('T1c INJ-2026-12-25 regression: a fee-covered +0.31R peak locks at the fee+buffer floor (not below_arm_threshold)', () => {
+    // Real paper trade #87: entry 5.226, SL 5.1676 (risk 0.0584),
+    // feeBreakeven 5.2323 (feeR 0.11), peak 5.244 (peakR 0.31),
+    // LTP 5.239 — old NORMAL armR 0.38 never armed, so the exit waited
+    // for a pullback. Now armR = max(0.26, feeR + 0.15) = 0.26, so the
+    // lock fires and the exit is no-loss (proposedSl above entry).
+    // v21.56+ [FEE-COVER NET CUSHION]: the ltp-gap cap (5.236381) sits
+    // below feeFloor + 0.08R net cushion (5.23697), so the evaluator
+    // SNAPS to the net floor (still ≥0.02R from LTP) instead of booking
+    // a dust lock — a 0.18R lock would donate both taker fees for a
+    // 0.07R net. Legacy behavior (minNetCushionR: 0) still caps as before.
+    const out = evaluatePreTp1NoLossTrail({
+      mode: 'enforce', side: 'LONG', entry: 5.226, initialStopLoss: 5.1676,
+      currentStopLoss: 5.1676, peakPrice: 5.244, ltp: 5.239, risk: 0.0584,
+      feeFloor: 5.2323, volClass: 'NORMAL', momentumState: 'UNKNOWN',
+      allowMove: true,
+    });
+    expect(out.armR).toBe(0.26);
+    expect(out.armed).toBe(true);
+    expect(out.applied).toBe(true);
+    expect(out.reason).toBe('armed_cushion_capped');
+    expect(out.proposedSl).toBeCloseTo(5.23697, 4);
+    expect(out.proposedSl).toBeGreaterThan(5.226);
+    expect(out.proposedSl).toBeLessThan(5.239);
+    expect(out.lockedProfitR).toBeGreaterThan(0.18);
+    const legacy = evaluatePreTp1NoLossTrail({
+      mode: 'enforce', side: 'LONG', entry: 5.226, initialStopLoss: 5.1676,
+      currentStopLoss: 5.1676, peakPrice: 5.244, ltp: 5.239, risk: 0.0584,
+      feeFloor: 5.2323, volClass: 'NORMAL', momentumState: 'UNKNOWN',
+      allowMove: true, minNetCushionR: 0,
+    });
+    expect(legacy.reason).toBe('armed_cushion_capped');
+    expect(legacy.proposedSl).toBeCloseTo(5.236381, 5);
+    expect(legacy.proposedSl).toBeGreaterThan(5.226);
+    expect(legacy.proposedSl).toBeLessThan(5.239);
+    expect(legacy.lockedProfitR).toBeGreaterThan(0.15);
   });
 
   it('T2 a +0.22R pop is below the arm threshold — initial SL untouched', () => {
@@ -195,14 +236,34 @@ describe('v21.31.0 pre-TP1 no-loss trail — pure engine', () => {
     expect(off.reason).toBe('mode_off');
   });
 
-  it('T8 never proposes at/through LTP and never loosens an existing stop', () => {
+  it('T8 caps a would-cross-LTP candidate at ltp-gap (never at/through LTP) and never loosens an existing stop', () => {
+    // v21.56+ [FEE-COVER NET CUSHION]: the ltp-gap cap (100.155) sits
+    // below feeFloor + 0.08R net cushion (100.20) — holding is now the
+    // correct answer (a 0.155R lock donates both taker fees). Legacy
+    // minNetCushionR: 0 keeps the 2026-12-25 capped behavior.
     const cross = evaluatePreTp1NoLossTrail({
       ...base, peakPrice: 100.6, ltp: 100.205,
     });
     expect(cross.armed).toBe(true);
     expect(cross.applied).toBe(false);
-    expect(cross.reason).toBe('would_cross_ltp');
     expect(cross.proposedSl).toBeNull();
+    expect(cross.reason).toBe('armed_cushion_below_net_floor');
+    const legacy = evaluatePreTp1NoLossTrail({
+      ...base, peakPrice: 100.6, ltp: 100.205, minNetCushionR: 0,
+    });
+    expect(legacy.armed).toBe(true);
+    expect(legacy.applied).toBe(true);
+    expect(legacy.reason).toBe('armed_cushion_capped');
+    expect(legacy.proposedSl).toBeLessThan(100.205);
+    expect(legacy.proposedSl).toBeGreaterThan(100.0);
+    // Cap at the net floor itself when LTP leaves room: ltp 100.25 →
+    // capped 100.199875 snaps to netFloorSl 100.20 (still ≥0.02R gap).
+    const atFloor = evaluatePreTp1NoLossTrail({
+      ...base, peakPrice: 100.30, ltp: 100.25,
+    });
+    expect(atFloor.applied).toBe(true);
+    expect(atFloor.proposedSl).toBeCloseTo(100.2, 5);
+    expect(atFloor.reason).toBe('armed_cushion_capped');
 
     const alreadyBetter = evaluatePreTp1NoLossTrail({
       ...base, currentStopLoss: 100.5, peakPrice: 100.6, ltp: 100.6,
@@ -503,14 +564,16 @@ describe('v21.35.5 SUPER TRAIL — progressive profit-lock + ultra-fast adverse 
     expect(g2.proposedSl).toBeGreaterThan(99.2); // still above LTP (never crosses)
 
     // Safety: if price has run up past the proposed stop (ltp 99.5 > 99.34),
-    // the engine refuses to place an at/through-LTP stop instead of applying it.
+    // the engine caps the stop at ltp + gap (never at/through LTP) instead
+    // of applying an impossible stop.
     const crossed = evaluatePreTp1NoLossTrail({
       ...shortBase, volClass: 'HIGH', peakPrice: 99.1, ltp: 99.5,
       tickTrendPct: -0.05, tickTrendAdverse: true,
     });
     expect(crossed.adverseGear).toBe(2);
-    expect(crossed.reason).toBe('would_cross_ltp');
-    expect(crossed.proposedSl).toBeNull();
+    expect(crossed.reason).toBe('armed_cushion_capped');
+    expect(crossed.proposedSl).toBeGreaterThan(99.5);
+    expect(crossed.proposedSl).toBeLessThan(100);
   });
 
   it('T16 RUNNER-LOCK: 1.5R/2.0R/3.0R peaks book 80/85/90% of the move (into TP1/TP2)', () => {
@@ -590,5 +653,107 @@ describe('v21.31.0 wiring locks', () => {
     expect(link).not.toContain('b.preTp1Trail = mon.preTp1Trail || null;');
     expect(link).toContain('if (deepEval.preTp1Trail) b.preTp1Trail = deepEval.preTp1Trail;');
     expect(link).toContain('if (mon.preTp1Trail) b.preTp1Trail = mon.preTp1Trail;');
+  });
+});
+
+// ============================================================
+// v21.56+ FEE-COVER NET CUSHION — capped trail stops must clear
+// feeFloor + 0.08R (net), never book a dust gross profit that
+// donates both CoinDCX taker fees. Live evidence: 14 TRAILED_SL
+// exits, fee ate 54% of gross; 3 PRE_TP1_TRAIL_FEE_GAP_EXIT net -0.05.
+// ============================================================
+describe('v21.56+ fee-cover net cushion', () => {
+  const netBase = {
+    mode: 'enforce', side: 'LONG', entry: 100, initialStopLoss: 99,
+    currentStopLoss: 99, risk: 1, feeFloor: 100.12, volClass: 'NORMAL',
+    momentumState: 'STEADY', openedAt: 1_000_000, now: 1_200_000,
+    minAgeMs: 90000, minCushionR: 0.05,
+  };
+  it('holds (no stop) when the cap would sit below feeFloor + 0.08R net', () => {
+    const out = evaluatePreTp1NoLossTrail({ ...netBase, peakPrice: 100.30, ltp: 100.18 });
+    expect(out.armed).toBe(true);
+    expect(out.applied).toBe(false);
+    expect(out.proposedSl).toBeNull();
+    expect(out.reason).toBe('armed_cushion_below_net_floor');
+    expect(out.netFloorSl).toBeCloseTo(100.20, 5);
+    expect(out.netCushionR).toBe(0.08);
+  });
+  it('snaps to the net floor when the 5bps gap overshoots it by a hair', () => {
+    const out = evaluatePreTp1NoLossTrail({ ...netBase, peakPrice: 100.30, ltp: 100.25 });
+    expect(out.applied).toBe(true);
+    expect(out.proposedSl).toBeCloseTo(100.20, 5);
+    expect(out.reason).toBe('armed_cushion_capped');
+    expect(out.lockedProfitR).toBeGreaterThanOrEqual(0.20);
+  });
+  it('SHORT mirror: holds below the net floor, caps at it when room exists', () => {
+    const below = evaluatePreTp1NoLossTrail({
+      ...netBase, side: 'SHORT', initialStopLoss: 101, currentStopLoss: 101,
+      feeFloor: 99.88, peakPrice: 99.70, ltp: 99.82,
+    });
+    expect(below.applied).toBe(false);
+    expect(below.reason).toBe('armed_cushion_below_net_floor');
+    const atFloor = evaluatePreTp1NoLossTrail({
+      ...netBase, side: 'SHORT', initialStopLoss: 101, currentStopLoss: 101,
+      feeFloor: 99.88, peakPrice: 99.70, ltp: 99.75,
+    });
+    expect(atFloor.applied).toBe(true);
+    expect(atFloor.proposedSl).toBeCloseTo(99.80, 5);
+  });
+  it('minNetCushionR: 0 restores legacy dust-cap behavior', () => {
+    const out = evaluatePreTp1NoLossTrail({ ...netBase, peakPrice: 100.30, ltp: 100.18, minNetCushionR: 0 });
+    expect(out.applied).toBe(true);
+    expect(out.reason).toBe('armed_cushion_capped');
+  });
+  it('minBufferRFloor raises the no-loss floor for LOW vol (0.06 -> 0.15)', () => {
+    const old = evaluatePreTp1NoLossTrail({ ...netBase, volClass: 'LOW', peakPrice: 100.30, ltp: 100.25 });
+    const raised = evaluatePreTp1NoLossTrail({ ...netBase, volClass: 'LOW', peakPrice: 100.30, ltp: 100.25, minBufferR: 0.15 });
+    expect(old.bufferR).toBe(0.06);
+    expect(raised.bufferR).toBe(0.15);
+    expect(raised.noLossSl).toBeCloseTo(100.27, 5);
+  });
+  it('wiring: deep-monitor call passes minNetCushionR + config default 0.08', () => {
+    const link = fs.readFileSync(path.join(process.cwd(), 'server/ai/mtfAutoLink.js'), 'utf8');
+    expect(link).toContain('preTp1MinNetCushionR: 0.08');
+    expect(link).toContain('minNetCushionR: liveCtx.minNetCushionR ?? _guardCfg?.preTp1MinNetCushionR ?? 0.08');
+    expect(link).toContain('preTp1MinNetCushionR: [0, 0.4]');
+  });
+});
+
+// ============================================================
+// v21.56+ PULLBACK-PHASE giveback widening — PULLBACK/RETEST get
+// extra giveback room so the trail does not snap shut on the first
+// pullback bar; CONFIRMED keeps the normal band.
+// ============================================================
+describe('v21.56+ pullback phase giveback widening', () => {
+  // peakR 1.2 so the effective giveback is not capped by peakR (cap =
+  // min(givebackR, peakR)) and the widening is observable.
+  const pbBase = {
+    mode: 'enforce', side: 'LONG', entry: 100, initialStopLoss: 99,
+    currentStopLoss: 99, peakPrice: 101.2, ltp: 100.4, risk: 1,
+    feeFloor: 100.12, volClass: 'NORMAL', momentumState: 'STEADY',
+    openedAt: 1_000_000, now: 1_200_000, minAgeMs: 90000, minCushionR: 0.05,
+  };
+  it('PULLBACK widens giveback by +0.20R (trail further from peak)', () => {
+    const plain = evaluatePreTp1NoLossTrail({ ...pbBase });
+    const pb = evaluatePreTp1NoLossTrail({ ...pbBase, pullbackPhase: 'PULLBACK' });
+    expect(plain.givebackR).toBe(0.55);
+    expect(pb.givebackR).toBeCloseTo(0.75, 2);
+    expect(pb.phaseWidenR).toBe(0.2);
+    expect(pb.trailSl).toBeLessThan(plain.trailSl);
+  });
+  it('RETEST widens by +0.25R; CONFIRMED keeps the normal band', () => {
+    const rt = evaluatePreTp1NoLossTrail({ ...pbBase, pullbackPhase: 'RETEST' });
+    const cf = evaluatePreTp1NoLossTrail({ ...pbBase, pullbackPhase: 'CONFIRMED' });
+    expect(rt.givebackR).toBeCloseTo(0.8, 2);
+    expect(rt.phaseWidenR).toBe(0.25);
+    expect(cf.givebackR).toBe(0.55);
+    expect(cf.phaseWidenR).toBe(0);
+  });
+  it('wiring: deep monitor computes phase and passes it to the trail', () => {
+    const link = fs.readFileSync(path.join(process.cwd(), 'server/ai/mtfAutoLink.js'), 'utf8');
+    expect(link).toContain('const _pullbackPhase = classifyPullbackPhase({');
+    expect(link).toContain('pullbackPhase: liveCtx.pullbackPhase ?? _pullbackPhase.phase');
+    expect(link).toContain('pullbackPhase: _pullbackPhase,');
+    expect(link).toContain('pullbackPhase: deepEval.pullbackPhase?.phase ?? null');
   });
 });

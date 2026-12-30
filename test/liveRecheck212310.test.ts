@@ -217,7 +217,10 @@ describe('v21.23.10 S3 — exchange close verdict check (fabricated CLOSE cure)'
         executionMode: 'LIVE', traded: true, fullControl: true, openedInLiveMode: true,
         symbol: 'SOL', market: 'CRYPTO', execMarket: 'FUTURES', ccy: 'USDT',
         side: 'LONG', score: 92, tier: 'ELITE', mode: 'INTRADAY', holdMin: 45,
-        entry: 150, ltp: 150, stopLoss: 147, initialStopLoss: 147, trailedStopLoss: 147, peakPrice: 155,
+        // peakPrice 150.5 => peakR 0.17 (never-green band, < 0.5 runner-guard
+        // threshold) so the UC-flip verdict path is exercised. The old 155
+        // (peakR 1.67) is a proved runner — correctly held by the trail.
+        entry: 150, ltp: 150, stopLoss: 147, initialStopLoss: 147, trailedStopLoss: 147, peakPrice: 150.5,
         t1: 154.5, t2: 159, qty: 2, leverage: 5, walletINR: 10000,
         atrPct: 1.0, volClass: 'NORMAL', t1ClosePct: 0.5, closeAtTp1: false,
         openedAt: now - 3600_000, dayKey: 'seed', status: 'OPEN',
@@ -345,7 +348,28 @@ describe('v21.23.10 S5 — fastEntryProbeLoop parity (backoff + metals/equitySim
 // ---------------------------------------------------------------
 describe('v21.23.10 S6 — 15s deep-tick board ab boardSigs ke saath banta hai', () => {
   it('deep tick getDualMtfBoard call me boardSigs pass hota hai (60s loop jaisa; v21.25.3: canonical desk merge)', () => {
-    expect(ROUTES_SRC).toContain("const boardSigs = await boardSignalsForDesk(market, depsForSignals());\n          boards[market] = await getDualMtfBoard({ market, mode: cfg.mode, holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs, fx: fxLive }).catch(() => null);");
+    expect(ROUTES_SRC).toContain('const boardSigs = await boardSignalsForDesk(market, depsForSignals());');
+    expect(ROUTES_SRC).toContain(': await getDualMtfBoard({ market, mode: cfg.mode, holdMin: cfg.holdMin, minScore: cfg.minScore, boardSigs, fx: fxLive }).catch(() => null);');
+  });
+});
+
+// ---------------------------------------------------------------
+// S14 — /api/ai/mtf-auto/preview INDIA branch: boardSigs define karna
+// ---------------------------------------------------------------
+// Preview handler INDIA ke liye getDualMtfBoard ko bare `boardSigs`
+// pass karta tha — variable kahin define hi nahi tha, to INDIA desk
+// enabled hote hi ReferenceError → 500 "mtf auto preview failed".
+// /run handler me wahi call theek se `await boardSignalsForDesk` ke
+// saath hai; preview ab wahi canonical helper use karta hai.
+describe('S14 — mtf-auto/preview INDIA branch boardSigs define karta hai', () => {
+  it('preview handler boardSigs ko boardSignalsForDesk se fill karta hai (no bare boardSigs)', () => {
+    const start = ROUTES_SRC.indexOf("app.get('/api/ai/mtf-auto/preview'");
+    const end = ROUTES_SRC.indexOf("app.post('/api/ai/mtf-auto/run'", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const previewSrc = ROUTES_SRC.slice(start, end);
+    expect(previewSrc).toContain('boardSigs: await boardSignalsForDesk(market, deps)');
+    expect(previewSrc).not.toContain('minScore: cfg.minScore,\n          boardSigs, fx:');
   });
 });
 
@@ -461,6 +485,8 @@ describe('v21.23.10 S10 — proTraderGate dataDegraded block (v21.23.4 parity)',
 // ---------------------------------------------------------------
 describe('v21.23.10 S11 — _sanitizeCfg allowlist (markets/liveExecution dead keys GONE)', () => {
   it('updateMtfAutoConfig dead keys persist NAHI karta', () => {
+    // minScore floor is operator-tunable down to ACTION (65) — a 75 write
+    // now persists as-is (the old 80+ STRONG clamp was lowered).
     const cfg = updateMtfAutoConfig({ minScore: 75, markets: ['CRYPTO'], liveExecution: true } as any);
     expect((cfg as any).markets).toBeUndefined();
     expect((cfg as any).liveExecution).toBeUndefined();

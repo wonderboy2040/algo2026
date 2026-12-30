@@ -43,7 +43,7 @@ const NOW = 1_765_000_000_000;
 const row = (over: any = {}) => ({
   ok: true, symbol: 'BTCUSDT', side: 'LONG',
   directionVerified: true, directionVerdict: 'VERIFIED', triggerFired: true,
-  plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+  plan: { entry: 100, stopLoss: 97.5, t1: 101, t2: 102 },
   context: { atrPct: 1 },
   builtAt: NOW,
   ...over,
@@ -114,25 +114,25 @@ describe('v21.38.0 — pure preEntryRecheck', () => {
   });
 
   it('blocks a late chase >25% of risk past entry, allows 20%', () => {
-    const late = preEntryRecheck({ row: row(), side: 'LONG', livePrice: 100.3, now: NOW });
+    const late = preEntryRecheck({ row: row(), side: 'LONG', livePrice: 100.75, now: NOW });
     expect(late.ok).toBe(false);
     expect(late.state).toBe('LATE_CHASE');
     expect(late.metrics.chaseRatio).toBeCloseTo(0.3, 3);
-    const ok = preEntryRecheck({ row: row(), side: 'LONG', livePrice: 100.2, now: NOW });
+    const ok = preEntryRecheck({ row: row(), side: 'LONG', livePrice: 100.5, now: NOW });
     expect(ok.ok).toBe(true);
   });
 
   it('blocks a reversal >20% of risk against the side (LONG + SHORT mirrors)', () => {
-    const longBad = preEntryRecheck({ row: row(), side: 'LONG', livePrice: 99.7, now: NOW });
+    const longBad = preEntryRecheck({ row: row(), side: 'LONG', livePrice: 99.25, now: NOW });
     expect(longBad.ok).toBe(false);
     expect(longBad.state).toBe('REVERSAL');
     expect(longBad.metrics.adverseRatio).toBeCloseTo(0.3, 3);
 
     const shortRow = row({
-      side: 'SHORT', plan: { entry: 100, stopLoss: 101, t1: 99, t2: 98 },
+      side: 'SHORT', plan: { entry: 100, stopLoss: 102.5, t1: 99, t2: 98 },
       directionVerified: true,
     });
-    const shortBad = preEntryRecheck({ row: shortRow, side: 'SHORT', livePrice: 100.3, now: NOW });
+    const shortBad = preEntryRecheck({ row: shortRow, side: 'SHORT', livePrice: 100.75, now: NOW });
     expect(shortBad.ok).toBe(false);
     expect(shortBad.state).toBe('REVERSAL');
   });
@@ -271,7 +271,7 @@ function cleanBoard(over: any = {}) {
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
       // Keep enough remaining R:R for the precision guard; this test isolates downstream gates.
-      plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
+      plan: { entry: 100, stopLoss: 97.5, t1: 102.5, t2: 104 },
       // SL = 1% and ATR = 0.5% → 2× ATR stop, passes the entry-quality floor.
       context: { regime: 'TREND_UP', adx: 25, rsi: 62, dir: 1, atrPct: 0.5 },
       trigger: { rsi: 62, dir: 1, pullbackReclaim: true },
@@ -331,7 +331,7 @@ describe('v21.38.0 — auto tick enforcement + parity', () => {
   it('precision veto survives shadow mode for a 1:1 ticket chased by 0.30R', async () => {
     __resetMtfAutoForTests({config: {enabled:true, executionMode:'paper', preEntryRecheck:'shadow', desks:{india:false,crypto:true}}});
     const {paper,calls} = fakePaper();
-    const board = cleanBoard({plan:{entry:100,stopLoss:99,t1:101,t2:102}});
+    const board = cleanBoard({plan: { entry: 100, stopLoss: 97.5,t1:101,t2:102}});
     const out = await mtfAutoTick(tick(paper,board,{quotes:{BTC:{price:100.3}}}));
     expect(out.skipped.join(' ')).toContain('Sniper late-entry');
     expect(calls.opened).toHaveLength(0);
@@ -376,8 +376,8 @@ describe('v21.38.0 — auto tick enforcement + parity', () => {
     });
     const { paper, calls } = fakePaper();
     const board = cleanBoard({
-      // SL 1% with 1% ATR = 1.0× ATR (< 1.1 floor) and a fading 1-bar ROC.
-      context: { regime: 'TREND_UP', adx: 25, rsi: 62, dir: 1, atrPct: 1 },
+      // SL 2.5% with 2.5% ATR = 1.0× ATR (< 1.1 floor) and a fading 1-bar ROC.
+      context: { regime: 'TREND_UP', adx: 25, rsi: 62, dir: 1, atrPct: 2.5 },
       trigger: { rsi: 62, dir: 1, pullbackReclaim: true, roc1: -0.1, roc3: -0.2 },
     });
     const out = await mtfAutoTick(tick(paper, board));
@@ -411,7 +411,7 @@ const gateRow = (over: any = {}) => ({
   triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
   ensembleSignalAvailable: true,
   autoEligible: true, autoBlockers: [],
-  plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+  plan: { entry: 100, stopLoss: 97.5, t1: 101, t2: 102 },
   ...over,
 });
 const mainSignal = { side: 'LONG', grade: 'STRONG', confidence: 82, signalAge: { ageMs: 10 * 60_000 } };

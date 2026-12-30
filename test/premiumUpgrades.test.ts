@@ -141,6 +141,22 @@ describe('premium backtest harness (monetery rules)', () => {
     }
     expect(runPremiumBacktest(flat).count).toBe(0);
   });
+  it('premiumExits: ms timestamps evaluate bars beyond the entry bar (production fetch unit)', () => {
+    // Production fetch paths return ms — a seconds-only assumption made
+    // exitIdx break on the next bar, so exits saw only the entry bar.
+    const t0 = Date.UTC(2025, 0, 1) * 1000 - IST * 1000; // 2025-01-01 09:15 IST, ms
+    const bars = [
+      { time: t0, open: 100, high: 101, low: 99.8, close: 100.5, volume: 1 },
+      { time: t0 + 300_000, open: 100.5, high: 106, low: 99.8, close: 105, volume: 1 }, // high 106 > entry 100 + 2R (risk 0.5)
+      { time: t0 + 600_000, open: 105, high: 107, low: 104, close: 106, volume: 1 },
+    ];
+    // stop 99.5, entry open 100 -> risk 0.5; bar 1 high 106 = +12R > rr1/rr2
+    const ex = premiumExits(bars, 0, 99.5, ['rr1', 'rr2', 'eod']);
+    expect(ex.rr1).toBe(1);
+    expect(ex.rr2).toBe(2);
+    expect(ex.eod).toBeGreaterThan(0);
+  });
+
   it('premiumExits: stop-first bar returns -1 across RR exits', () => {
     const t0 = Date.UTC(2025, 0, 1) / 1000 - IST; // 2025-01-01 09:15 IST
     const bars = [

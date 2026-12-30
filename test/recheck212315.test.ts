@@ -72,12 +72,15 @@ describe('v21.23.15 recheck — desk scope + safety source pins', () => {
     expect(hits.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('live order arming follows the per-desk site flag, not global executionMode alone', () => {
+  it('live order arming requires executionMode live (autoSyncSiteLive never promotes paper)', () => {
     const ai = read('server/ai/mtfAutoLink.js');
     expect(ai).toContain('const wantLiveOrder = cfg.liveEntryPaused !== true && !isSimRow');
     expect(ai).toContain('Boolean(siteLiveForDesk(p, row.market))');
-    expect(ai).toContain("(cfg.executionMode === 'live' || cfg.autoSyncSiteLive !== false)");
+    // executionMode is the SOLE live switch — autoSyncSiteLive must not
+    // promote a paper config to a real order.
+    expect(ai).not.toContain("(cfg.executionMode === 'live' || cfg.autoSyncSiteLive !== false)");
     expect(ai).not.toContain("cfg.executionMode === 'live' || Boolean(siteLiveForDesk(p, row.market)");
+    expect(ai).toContain("cfg.executionMode === 'live' &&");
   });
 
   it('daily quota is not silently inflated to 15 in live mode', () => {
@@ -96,8 +99,12 @@ describe('v21.23.15 recheck — desk scope + safety source pins', () => {
     // khaate), par day boundary still per-desk UTC/IST hi hai.
     expect(ai).toContain('const dayRows = stDay.book.filter(b => isSessionQuotaEntry(b, isLiveSession));');
     expect(ai).toContain('const dayCountAllDesks = dayRows.filter(b => b.dayKey === dayKeyFor(b.market, new Date(now))).length;');
-    expect(ai).toContain('const flipDayCount = stq.book.filter(b => isSessionQuotaEntry(b, flipLiveSession))');
-    expect(ai).toContain('.filter(b => b.dayKey === dayKeyFor(b.market, new Date(now))).length;');
+    // v21.56+ flip self-block fix: flip quota now excludes the just-closed
+    // row by identity (paperId / symbol+openedAt) before comparing.
+    expect(ai).toContain('const flipDayCount = stq.book');
+    expect(ai).toContain('.filter(b2 => isSessionQuotaEntry(b2, flipLiveSession))');
+    expect(ai).toContain('.filter(b2 => !(closingId != null && b2.paperId != null && String(b2.paperId) === String(closingId)))');
+    expect(ai).toContain('.filter(b2 => b2.dayKey === dayKeyFor(b2.market, new Date(now))).length;');
   });
 
   it('POST /mtf-auto/config paper mode defaults autoSyncSiteLive to false', () => {

@@ -22,11 +22,11 @@ import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { useAuthState } from './hooks/useAuthState';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AiModeSwitch } from './components/AiModeSwitch';
-import { WifiOff, Bot, Landmark, Activity, Layers, Sun, Moon, LogOut, AlertTriangle, Loader } from 'lucide-react';
+import { WifiOff, Bot, Activity, Layers, Sun, Moon, LogOut, AlertTriangle, Loader } from 'lucide-react';
 import { APP_VERSION, APP_TITLE } from './version';
 
-type Desk = 'india' | 'nsefno' | 'crypto' | 'bots' | 'premium' | 'cryptolab';
-const DESK_ORDER: Desk[] = ['india', 'nsefno', 'crypto', 'bots', 'premium', 'cryptolab'];
+type Desk = 'nsefno' | 'crypto' | 'bots' | 'premium' | 'cryptolab';
+const DESK_ORDER: Desk[] = ['nsefno', 'crypto', 'bots', 'premium', 'cryptolab'];
 
 // Lazy desks with auto-recovery after deploys (stale hashed chunks
 // in the SW cache -> one forced reload instead of a broken screen).
@@ -56,7 +56,6 @@ function lazyWithRetry(importFn: () => Promise<any>, name: string) {
   );
 }
 
-const IndiaIntradayTab = lazyWithRetry(() => import('./components/tabs/IndiaIntradayTab'), 'india');
 const NseFnoTab = lazyWithRetry(() => import('./components/tabs/NseFnoTab'), 'nsefno');
 const CoinDcxTab = lazyWithRetry(() => import('./components/tabs/CoinDcxTab'), 'coindcx');
 // v20.8.0 JEV BOT LAB desk — 3-arm honest-signal pipeline dashboard.
@@ -66,8 +65,7 @@ const PremiumCandleTab = lazyWithRetry(() => import('./components/tabs/PremiumCa
 // Crypto Lab — BTC/ETH/XAU/XAG multi-TF backtest desk.
 const CryptoLabTab = lazyWithRetry(() => import('./components/tabs/CryptoLabTab'), 'cryptolab');
 
-const DESK_META: Record<Desk, { label: string; icon: 'landmark' | 'layers' | 'bot' | 'activity' }> = {
-  india: { label: 'India Intraday', icon: 'landmark' },
+const DESK_META: Record<Desk, { label: string; icon: 'layers' | 'bot' | 'activity' }> = {
   nsefno: { label: 'NSE F&O', icon: 'layers' },
   crypto: { label: 'CoinDCX', icon: 'bot' },
   bots: { label: 'Bot Lab', icon: 'activity' },
@@ -76,8 +74,7 @@ const DESK_META: Record<Desk, { label: string; icon: 'landmark' | 'layers' | 'bo
 };
 
 // Desk icon — one lucide set, inherits the text color of its row
-function DeskIcon({ name, size = 16 }: { name: 'landmark' | 'layers' | 'bot' | 'activity'; size?: number }) {
-  if (name === 'landmark') return <Landmark size={size} strokeWidth={1.5} />;
+function DeskIcon({ name, size = 16 }: { name: 'layers' | 'bot' | 'activity'; size?: number }) {
   if (name === 'layers') return <Layers size={size} strokeWidth={1.5} />;
   if (name === 'bot') return <Bot size={size} strokeWidth={1.5} />;
   return <Activity size={size} strokeWidth={1.5} />;
@@ -113,7 +110,7 @@ export default function App() {
     pinInput, setPinInput, verifyPin, loginBusy, loginError,
     logout, theme, toggleTheme, backend, serverVersion,
   } = useAuthState();
-  const [desk, setDesk] = useState<Desk>('india');
+  const [desk, setDesk] = useState<Desk>('nsefno');
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   // v20.8.3 ALWAYS-LATEST: build-time APP_VERSION vs server-side `v` (/api/ping).
   // Mismatch = browser me PURANA dist chal raha hai (the "v20.7.5 serve" bug) —
@@ -129,12 +126,14 @@ export default function App() {
     return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off); };
   }, []);
 
-  // deep-link: /?tab=india|nsefno|crypto|bots (legacy ?tab=trading -> india, ?tab=fno -> nsefno)
+  // deep-link: /?tab=nsefno|crypto|bots|premium|cryptolab
+  // (legacy ?tab=trading/?tab=india -> nsefno, ?tab=fno -> nsefno,
+  //  ?tab=cuaagents -> nsefno (CUA Agents desk removed v21.58))
   useEffect(() => {
     try {
       const t = new URLSearchParams(window.location.search).get('tab');
-      const d = t === 'trading' ? 'india' : t === 'fno' ? 'nsefno' : t;
-      if (d === 'india' || d === 'nsefno' || d === 'crypto' || d === 'bots' || d === 'premium' || d === 'cryptolab') setDesk(d);
+      const d = (t === 'trading' || t === 'india' || t === 'cuaagents') ? 'nsefno' : t === 'fno' ? 'nsefno' : t;
+      if (d === 'nsefno' || d === 'crypto' || d === 'bots' || d === 'premium' || d === 'cryptolab') setDesk(d);
     } catch { /* non-fatal */ }
   }, []);
 
@@ -158,7 +157,7 @@ export default function App() {
     } catch { /* non-fatal */ }
   }, []);
 
-  // keyboard: 1 -> India desk, 2 -> CoinDCX desk, 3 -> Bots desk
+  // keyboard: 1 -> NSE F&O, 2 -> CoinDCX, 3 -> Bot Lab, 4 -> Premium, 5 -> Crypto Lab
   useEffect(() => {
     if (!isAuthenticated) return;
     const onKey = (e: KeyboardEvent) => {
@@ -170,12 +169,11 @@ export default function App() {
       // open (both desks use the same convention) — pressing 1/2/3 mid-
       // analysis unmounted the tab and destroyed the pinned-signal modal.
       if (typeof document !== 'undefined' && document.body?.style?.overflow === 'hidden') return;
-      if (e.key === '1') setDesk('india');
-      if (e.key === '2') setDesk('nsefno');
-      if (e.key === '3') setDesk('crypto');
-      if (e.key === '4') setDesk('bots');
-      if (e.key === '5') setDesk('premium');
-      if (e.key === '6') setDesk('cryptolab');
+      if (e.key === '1') setDesk('nsefno');
+      if (e.key === '2') setDesk('crypto');
+      if (e.key === '3') setDesk('bots');
+      if (e.key === '4') setDesk('premium');
+      if (e.key === '5') setDesk('cryptolab');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -212,7 +210,7 @@ export default function App() {
           <div className="text-center mb-8">
             <div className="text-slate-500 mb-4 flex justify-center"><Activity size={28} strokeWidth={1.5} /></div>
             <h1 className="text-2xl font-medium text-slate-100 font-display">SmartAI Pro</h1>
-            <div className="text-slate-500 text-[12px] mt-2">Trading terminal · India Intraday + CoinDCX desks</div>
+            <div className="text-slate-500 text-[12px] mt-2">Trading terminal · NSE F&amp;O + CoinDCX desks</div>
           </div>
           <div className="relative z-10">
             <input
@@ -344,7 +342,6 @@ export default function App() {
               <div className="text-slate-500 text-sm">Reload karo ya dusri desk kholo</div>
             </div>
           }>
-            {desk === 'india' && <IndiaIntradayTab />}
             {desk === 'nsefno' && <NseFnoTab />}
             {desk === 'crypto' && <CoinDcxTab />}
             {desk === 'bots' && <BotsTab />}

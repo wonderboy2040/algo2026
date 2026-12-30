@@ -68,7 +68,7 @@ function boardFixture(symbol = 'BTCUSDT', over = {}) {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+      plan: { entry: 100, stopLoss: 97.5, t1: 101, t2: 102 },
       drivers: ['dual-TF confirm: context+trigger aligned (+4)'],
       ...over,
     }],
@@ -237,8 +237,8 @@ describe('Phase 0 — effective risk caps', () => {
     expect(out.opened).toHaveLength(1);
     const rec = out.opened[0];
     expect(rec.executionMode).toBe('LIVE');
-    // ₹100 risk / 84 fx = $1.1904 risk budget; |100−99| = 1 → qty 1.1904
-    expect(rec.qty).toBeCloseTo(1.1904, 4);
+    // ₹100 risk / 84 fx = $1.1904 risk budget; |100−97.5| = 2.5 → qty 0.4761
+    expect(rec.qty).toBeCloseTo(0.4761, 4);
     expect(rec.riskINR).toBeCloseTo(100, 1);       // 1% of ₹10k, NOT configured ₹2000
     // v21.46.x: BTC now carries the CORE-4 symbol-leverage override (20x,
     // user spec "BTC-20x / ETH-20x on every session") which takes precedence
@@ -251,11 +251,11 @@ describe('Phase 0 — effective risk caps', () => {
 
     // exchange order carried the same effective numbers
     const order = exec.mock.calls[0][0];
-    expect(order.qty).toBeCloseTo(1.1904, 4);
+    expect(order.qty).toBeCloseTo(0.4761, 4);
     expect(order.leverage).toBe(20);
     expect(order.walletDeployPct).toBe(25);
     expect(order.deployedWalletINR).toBe(2500);
-    expect(order.marginUSDT).toBeCloseTo((1.1904 * 100) / 20, 4);
+    expect(order.marginUSDT).toBeCloseTo((0.4761 * 100) / 20, 4);
   });
 
   it('deploy cap math stays consistent with computeWallet95Deployment', () => {
@@ -775,7 +775,7 @@ describe('Phase 0 — LIVE entry quality vetoes', () => {
       boards: {
         CRYPTO: boardFixture('DOTUSDT', {
           side: 'SHORT',
-          plan: { entry: 100, stopLoss: 100.55, t1: 99.2, t2: 98.4 },
+          plan: { entry: 100, stopLoss: 102.5, t1: 99.2, t2: 98.4 },
           context: { atrPct: 0.68 },
           trigger: { roc1: 0.05, roc3: 0.1, volRatio: 1.2 },
         }),

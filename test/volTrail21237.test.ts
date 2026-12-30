@@ -514,7 +514,8 @@ describe('v21.23.7 S9b — mtfAutoTick entry stamps vol class + t1ClosePct', () 
         triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
         autoEligible: true, autoBlockers: [],
         // Keep enough remaining R:R for the precision guard; this test isolates downstream gates.
-        plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
+        // v21.55: stop >=2% so the FUTURES stop-distance gate (CRYPTO stamp) passes.
+        plan: { entry: 100, stopLoss: 97.5, t1: 102.5, t2: 104 },
         context: { atrPct: 2.2, dir: 1 },
         drivers: ['x'],
       }],

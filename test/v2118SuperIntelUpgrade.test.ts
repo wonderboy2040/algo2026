@@ -41,13 +41,10 @@ describe('v21.18.0 — Dual-TF Superintelligence Board + FreeLLMAPI + Wallet 10x
     expect(panelSrc).toContain('1h Deep + 15m Action');
     expect(panelSrc).toContain("id: 'SCALP'");
 
-    // Integrated inside Section 01 · Superintelligence Signal Board on both desks
+    // IndiaIntradayTab merged into CoinDcxTab — assert the surviving tab.
     const cxSrc = fs.readFileSync(path.resolve('src/components/tabs/CoinDcxTab.tsx'), 'utf8');
-    const inSrc = fs.readFileSync(path.resolve('src/components/tabs/IndiaIntradayTab.tsx'), 'utf8');
     expect(cxSrc).toContain('<MTFDualBoardPanel');
-    expect(inSrc).toContain('<MTFDualBoardPanel');
     expect(cxSrc).not.toContain('num="01d"');
-    expect(inSrc).not.toContain('num="01d"');
   });
 
   it('2) upgrades Super Score with Top AI Agents + SVA + FreeLLMAPI Council accuracy', () => {
@@ -224,7 +221,7 @@ describe('v21.18.0 — Dual-TF Superintelligence Board + FreeLLMAPI + Wallet 10x
             counterTrend: false,
             grade: 'A',
             costR: 0.12,
-            plan: { entry: 150, stopLoss: 147, t1: 154.5, t2: 159 },
+            plan: { entry: 150, stopLoss: 146.25, t1: 154.5, t2: 159 },
           },
         ],
       },
@@ -285,7 +282,7 @@ describe('v21.18.0 — Dual-TF Superintelligence Board + FreeLLMAPI + Wallet 10x
             // v21.38.0: paperLiveParity (default ON) runs the live direction gate.
             directionVerified: true, directionVerdict: 'VERIFIED',
             tfFit: 'GOOD', dualAligned: true, triggerFired: true, counterTrend: false, grade: 'A', costR: 0.1,
-            plan: { entry: 1000, stopLoss: 990, t1: 1020, t2: 1040 },
+            plan: { entry: 1000, stopLoss: 975, t1: 1020, t2: 1040 },
           }],
         },
       },
@@ -333,13 +330,11 @@ describe('v21.18.0 — Dual-TF Superintelligence Board + FreeLLMAPI + Wallet 10x
     expect(closedPaperIds).toEqual([501]);
   });
 
-  it('8) v21.19.0: completely removes legacy Superintelligence Signal Board UI from CoinDcxTab & IndiaIntradayTab', () => {
+  it('8) v21.19.0: completely removes legacy Superintelligence Signal Board UI from CoinDcxTab', () => {
+    // IndiaIntradayTab merged into CoinDcxTab — assert the surviving tab.
     const cxSrc = fs.readFileSync(path.resolve('src/components/tabs/CoinDcxTab.tsx'), 'utf8');
-    const inSrc = fs.readFileSync(path.resolve('src/components/tabs/IndiaIntradayTab.tsx'), 'utf8');
     expect(cxSrc).not.toContain('title="Superintelligence Signal Board"');
-    expect(inSrc).not.toContain('title="Superintelligence Signal Board"');
     expect(cxSrc).toContain('title="MTF Dual-Timeframe Signal Board"');
-    expect(inSrc).toContain('title="MTF Dual-Timeframe Signal Board"');
   });
 
   it('9) v21.19.0: fixes LONG/SHORT signal inversion on intraday reversals and enforces SL-vs-LTP geometry', () => {
@@ -442,7 +437,7 @@ describe('v21.18.0 — Dual-TF Superintelligence Board + FreeLLMAPI + Wallet 10x
       triggerFired: true,
       context: { dir: 1, score: 84, trend: 'UP', structure: 'HH-HL', adx: 26, rsi: 59, earlyIgnition: true, exhausted: false },
       trigger: { dir: 1, score: 82, broke: true, volRatio: 1.7, bodyPct: 68, rsi: 58, earlyIgnition: true, reversalRisk: false, opposingFlow: false, overextended: false },
-      plan: { entry: 150, stopLoss: 148.5, t1: 151.5, t2: 153, stopPct: 1.0, netRR: { t1: 0.85, t2: 1.75 } },
+      plan: { entry: 150, stopLoss: 146.25, t1: 151.5, t2: 153, stopPct: 1.0, netRR: { t1: 0.85, t2: 1.75 } },
       tfFit: { verdict: 'GOOD', ratioT1: 1.5, note: 'good' },
       costs: { costR: 0.12, roundTripPct: 0.1 },
       // v21.23.2: production planner measured worldIndicators ke saath aata

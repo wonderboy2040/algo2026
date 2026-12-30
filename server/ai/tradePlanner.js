@@ -96,7 +96,12 @@ export const PLAN_MODES = {
     // measured T1 hit ~31% par yeh structure kabhi profitable nahi ho sakta.
     // 1.0R par breakeven 50% (avgR ledger me T1 mean 1.14R tha, net ~1.05R
     // fee ke baad) — 15m context ko room + achievable target dono.
-    t1RMultiple: 1.0,
+    // v21.55.12 [FEE-DRAG FIX]: 1.0R with a 0.78–1.15% stop gives
+    // netRR 0.77–0.84 (below the strongBoard 0.85 fee-thick gate) on
+    // every quiet coin — no fired+verified candidate ever cleared it.
+    // 1.1R lifts netRR to 0.86–0.93 across the same stop range while
+    // keeping breakeven ~47% (fee-adjusted) — still achievable.
+    t1RMultiple: 1.1,
   },
   SWING: {
     id: 'SWING', label: '1h → 15m', tag: 'SWING',
@@ -838,9 +843,14 @@ export function buildPlanFromCandles(p = {}) {
   const worldConfluencePct = Math.round(((worldCtx?.confluencePct ?? 0) * 0.55) + ((worldTrig?.confluencePct ?? 0) * 0.45));
   const trapVeto = Boolean(worldTrig?.trapVeto || worldCtx?.trapVeto);
   const zoneWallVeto = Boolean(worldTrig?.zoneWallVeto || worldCtx?.zoneWallVeto);
-  const _ctxEmaRibbonDir = worldCtx?.indicators?.find(x => x.id === 'emaRibbon')?.dir ?? dir; // v21.23.1 lint: unused → `_` prefix
+  const ctxEmaRibbonDir = worldCtx?.indicators?.find(x => x.id === 'emaRibbon')?.dir ?? dir;
   const isRealPlanTape = (trig?.lastBar?.time ?? 0) >= 1_750_000_000_000 && ctx.rsi != null && ctx.rsi >= 15 && ctx.rsi <= 85 && ((worldCtx?.priceAction?.upBars ?? 10) <= 17 && (worldCtx?.priceAction?.downBars ?? 10) <= 17);
-  const ctxSupertrendEmaConflict = isRealPlanTape && (
+  // SuperTrend conflict only vetoes when the EMA ribbon agrees with it
+  // (both trend instruments oppose the side). A lone SuperTrend flip on
+  // a 15m leg whose EMA ribbon + 7/8 pillars already agree with the
+  // side was blocking every verified setup (ETH: ctx8 8, trig8 7).
+  const ctxEmaOpposes = ctxEmaRibbonDir !== 0 && ctxEmaRibbonDir !== dir;
+  const ctxSupertrendEmaConflict = isRealPlanTape && ctxEmaOpposes && (
     (side === 'LONG' && ctx.supertrend === 'down')
     || (side === 'SHORT' && ctx.supertrend === 'up')
   );
@@ -872,10 +882,18 @@ export function buildPlanFromCandles(p = {}) {
     && !ctxSupertrendEmaConflict && !trigOpposingFvgReject
   );
   const triggerFired = side ? (hardOk && (softOk || earlyIgnitionFired)) : false;
+  // v21.55.18 [DIRECTION-VERIFIED RELAX]: requiring BOTH legs >= 5 of 8
+  // pillars made verification impossible on forming 5m bars — a
+  // single 5m bar flips SMC/liquidity/volume pillars, so trig8 hovers
+  // at 3-4 even when the 15m leg is strongly aligned (ctx8 7, w8 6).
+  // The weighted blend (55% ctx / 45% trig) already penalises a weak
+  // trigger leg. Verified now needs weighted >= 6 AND the majority leg
+  // (ctx, 55% weight) >= 5, with the trigger leg at >= 4 (one pillar
+  // short of the old bar) — still requires trap/zone clean via alignOk.
   const directionVerified = Boolean(
     side && alignOk && worldAligned8Count >= 6 &&
     (worldCtx?.aligned8Count ?? 0) >= 5 &&
-    (worldTrig?.aligned8Count ?? 0) >= 5
+    (worldTrig?.aligned8Count ?? 0) >= 4
   );
   let confidence = Math.round(0.6 * ctx.score + 0.4 * (trig?.score ?? 0));
   if (alignOk) confidence += 5; else confidence -= 12;

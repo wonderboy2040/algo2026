@@ -64,7 +64,7 @@ function boardFixture(over: Record<string, unknown> = {}) {
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
       // Keep enough remaining R:R for the precision guard; this test isolates downstream gates.
-      plan: { entry: 100, stopLoss: 99, t1: 102.5, t2: 104 },
+      plan: { entry: 100, stopLoss: 97.5, t1: 102.5, t2: 104 },
       ...over,
     }],
   };
@@ -219,9 +219,9 @@ describe('v21.44.0 — auto tick integration', () => {
     __resetMtfAutoForTests({ config: baseCfg });
     const { paper, calls } = fakePaper();
     const out = await mtfAutoTick({
-      // atr 1.5 vs 1% stop = 0.67× ATR → entry-quality noise stop-out, plus
+      // atr 2.5 vs 2.5% stop = 1.0× ATR → entry-quality noise stop-out, plus
       // the independent late-chase timing reason → two distinct voices.
-      boards: { CRYPTO: boardFixture({ ltp: 100.3, atr: 1.5 }) },
+      boards: { CRYPTO: boardFixture({ ltp: 100.3, atr: 2.5 }) },
       paper,
       now: Date.now(),
     });
@@ -236,7 +236,7 @@ describe('v21.44.0 — auto tick integration', () => {
     __resetMtfAutoForTests({ config: { ...baseCfg, entryQualityConsensus: 'shadow' } });
     const { paper, calls } = fakePaper();
     const out = await mtfAutoTick({
-      boards: { CRYPTO: boardFixture({ ltp: 100.3, atr: 1.5 }) },
+      boards: { CRYPTO: boardFixture({ ltp: 100.3, atr: 2.5 }) },
       paper,
       now: Date.now(),
     });
@@ -254,7 +254,7 @@ describe('v21.44.0 — auto tick integration', () => {
     __resetMtfAutoForTests({ config: { ...baseCfg, entryQualityConsensus: 'consensus', leanEntryLane: false } });
     const { paper, calls } = fakePaper();
     const out = await mtfAutoTick({
-      boards: { CRYPTO: boardFixture({ ltp: 100.3, atr: 1.5 }) },
+      boards: { CRYPTO: boardFixture({ ltp: 100.3, atr: 2.5 }) },
       paper,
       now: Date.now(),
     });
@@ -283,8 +283,10 @@ describe('v21.44.0 — auto tick integration', () => {
   it('a SAFETY contradiction (price through SL) blocks alone in consensus mode', async () => {
     __resetMtfAutoForTests({ config: baseCfg });
     const { paper, calls } = fakePaper();
+    // Gate-valid 2.5% stop (97.5) → price must run past the NEW stop to
+    // be plan-expired: 97.0 < 97.5 (was 98.9 vs old 1% stop 99).
     const out = await mtfAutoTick({
-      boards: { CRYPTO: boardFixture({ ltp: 98.9 }) },
+      boards: { CRYPTO: boardFixture({ ltp: 97.0 }) },
       paper,
       now: Date.now(),
     });

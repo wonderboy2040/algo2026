@@ -1046,6 +1046,9 @@ export function computeMarketLabIndex(symbol, bars5mIn = [], bars15mIn = [], spo
         votesFor: strat15.votesFor,
         votesAgainst: strat15.votesAgainst,
         topDrivers: (strat15.topDrivers || []).slice(0, 5),
+        // Lab→live promotion: per-strategy fired directions on 15m
+        // (same shape as moneteryStrategies.dirById15, core ids only).
+        dirById: Object.fromEntries((strat15?.votes || []).filter((v) => v.dir !== 0).map((v) => [v.id, v.dir])),
       } : null,
       chainFlow,
       luxQuant,
@@ -1284,7 +1287,7 @@ export function synthesizeTrendOptionCards(symbol, desk, marketLab, liveSpot = n
 /**
  * Indian index option round-trip charges for BUY entry -> EXIT (NSE / BSE F&O).
  */
-export function computeOptionCostEstimate({ venue = 'NSE', entry = 100, target = 120, lotSize = 75, perLotRisk = 1000 }) {
+export function computeOptionCostEstimate({ venue = 'NSE', entry = 100, target = 120, lotSize = 75, perLotRisk = 1000, maxCostR = 0.30 }) {
   const e = Number(entry) || 0;
   const t = Number(target) || e;
   const qty = Math.max(1, Math.round(Number(lotSize) || 1));
@@ -1300,10 +1303,15 @@ export function computeOptionCostEstimate({ venue = 'NSE', entry = 100, target =
   const estCostPerLotINR = r2(brokerage + stt + exchTxn + sebi + stamp + gst);
   const risk = Math.max(1, Number(perLotRisk) || 1);
   const costR = r2(estCostPerLotINR / risk);
+  // Operator-tunable fee-aware gate (config maxEntryCostR; default 0.30R):
+  // costR above the cap = round-trip charges eat too much of 1R risk.
+  // Exactly 0 = gate OFF (costOk always true). Unset/invalid = default 0.30.
+  const cap = Number(maxCostR) === 0 ? 0 : (Number.isFinite(Number(maxCostR)) && Number(maxCostR) > 0 ? Number(maxCostR) : 0.30);
   return {
     estCostPerLotINR,
     costR,
-    costOk: costR <= 0.28,
+    maxCostR: cap,
+    costOk: cap === 0 || costR <= cap,
     strictCostOk: costR < 0.20,
   };
 }
@@ -1435,6 +1443,7 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
     target: card?.target,
     lotSize: card?.lotSize,
     perLotRisk: card?.perLotRisk,
+    maxCostR: opts.maxEntryCostR,
   });
 
   const baseScore = Number(card?.aiScore) || 50;
@@ -1493,7 +1502,14 @@ export function scoreFnoBoardCandidate(card, marketLab, opts = {}) {
   // a hard block. Off (default) → delta 0, zero behavior change.
   const promotion = promotionDelta({
     symbol: card?.symbol, timeframe: '15m', sideSign,
-    dirById: marketLab?.moneteryStrategies?.dirById15 || null,
+    // Monetery pack (lab) + core strategy ensemble — lab winners use
+    // BOTH id namespaces (monetery_* and core ids like donchian /
+    // supertrend), so promotion must see both. Core wins on a clash
+    // (it is the lab-validated ensemble for the TF).
+    dirById: {
+      ...(marketLab?.moneteryStrategies?.dirById15 || {}),
+      ...(marketLab?.trendFollow?.strategies15m?.dirById || {}),
+    },
   });
   // v21.54 [POP WEIGHT]: POP now also tilts the board rank directly (±6 pts
   // around neutral 45). Synthesized aiScore already carries 26% POP weight;
@@ -1991,9 +2007,9 @@ export async function buildNseFnoBoard(deps, opts = {}) {
         })(), 3_500, null);
       }
 
-      const scored = rawCards.map(c =>
-        scoreFnoBoardCandidate(c, marketLabMap[c.symbol], { sessionOpen, istMin }),
-      );
+  const scored = rawCards.map(c =>
+    scoreFnoBoardCandidate(c, marketLabMap[c.symbol], { sessionOpen, istMin, maxEntryCostR: opts.maxEntryCostR }),
+  );
 
       scored.sort((a, b) => {
         if (b.strongBoardQualified !== a.strongBoardQualified) {

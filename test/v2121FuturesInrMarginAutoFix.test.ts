@@ -277,7 +277,7 @@ describe('v21.21.0 — CoinDCX Futures INR Wallet & Auto-Trade Insufficient Fund
                 triggerFired: true, dualAligned: true, counterTrend: false,
                 tfFit: 'OK', grade: 'A', costR: 0.1, holdMin: 45,
                 autoEligible: true, autoBlockers: [],
-                plan: { entry: 81000, stopLoss: 81800, t1: 80200, t2: 79400 },
+                plan: { entry: 81000, stopLoss: 83025, t1: 80200, t2: 79400 },
               },
               {
                 ok: true, symbol: 'SOLUSDT', market: 'CRYPTO', mode: 'INTRADAY', label: '15m + 5m',
@@ -286,7 +286,7 @@ describe('v21.21.0 — CoinDCX Futures INR Wallet & Auto-Trade Insufficient Fund
                 triggerFired: true, dualAligned: true, counterTrend: false,
                 tfFit: 'OK', grade: 'A', costR: 0.1, holdMin: 45,
                 autoEligible: true, autoBlockers: [],
-                plan: { entry: 103.5, stopLoss: 104.8, t1: 102.2, t2: 100.9 },
+                plan: { entry: 103.5, stopLoss: 106.088, t1: 102.2, t2: 100.9 },
               },
               {
                 ok: true, symbol: 'NEARUSDT', market: 'CRYPTO', mode: 'INTRADAY', label: '15m + 5m',
@@ -295,7 +295,7 @@ describe('v21.21.0 — CoinDCX Futures INR Wallet & Auto-Trade Insufficient Fund
                 triggerFired: true, dualAligned: true, counterTrend: false,
                 tfFit: 'OK', grade: 'A', costR: 0.1, holdMin: 45,
                 autoEligible: true, autoBlockers: [],
-                plan: { entry: 5.0, stopLoss: 5.1, t1: 4.9, t2: 4.8 },
+                plan: { entry: 5.0, stopLoss: 5.125, t1: 4.9, t2: 4.8 },
               },
             ],
           },

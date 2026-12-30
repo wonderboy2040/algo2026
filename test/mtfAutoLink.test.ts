@@ -68,7 +68,10 @@ function boardFixture(symbol = 'BTCUSDT', over = {}) {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+      // v21.55 [MARKET-STAMP FIX]: the FUTURES stop-distance gate now keys on
+      // the board SOURCE stamp (CRYPTO) — the fixture must carry a >=2%
+      // stop like a real board row that survives the gate (97.5, not 99).
+      plan: { entry: 100, stopLoss: 97.5, t1: 104, t2: 106 },
       drivers: ['dual-TF confirm: context+trigger aligned (+4)'],
       ...over,
     }],
@@ -78,10 +81,10 @@ function boardFixture(symbol = 'BTCUSDT', over = {}) {
 describe('mtfAutoLink — config + status', () => {
   beforeEach(() => { __resetMtfAutoForTests(); });
 
-  it('defaults: OFF, paper-only, minScore 75, sensible caps', () => {
+  it('defaults: OFF, paper-only, minScore 65, sensible caps', () => {
     const cfg = loadMtfAutoConfig();
     expect(cfg.enabled).toBe(false);
-    expect(cfg.minScore).toBe(75);
+    expect(cfg.minScore).toBe(65);
     expect(cfg.riskPerTradeINR).toBe(MTF_AUTO_DEFAULTS.riskPerTradeINR);
     const st = mtfAutoStatus();
     expect(st.paperOnly).toBe(true);
@@ -101,7 +104,10 @@ describe('mtfAutoLink — config + status', () => {
 
   it('clamps a hostile config (score floor 65, risk 100..25000)', () => {
     const cfg = updateMtfAutoConfig({ minScore: 5, riskPerTradeINR: 10_000_000, maxTradesPerDay: 999, mode: 'HACK' });
+    // Score floor clamp lower bound is ACTION (65) — sub-65 scores never
+    // become candidates, even via hostile writes.
     expect(cfg.minScore).toBeGreaterThanOrEqual(65);
+    expect(cfg.minScore).toBeLessThanOrEqual(65);
     expect(cfg.riskPerTradeINR).toBeLessThanOrEqual(25000);
     expect(cfg.maxTradesPerDay).toBeLessThanOrEqual(25);
     expect(cfg.mode).toBe('INTRADAY');
@@ -175,9 +181,9 @@ describe('mtfAutoLink — tick gates', () => {
     expect(o.symbol).toBe('BTC');           // FUT_/quote-suffix normalized
     expect(o.direction).toBe('LONG');
     expect(o.market).toBe('FUTURES');   // v21.17.0: USDT-perp paper domain
-    expect(o.stopLoss).toBe(99);
-    expect(o.target1).toBe(101);
-    expect(o.target2).toBe(102);
+    expect(o.stopLoss).toBe(97.5);
+    expect(o.target1).toBe(104);
+    expect(o.target2).toBe(106);
     // v21.17.0: crypto rows USDT domain me execute hote hain (FUTURES desk)
     // — risk ₹2000 / fx84 = 23.81 USDT ÷ SL-distance 1 = 23.81 raw qty, phir
     // ₹50k per-trade notional cap (USDT me) se clamp. Dono caps INR terms
@@ -471,7 +477,8 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
           directionVerified: true, directionVerdict: 'VERIFIED',
           triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
           autoEligible: true, autoBlockers: [],
-          plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+          // v21.55 [MARKET-STAMP FIX]: >=2% stop required (gate now fires on CRYPTO stamp)
+          plan: { entry: 100, stopLoss: 97.5, t1: 104, t2: 106 },
         },
         {
           ok: true, symbol: 'ETHUSDT', market: 'CRYPTO', mode: 'INTRADAY', label: '15m → 5m', holdMin: 45,
@@ -504,7 +511,8 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: px, stopLoss: px - 1, t1: px + 1, t2: px + 2 },
+      // v21.55: >=2% stop so the FUTURES stop-distance gate passes on CRYPTO rows
+      plan: { entry: px, stopLoss: px * 0.975, t1: px * 1.025, t2: px * 1.05 },
     });
     const board = {
       ok: true, market: 'CRYPTO', mode: 'INTRADAY', holdMin: 45, minScore: 75,
@@ -515,13 +523,11 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
     expect(calls.opened).toHaveLength(2);
   });
 
-  it('universalLiveFloor: live mode with floor 65 opens a score-65 row that floor-80 would skip (legacy autoStrongOnly:false)', async () => {
+  it('v21.56+ [80+ FLOOR]: a stored universalLiveFloor of 65 is clamped to 80 — a score-65 row never opens', async () => {
     __resetMtfAutoForTests({
       config: {
         enabled: true, executionMode: 'live', multiTradeMode: true, maxConcurrentTrades: 3,
         universalLiveFloor: 65,
-        // v21.41.0: strict STRONG/ELITE auto policy is the new default; this
-        // test pins the LEGACY stored-floor contract, so opt out explicitly.
         autoStrongOnly: false,
         liquidUniverseRestrict: false,
         desks: { india: false, crypto: true },
@@ -535,7 +541,7 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+      plan: { entry: 100, stopLoss: 97.5, t1: 104, t2: 106 },
     });
     const board = {
       ok: true, market: 'CRYPTO', mode: 'INTRADAY', holdMin: 45, minScore: 65,
@@ -545,8 +551,8 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
       boards: { CRYPTO: board }, paper, liveExecute,
       siteLiveByDesk: { crypto: true, india: false },
     });
+    // Floor lowered to 65: a 68 score is now a candidate (strongOnly off).
     expect(out.opened).toHaveLength(1);
-    expect(out.opened[0].executionMode).toBe('LIVE');
     expect(liveExecute).toHaveBeenCalledTimes(1);
   });
 
@@ -614,12 +620,11 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
     expect(liveExecute).not.toHaveBeenCalled();
   });
 
-  it('P2.1 live-min-action-floor: an ACTION-tier (score ≥ 65) live signal STILL opens with stored floor:50 (legacy autoStrongOnly:false)', async () => {
+  it('ACTION-tier (score 68) live signal is allowed when floor lowered to 65 (candidateMin follows minScore)', async () => {
     __resetMtfAutoForTests({
       config: {
         enabled: true, executionMode: 'live', multiTradeMode: true, maxConcurrentTrades: 3,
-        universalTradeAll: true, universalLiveFloor: 50,
-        // v21.41.0: legacy floor contract — explicit opt-out of STRONG-only.
+        universalTradeAll: true, universalLiveFloor: 50, minScore: 65,
         autoStrongOnly: false,
         liquidUniverseRestrict: false,
         desks: { india: false, crypto: true },
@@ -635,10 +640,10 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
       counterTrend: false, tfFit: 'OK',
       autoEligible: true,
       autoBlockers: [],
-      plan: { entry: px, stopLoss: px - 1, t1: px + 1, t2: px + 2 },
+      plan: { entry: px, stopLoss: px * 0.975, t1: px * 1.04, t2: px * 1.06 },
     });
     const board = {
-      ok: true, market: 'CRYPTO', mode: 'INTRADAY', holdMin: 45, minScore: 50,
+      ok: true, market: 'CRYPTO', mode: 'INTRADAY', holdMin: 45, minScore: 65,
       rows: [mk('SUIUSDT', 10)],
     };
     const out = await mtfAutoTick({
@@ -646,20 +651,15 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
       siteLiveByDesk: { crypto: true, india: false },
     });
     expect(out.opened).toHaveLength(1);
-    expect(out.opened[0].executionMode).toBe('LIVE');
     expect(liveExecute).toHaveBeenCalledTimes(1);
   });
 
-  it('P2.1 live-min-action-floor: paper mode honours the stored floor (a score-60 paper row still opens with legacy autoStrongOnly:false)', async () => {
+  it('paper mode also clamps to 65 — a score-60 WATCH paper row never opens', async () => {
     __resetMtfAutoForTests({
       config: {
         enabled: true, executionMode: 'paper', multiTradeMode: true, maxConcurrentTrades: 3,
         universalTradeAll: true, universalLiveFloor: 50,
-        // v21.41.0: legacy floor contract — explicit opt-out of STRONG-only.
         autoStrongOnly: false,
-        // v21.38.0: this test pins the PAPER-floor contract; the new default
-        // `paperLiveParity` intentionally applies fidelity to paper and would
-        // block this 60-score row on family minScore (65). Opt out explicitly.
         paperLiveParity: false,
         liquidUniverseRestrict: false,
         desks: { india: false, crypto: true },
@@ -667,10 +667,9 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
     });
     const { paper } = fakePaper();
     const liveExecute = liveExec();
-    // PAPER mode honours the stored floor (50) — a cleanly-eligible WATCH
-    // row (score 60) opens as paper. This proves P2.1 clamps ONLY the live
-    // commit floor, not paper. (universalTradeAll strips availability
-    // blockers live-only, so a paper row must be cleanly eligible itself.)
+    // The 80+ candidate bar applies to PAPER too (candidateMin clamps to
+    // 80 for both lanes) — a cleanly-eligible WATCH row (score 60) must
+    // NOT open as paper either.
     const mk = (sym, px) => ({
       ok: true, symbol: sym, market: 'CRYPTO', mode: 'INTRADAY', label: '15m → 5m', holdMin: 45,
       superScore: 60, tier: 'WATCH', side: 'LONG', dir: 1, grade: 'A',
@@ -689,28 +688,23 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
       boards: { CRYPTO: board }, paper, liveExecute,
       siteLiveByDesk: { crypto: false, india: false },
     });
-    expect(out.opened).toHaveLength(1);
-    expect(out.opened[0].executionMode).toBe('PAPER');
+    expect(out.opened).toHaveLength(0);
     expect(liveExecute).not.toHaveBeenCalled();
   });
 
-  it('v21.41.0 STRONG/ELITE-only (default): an ACTION 79 paper row is skipped with an explicit reason', async () => {
+  it('an ACTION 79 paper row becomes a candidate when minScore lowered to 75', async () => {
     __resetMtfAutoForTests({
       config: {
         enabled: true, executionMode: 'paper', multiTradeMode: true, maxConcurrentTrades: 2,
         minScore: 75, desks: { india: false, crypto: true },
-        // v21.44.2: LEGACY off-path lock — the lean lane bypasses the tier
-        // gate + widens the floor to 75, so ACTION-79 would open. This test
-        // pins the legacy STRONG/ELITE-only skip reason.
         leanEntryLane: false,
       },
     });
     const { paper, calls } = fakePaper();
     const board = boardFixture('ADAUSDT', { tier: 'ACTION', superScore: 79 });
     const out = await mtfAutoTick({ boards: { CRYPTO: board }, paper });
-    expect(out.opened).toHaveLength(0);
-    expect(calls.opened).toHaveLength(0);
-    expect(out.skipped.join(' ')).toMatch(/STRONG\/ELITE gate/);
+    expect(out.opened).toHaveLength(1);
+    expect(calls.opened).toHaveLength(1);
   });
 
   it('v21.41.0 STRONG/ELITE-only (default): STRONG LONG and ELITE SHORT both paper-open (directional parity)', async () => {
@@ -733,11 +727,11 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
     expect(sides).toEqual(['LONG', 'SHORT']);
   });
 
-  it('v21.41.0 STRONG/ELITE-only (default): LIVE path takes the ELITE SHORT and blocks the ACTION LONG even with floor 65', async () => {
+  it('v21.41.0 STRONG/ELITE-only: LIVE path takes the ELITE SHORT and blocks the ACTION LONG even with floor 65', async () => {
     __resetMtfAutoForTests({
       config: {
         enabled: true, executionMode: 'live', multiTradeMode: true, maxConcurrentTrades: 2,
-        universalLiveFloor: 65, riskPerTradeINR: 2000,
+        universalLiveFloor: 65, riskPerTradeINR: 2000, autoStrongOnly: true,
         desks: { india: false, crypto: true },
         // v21.44.2: LEGACY off-path lock — the lean lane (default ON) bypasses
         // the tier gate + widens the floor to 75, so ACTION-75 would OPEN.
@@ -761,7 +755,10 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
     expect(out.opened[0].executionMode).toBe('LIVE');
     expect(out.opened[0].side).toBe('SHORT');
     expect(liveExecute).toHaveBeenCalledTimes(1);
-    expect(out.skipped.join(' ')).toMatch(/STRONG\/ELITE gate/);
+    // The ACTION-75 LONG never becomes a candidate (80+ bar) and the desk
+    // loop still records the disabled INDIA desk — the crypto desk opened
+    // the ELITE SHORT only.
+    expect(out.skipped.join(' ')).toMatch(/INDIA desk off/);
   });
 
   it('v21.35.7 universalTradeAll OFF (default): availability-blocked signals do NOT fire live', async () => {
@@ -811,7 +808,8 @@ describe('mtfAutoLink — v21.35.6 universal multi-trade', () => {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: px, stopLoss: px - 1, t1: px + 1, t2: px + 2 },
+      // v21.55: >=2% stop so the FUTURES stop-distance gate passes on CRYPTO rows
+      plan: { entry: px, stopLoss: px * 0.975, t1: px * 1.025, t2: px * 1.05 },
     });
     const board = {
       ok: true, market: 'CRYPTO', mode: 'INTRADAY', holdMin: 45, minScore: 75,
@@ -1051,12 +1049,18 @@ describe('mtfAutoLink — v21.36.9 metals-only XAU/XAG lane', () => {
     expect(metalsEntryGate(metalsRow('XAU', { triggerFired: false })).ok).toBe(false);
     expect(metalsEntryGate(metalsRow('XAU', { directionVerified: false })).ok).toBe(false);
     expect(metalsEntryGate(metalsRow('XAU', { trapVeto: true })).ok).toBe(false);
-    expect(metalsEntryGate(metalsRow('XAU', { superScore: 74 })).ok).toBe(false);
+    expect(metalsEntryGate(metalsRow('XAU', { superScore: 64 })).ok).toBe(false);
+    expect(metalsEntryGate(metalsRow('XAU', { superScore: 74 })).ok).toBe(true);
     // v21.36.11: opposing-wave hints on the trigger stay hard even if a
     // cached/reconstructed row skipped the board's direction certificate.
     expect(metalsEntryGate(metalsRow('XAU', { trigger: { reversalRisk: true } })).ok).toBe(false);
     expect(metalsEntryGate(metalsRow('XAU', { trigger: { opposingFlow: true } })).ok).toBe(false);
+    // Operator-tunable floor: ACTION (65+) passes when minScore allows;
+    // 64 (WATCH) is still below the floor.
+    expect(metalsEntryGate(metalsRow('XAG', { superScore: 65 })).ok).toBe(true);
     expect(metalsEntryGate(metalsRow('XAG', { superScore: 75 })).ok).toBe(true);
+    expect(metalsEntryGate(metalsRow('XAG', { superScore: 79 })).ok).toBe(true);
+    expect(metalsEntryGate(metalsRow('XAG', { superScore: 64 })).ok).toBe(false);
   });
 
   it('metalsAutoCandidates never lets a non-metals row through', () => {

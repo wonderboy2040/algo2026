@@ -379,12 +379,11 @@ describe('v21.12 E — wiring + UI source contracts', () => {
   });
 
   it('tabs: stale hardcoded 10-model strings GONE (dynamic models.length)', () => {
+    // IndiaIntradayTab.tsx was merged into CoinDcxTab.tsx — assert the
+    // surviving tab only (the deleted file no longer exists).
     const cx = uiSrc('tabs/CoinDcxTab.tsx');
-    const inTab = uiSrc('tabs/IndiaIntradayTab.tsx');
-    for (const s of [cx, inTab]) {
-      expect(s).not.toMatch(/\b10-model\b/);
-      expect(s).toContain('${models.length || 16}-model');
-    }
+    expect(cx).not.toMatch(/\b10-model\b/);
+    expect(cx).toContain('${models.length || 16}-model');
   });
 
   it('models.js + meshModels.js: master-gated flag fns', () => {

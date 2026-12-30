@@ -527,13 +527,24 @@ export function evaluateReversalGuardV2({
   const liveGated = m === 'enforce' && String(executionMode).toUpperCase() === 'LIVE' && liveEnabled !== true;
   const applied = m === 'enforce' && tier > 0 && !liveGated;
   const floor = Number(stopLoss) > 0 ? Number(stopLoss) : 0;
-  const lockPrice = peakR >= 0.15
+  const entryNum = Number(entry) > 0 ? Number(entry) : 0;
+  const rawLockPrice = peakR >= 0.15
     ? (isLong ? peak - lockR * riskV : peak + lockR * riskV)
     : 0;
+  // v21.58 [NO PREMATURE LOSS-SIDE RV2 TIGHTEN]: On a single-class reversal
+  // (tier 1 — e.g. one closed candle against the trade, as seen on MEME #164:
+  // entry 0.000409, peak 0.000411 = 0.50R, SL tightened to 0.000408 after 31s),
+  // `peak - 0.75R` falls STRICTLY BELOW entry whenever 0.15 <= peakR < 0.75,
+  // strangling the trade into a guaranteed loss + fees. Only tighten on tier 1
+  // when the locked stop is at or better than entry (breakeven/profit side);
+  // tier >= 2 (multi-class reversal) keeps defensive loss-side tightening.
+  const lockNotBelowEntry = !(entryNum > 0) || (isLong ? rawLockPrice >= entryNum : rawLockPrice <= entryNum);
+  const lockPrice = rawLockPrice > 0 && (tier >= 2 || lockNotBelowEntry) ? rawLockPrice : 0;
   const proposed = lockPrice > 0
     ? (isLong ? Math.max(floor || lockPrice, lockPrice) : Math.min(floor || lockPrice, lockPrice))
     : floor;
   const tightenSl = proposed > 0 ? +proposed.toFixed(6) : null;
+  const tighterThanFloor = proposed > 0 && (!(floor > 0) || (isLong ? proposed > floor + 1e-9 : proposed < floor - 1e-9));
   const wouldExit = tier >= 3;
   const shouldExit = applied && wouldExit && (!(String(executionMode).toUpperCase() === 'LIVE') || feeCovered);
   return {
@@ -541,8 +552,8 @@ export function evaluateReversalGuardV2({
     tp1Hit: tp1Hit === true, tp2Hit: tp2Hit === true,
     classCount, classes, tier, tierLabel,
     peakR: +peakR.toFixed(2), givebackR: +giveback.toFixed(2),
-    wouldTighten: tier >= 1, wouldReduce: tier >= 2, wouldExit,
-    shouldTighten: applied && tier >= 1,
+    wouldTighten: tier >= 1 && tighterThanFloor, wouldReduce: tier >= 2, wouldExit,
+    shouldTighten: applied && tier >= 1 && tighterThanFloor,
     shouldReduce: applied && tier >= 2,
     reducePct: applied && tier >= 2 ? reducePct : 0,
     shouldExit,
@@ -581,6 +592,15 @@ export function evaluateReversalGuardV2({
 // "cut it now, at a bounded loss, because it's confirmed turning the other
 // way and there's no profit left to protect."
 // ------------------------------------------------------------
+// APX VELOCITY GEAR (v21.56+): the 12s rolling tick window from
+// autoTradeSuperAgent (_velocity) already proves a fast adverse move
+// (hard ≥0.35% or ≥0.18% + 4 consecutive adverse ticks). When that velocity
+// confirmation is present AND the trade is already in the red, APX no
+// longer waits for the board/RV2 contra-signal to catch up — the cut
+// threshold relaxes one gear (default −0.25R → −0.18R), still inside the
+// same never-loosen contract (peakR < 1.0, floor −1R, no TP2). Only ever
+// cuts earlier, and only when velocityAdverse is a real boolean (the
+// non-super-agent callers pass nothing → legacy behaviour, untouched).
 export function evaluateAdverseProtectiveExit({
   mode = 'shadow', side = null,
   currentR = 0, peakR = 0,
@@ -592,12 +612,27 @@ export function evaluateAdverseProtectiveExit({
   neverGreenThresholdR = null, // optional early bounded cut when peakR<=0.12 && boardFlipped===true (e.g. -0.20R)
   adverseFloorR = -1.0,      // never cut beyond full risk — the exchange stop is the backstop
   peakRMax = 1.0,            // only the no-real-peak band (winners are owned by the no-loss trail)
+  velocityAdverse = false,  // 12s-window adverse velocity confirmed (super-agent only)
+  velocityThresholdR = -0.18, // gear-1 early cut line when velocity is confirmed
+  pullbackPhase = null,    // v21.56+ phase machine: PULLBACK/RETEST = hold, CONFIRMED = cut
 } = {}) {
   const m = normalizeGuardMode(mode);
   const cur = Number(currentR);
   const peak = Number(peakR);
   const tier = Number(contraTier) || 0;
-  const contraSignal = tier >= 1 || boardFlipped === true;
+  const baseThresholdR = Number.isFinite(Number(adverseThresholdR)) ? Number(adverseThresholdR) : -0.35;
+  // Velocity gear: a valid (negative, strictly earlier-than-base) line that
+  // only activates when the caller has actually confirmed adverse velocity.
+  const velThresholdR = Number.isFinite(Number(velocityThresholdR)) ? Number(velocityThresholdR) : -0.18;
+  const velGear = velocityAdverse === true && velThresholdR < 0 && velThresholdR > baseThresholdR;
+  // PULLBACK-PHASE HOLD: in PULLBACK/RETEST the last closed bars show a
+  // normal retest (inside swing, above entry) — a cut here is exactly the
+  // premature exit that gave back winners (LTC 0.89 -> -0.82R). APX stays
+  // vetoed until the phase becomes CONFIRMED (swing break / through entry)
+  // or no phase evidence exists (legacy behavior). EXPANSION/FLAT also
+  // allow the cut (no evidence of a healthy retest).
+  const phaseHold = ['PULLBACK', 'RETEST'].includes(String(pullbackPhase || '').toUpperCase());
+  const contraSignal = (tier >= 1 || boardFlipped === true || velGear) && !phaseHold;
   const effectiveThresholdR = (
     neverGreenThresholdR != null
     && Number.isFinite(Number(neverGreenThresholdR))
@@ -605,7 +640,7 @@ export function evaluateAdverseProtectiveExit({
     && boardFlipped === true
   )
     ? Math.max(adverseThresholdR, Number(neverGreenThresholdR))
-    : adverseThresholdR;
+    : (velGear ? Math.max(adverseThresholdR, velThresholdR) : adverseThresholdR);
 
   const base = {
     filter: 'adverseProtectiveExit', mode: m, active: m !== 'off',
@@ -614,6 +649,8 @@ export function evaluateAdverseProtectiveExit({
     contraTier: tier, contraSignal, contraReason: contraReason || null,
     boardFlipped: boardFlipped === true,
     adverseThresholdR: effectiveThresholdR, adverseFloorR, peakRMax,
+    velocityAdverse: velocityAdverse === true, velocityGear: velGear, velocityThresholdR: velGear ? velThresholdR : null,
+    pullbackPhase: String(pullbackPhase || '').toUpperCase() || null, phaseHold,
   };
   if (m === 'off') return { ...base, wouldExit: false, shouldExit: false, reason: 'off' };
 
@@ -632,7 +669,9 @@ export function evaluateAdverseProtectiveExit({
   const wouldExit = Boolean(eligible);
   const shouldExit = m === 'enforce' && eligible;
   const reason = eligible
-    ? `adverse + confirmed contra (${tier >= 1 ? `RV2 tier ${tier}` : 'board-flip'})`
+    ? (velGear && tier < 1 && !boardFlipped
+      ? 'velocity gear + adverse'
+      : `adverse + confirmed contra (${tier >= 1 ? `RV2 tier ${tier}` : 'board-flip'})`)
     : null;
   return {
     ...base,
@@ -811,6 +850,105 @@ export function classifyPullbackVsReversal({
     out.verdict = 'PULLBACK';
     out.reason = `opposing flick only — HTF still aligned + no pakka score (score ${Math.round(score)} < ${minPakkaScore}${out.dualTfAgainst ? ', dual-TF supporting' : ''}) — HOLD ${s}, SL trail manages it`;
   }
+  return out;
+}
+
+// ------------------------------------------------------------
+// v21.56+ [PULLBACK-PHASE STATE MACHINE] — dynamic trail intelligence.
+//
+// A pullback is NORMAL in every trend (12/55 paper trades gave back >=0.15R
+// from peak and still profited: AAVE 0.77->0.49, LTC 0.61->0.33, NEAR
+// 0.75->0.50). A reversal is the SAME shape until a closed bar confirms it.
+// This classifier names the phase from the LAST TWO CLOSED BARS + excursion:
+//
+//   FLAT       no meaningful move yet (peakR < 0.20) — initial SL only.
+//   EXPANSION  price making new favourable highs/lows (last closed bar
+//              closed favourable vs previous) — trail follows, giveback
+//              room stays wide (normal volatility).
+//   PULLBACK   giveback >= 0.15R from peak, last closed bar against, but
+//              price still INSIDE the last N-bar swing (no structure
+//              break) and price still above entry.
+//              -> HOLD: do not tighten the trail early; the pullback is
+//              the retest, not the exit.
+//   RETEST     pullback followed by a favourable closed bar that reclaims
+//              >= 50% of the excursion since the peak — the retest holds.
+//              -> HOLD, trail resumes ratcheting behind the new peak.
+//   CONFIRMED  structure break: price through the recent swing low/high
+//              (last N closed bars) OR price through entry. Only here may
+//              APX / UC-flip / stall cut.
+//
+// Pure + deterministic (no IO). Callers persist the evidence; the trail
+// uses phase only to WIDEN giveback in PULLBACK/RETEST and to allow the
+// exit guards to cut in CONFIRMED. Missing candles -> FLAT (conservative:
+// never invent a phase from missing evidence).
+// ------------------------------------------------------------
+export function classifyPullbackPhase({
+  side = null, entry = 0, stopLoss = 0, ltp = 0, peakPrice = 0,
+  closedCandles = null, swingLookback = 10,
+} = {}) {
+  const s = normalizeSide(side);
+  const out = {
+    filter: 'pullbackPhase', side: s, phase: 'FLAT', givebackR: 0, peakR: 0,
+    swingBreak: false, throughEntry: false, lastBarAgainst: false,
+    reclaimed: false, evidence: [], reason: 'insufficient data',
+  };
+  if (!s) return { ...out, reason: 'no side' };
+  const isLong = s === 'LONG';
+  const riskV = Math.max(1e-8, Math.abs(Number(entry) - Number(stopLoss)) || 0);
+  const peak = Number(peakPrice) > 0 ? Number(peakPrice) : Number(entry) || 0;
+  const price = Number(ltp) > 0 ? Number(ltp) : peak;
+  const peakR = riskV > 0 ? (isLong ? peak - Number(entry) : Number(entry) - peak) / riskV : 0;
+  const givebackR = riskV > 0 ? (isLong ? peak - price : price - peak) / riskV : 0;
+  out.peakR = +peakR.toFixed(2);
+  out.givebackR = +Math.max(0, givebackR).toFixed(2);
+  out.throughEntry = isLong ? price < Number(entry) : price > Number(entry);
+  if (!Array.isArray(closedCandles)) return { ...out, reason: 'no closed candles — FLAT (conservative)' };
+  const bars = closedCandles.filter(c => Number(c?.close) > 0 && Number(c?.high) > 0 && Number(c?.low) > 0);
+  if (bars.length < 2) return { ...out, reason: 'fewer than 2 closed bars — FLAT (conservative)' };
+  const last = bars[bars.length - 1];
+  const prev = bars[bars.length - 2];
+  const lastAgainst = isLong ? (Number(last.close) < Number(last.open) && Number(last.close) < Number(prev.close)) : (Number(last.close) > Number(last.open) && Number(last.close) > Number(prev.close));
+  const lastFavourable = isLong ? (Number(last.close) > Number(last.open) && Number(last.close) > Number(prev.close)) : (Number(last.close) < Number(last.open) && Number(last.close) < Number(prev.close));
+  out.lastBarAgainst = lastAgainst;
+  const windowBars = bars.slice(-Math.max(2, swingLookback));
+  const swingLow = Math.min(...windowBars.map(c => Number(c.low)));
+  const swingHigh = Math.max(...windowBars.map(c => Number(c.high)));
+  const swingBreak = isLong ? price < swingLow : price > swingHigh;
+  out.swingBreak = swingBreak;
+  out.evidence = [
+    lastAgainst ? 'last-closed-bar-against' : null,
+    lastFavourable ? 'last-closed-bar-favourable' : null,
+    swingBreak ? `swing-break (${isLong ? 'below' : 'above'} ${swingLookback}-bar swing)` : null,
+    out.throughEntry ? 'through-entry' : null,
+  ].filter(Boolean);
+  if (swingBreak || out.throughEntry) {
+    out.phase = 'CONFIRMED';
+    out.reason = `confirmed reversal: ${out.evidence.join(' + ')}`;
+    return out;
+  }
+  // RETEST first: a pullback that just turned — last closed bar is
+  // favourable again AND price reclaimed at least half the giveback
+  // (giveback <= 50% of peakR). A favourable bar with deep giveback
+  // (>= 50% of peak) is not yet a retest — it is still a pullback.
+  if (givebackR >= 0.15 && lastFavourable && givebackR <= peakR * 0.5) {
+    out.phase = 'RETEST';
+    out.reclaimed = true;
+    out.evidence.push(`retest-reclaim (giveback ${out.givebackR}R <= 50% of peak ${out.peakR}R)`);
+    out.reason = 'pullback followed by favourable reclaim — retest holding';
+    return out;
+  }
+  if (givebackR >= 0.15 && lastAgainst) {
+    out.phase = 'PULLBACK';
+    out.reason = `pullback: giveback ${out.givebackR}R, closed bar against, but inside swing — hold`;
+    return out;
+  }
+  if (lastFavourable && peakR >= 0.20) {
+    out.phase = 'EXPANSION';
+    out.reason = 'new favourable closed bar — trend expanding';
+    return out;
+  }
+  out.phase = 'FLAT';
+  out.reason = 'no meaningful excursion / no adverse evidence';
   return out;
 }
 

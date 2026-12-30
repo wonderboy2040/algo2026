@@ -28,6 +28,17 @@ function istParts(ms) {
   const d = new Date(Number(ms) + IST_OFFSET_MS);
   return { date: d.toISOString().slice(0, 10), mins: d.getUTCHours() * 60 + d.getUTCMinutes(), hour: d.getUTCHours(), minute: d.getUTCMinutes(), weekday: d.getUTCDay() };
 }
+// Bar timestamps arrive in MILLISECONDS from every production fetch path
+// (fetchPremiumCandles / premiumFlow) but older fixtures use SECONDS.
+// Normalize once here: values < 1e12 are seconds (pre-2001 in ms), >= 1e12
+// are already ms. All istParts call sites MUST go through barMs() — the
+// previous `bars[i].time * 1000` assumed seconds and broke every
+// production backtest (each 5m bar landed ~3.47 bogus days apart).
+function barMs(bar) {
+  const t = Number(bar?.time);
+  if (!Number.isFinite(t) || t <= 0) return NaN;
+  return t < 1e12 ? t * 1000 : t;
+}
 
 // ---------------------------------------------------------------- day-open OI
 const _oiOpenCache = new Map(); // `${token}|${day}` -> { val, at }
@@ -296,7 +307,7 @@ export function premiumFeatures(bars) {
   const vwapSeries = new Array(n).fill(null);
   const byDay = new Map();
   for (let i = 0; i < n; i++) {
-    const d = istParts(bars[i].time * 1000).date;
+    const d = istParts(barMs(bars[i])).date;
     const arr = byDay.get(d) || [];
     arr.push(i); byDay.set(d, arr);
   }
@@ -378,11 +389,11 @@ function firstIdx(arr, pred) {
 }
 export function exitIdx(bars, ie) {
   // last bar whose close is at or before 15:15 IST (915) on the entry day
-  const day = istParts(bars[ie].time * 1000).date;
+  const day = istParts(barMs(bars[ie])).date;
   let last = ie;
   for (let i = ie; i < bars.length; i++) {
-    if (istParts(bars[i].time * 1000).date !== day) break;
-    if (istParts(bars[i].time * 1000).mins + 5 <= 915) last = i;
+    if (istParts(barMs(bars[i])).date !== day) break;
+    if (istParts(barMs(bars[i])).mins + 5 <= 915) last = i;
   }
   return last;
 }
@@ -411,14 +422,14 @@ export function runPremiumBacktest(bars, { maxCostR = 0.2, entryMaxMin = 870, en
   const trades = [];
   const takenDays = new Set();
   for (let i = 54; i < bars.length - 1; i++) {
-    const mins = istParts(bars[i].time * 1000).mins;
+    const mins = istParts(barMs(bars[i])).mins;
     if (mins < entryMinMin || mins > entryMaxMin) continue;
-    const day = istParts(bars[i].time * 1000).date;
+    const day = istParts(barMs(bars[i])).date;
     if (takenDays.has(day)) continue;
     const sig = premiumSignalAt(bars, f, i);
     if (!sig) continue;
     const ie = i + 1;
-    if (istParts(bars[ie].time * 1000).date !== day) continue;
+    if (istParts(barMs(bars[ie])).date !== day) continue;
     const entry = bars[ie].open;
     const risk = entry - sig.stop;
     if (!(risk > 0)) continue;

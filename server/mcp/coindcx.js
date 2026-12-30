@@ -39,7 +39,7 @@ import https from 'node:https';
 import { loadJSON, saveJSON } from '../lib/store.js';
 import { fetchCoinDcxTickers } from '../cryptoStream.js';
 import { durablePut } from './durable.js';
-import { getOutboundIPv4, getCachedOutboundIPv4 } from '../lib/outboundIp.js';
+import { getOutboundIPv4, getCachedOutboundIPv4, getOutboundIpReport } from '../lib/outboundIp.js';
 
 // v21.29.1 IP-BINDING PIN: CoinDCX binds an IPv4 address, but Node's
 // fetch/DNS can prefer IPv6 (live incident: same box egressed from
@@ -178,6 +178,14 @@ export function coindcxStatus() {
 // actionable suffix with the server's cached outbound IPv4 (no extra
 // network call on the error path — the boot check/route warms it).
 function ipBindingAuthHint() {
+  const report = getOutboundIpReport();
+  // v21.57+ [EGRESS ROTATION]: if the egress IP is rotating, telling the
+  // operator to "bind THIS ip" is actively wrong — the next request
+  // leaves from a different address and 401s again. Say so + the only
+  // real fix (static IP / VPN / proxy) instead of a doomed bind.
+  if (report.rotating) {
+    return `CoinDCX IP binding mandatory (28 Oct 2026) BUT server egress ROTATES (${report.distinctCount} distinct IPv4s seen: ${report.seen.slice(0, 4).join(', ')}${report.distinctCount > 4 ? ', …' : ''}) — koi ek IP bind karne se kaam nahi hoga, har request alag IP se nikalti hai. Fix: static IP / VPN / proxy ke peeche server chalao, phir us ek IP ko bind karke NAYA key banayein (verify: npm run coindcx:check)`;
+  }
   const ip = getCachedOutboundIPv4();
   return ip
     ? `CoinDCX IP binding mandatory (28 Oct 2026): server ka outbound IPv4 ${ip} CoinDCX API Dashboard me bind karke NAYA key banayein (purani key DELETE), phir COINDCX_API_KEY + COINDCX_SECRET update karein`
@@ -494,9 +502,14 @@ let _envBootPromise = null;
 
 /** Best-effort boot line: the exact IPv4 the operator must bind. */
 function _logOutboundIp(log) {
-  void getOutboundIPv4()
+  // refresh:true — probe EVERY provider so a rotating egress pool
+  // surfaces in the report instead of hiding behind one cached address.
+  void getOutboundIPv4({ refresh: true })
     .then((ip) => {
-      if (ip) log(`[coindcx-env] server outbound IPv4 = ${ip} — CoinDCX API Dashboard me YAHI IP bind karke NAYA key banayein (IP binding mandatory since 28 Oct 2026). Verify: npm run coindcx:check`);
+      const report = getOutboundIpReport();
+      if (report.rotating) {
+        log(`[coindcx-env] ⚠ server egress ROTATES — ${report.distinctCount} distinct IPv4s seen (${report.seen.slice(0, 5).join(', ')}) — koi ek IP bind karne se LIVE key kabhi nahi chalegi. Static IP / VPN / proxy ke peeche server chalao, phir us ek IP ko bind karke NAYA key banayein. Verify: npm run coindcx:check`);
+      } else if (ip) log(`[coindcx-env] server outbound IPv4 = ${ip} — CoinDCX API Dashboard me YAHI IP bind karke NAYA key banayein (IP binding mandatory since 28 Oct 2026). Verify: npm run coindcx:check`);
       else log('[coindcx-env] outbound IPv4 detect nahi hua — `npm run coindcx:check` chalayein, wahan dikha IPv4 CoinDCX API Dashboard me bind karein');
     })
     .catch(() => { /* best-effort only */ });

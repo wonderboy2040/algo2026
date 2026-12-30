@@ -36,6 +36,7 @@ import { isNseOpen } from './data.js';
 import { isNseMarketOpen } from '../intraday/time.js';
 import { ANGEL_INDEX_TOKENS, angelHistoricalSingleFlight, angelFeedEnabled, angelHistoricalThrottled } from './angelOne.js';
 import { loadJSON, saveJSON } from '../lib/store.js';
+import { loadFeedbackLedger, computeStrategyFeedback } from './labFeedback.js';
 import { sessionFeatures } from './lib/sessionLevels.js';
 import { MONETERY_STRATEGIES, rsiSeries14 } from './lib/strategies/monetery.js';
 import { fetchNseMcpDaily } from './nseMcp.js';
@@ -984,6 +985,18 @@ export async function runFnoBacktest({ symbol = 'NIFTY', fetchBars = fetchFnoBac
     // is NOT live-ready. Shown separately, never as live-ready.
     watchlist: ranked.filter((r) => r.oos.n >= 10 && r.oos.avgR > 0 && (r.oos.pf ?? 0) >= 1.1 && r.plateauPct >= 50
       && !(r.oos.n >= 10 && r.oos.winPct >= 45 && r.maxDD >= -20 && r.is && r.is.avgR > 0 && r.folds.length > 0 && r.folds.every((f) => f.avgR > 0))),
+    // v21.57+ [REALIZED FEEDBACK]: desk-isolated realized outcomes
+    // from REAL F&O trades (nse-fno-state via labFeedback ledger).
+    // Backtest stays the source of truth; realized stats sit beside
+    // it so the UI can show whether a winner actually made money.
+    // F&O positions have no strategy attribution → symbol-level only.
+    realized: (() => {
+      try {
+        const rows = computeStrategyFeedback(loadFeedbackLedger().entries, { desk: 'fno', minN: 1 });
+        const mine = rows.filter((r) => r.symbol === data.symbol);
+        return mine.length ? mine : null;
+      } catch { return null; }
+    })(),
   };
 }
 

@@ -316,7 +316,7 @@ function boardFixture(symbol = 'BTCUSDT', over = {}) {
       directionVerified: true, directionVerdict: 'VERIFIED',
       triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
       autoEligible: true, autoBlockers: [],
-      plan: { entry: 100, stopLoss: 99, t1: 101, t2: 102 },
+      plan: { entry: 100, stopLoss: 97.5, t1: 101, t2: 102 },
       drivers: ['dual-TF confirm'],
       ...over,
     }],
@@ -453,7 +453,7 @@ describe('v21.37.0 — tick wiring (fidelity + churn)', () => {
     const { paper, calls } = fakePaper();
     const shortRow = cleanTrendRow({
       side: 'SHORT', dir: -1, tier: 'STRONG',
-      plan: { entry: 100, stopLoss: 101, t1: 99, t2: 98 },
+      plan: { entry: 100, stopLoss: 102.5, t1: 99, t2: 98 },
       context: { regime: 'TREND_DOWN', adx: 25, dir: -1 },
       trigger: { rsi: 38, dir: -1, pullbackReclaim: true },
     });
@@ -480,7 +480,7 @@ describe('v21.37.0 — tick wiring (fidelity + churn)', () => {
     const { paper } = fakePaper();
     const shortRow = cleanTrendRow({
       side: 'SHORT', dir: -1,
-      plan: { entry: 100, stopLoss: 101, t1: 99, t2: 98 },
+      plan: { entry: 100, stopLoss: 102.5, t1: 99, t2: 98 },
       context: { regime: 'TREND_DOWN', adx: 25, dir: -1 },
       trigger: { rsi: 38, dir: -1, pullbackReclaim: true },
     });
@@ -516,7 +516,7 @@ const flippedShortRow = (over = {}) => ({
   triggerFired: true, dualAligned: true, counterTrend: false, tfFit: 'OK',
   directionVerified: true, ensembleSignalAvailable: true,
   autoEligible: true, autoBlockers: [],
-  plan: { entry: 100.5, stopLoss: 100.6, t1: 98.5, t2: 97.5 },
+  plan: { entry: 100.5, stopLoss: 103.013, t1: 98.5, t2: 97.5 },
   context: { dir: -1, regime: 'TREND_DOWN', adx: 25 },
   trigger: { dir: -1, rsi: 38, pullbackReclaim: true },
   barConfirmation: { stable: true },

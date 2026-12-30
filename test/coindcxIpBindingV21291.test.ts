@@ -23,6 +23,9 @@ const outboundIp = await import('../server/lib/outboundIp.js');
 
 const ENV_NAMES = ['COINDCX_API_KEY', 'COINDCX_KEY', 'COINDCX_APIKEY', 'COINDCX_PUBLIC_KEY',
   'COINDCX_SECRET', 'COINDCX_API_SECRET', 'COINDCX_SECRET_KEY', 'COINDCX_PRIVATE_KEY'];
+// v21.57+: keep in sync with PROVIDERS in server/lib/outboundIp.js
+const PROVIDERS = ['https://api.ipify.org', 'https://ipv4.icanhazip.com', 'https://v4.ident.me',
+  'https://ifconfig.co/ip', 'https://checkip.amazonaws.com', 'https://api.myip.com'];
 
 const balancesRes = (body: unknown, status = 200) => ({
   ok: status >= 200 && status < 300,
@@ -102,8 +105,28 @@ describe('outboundIp — family:4 egress address for CoinDCX binding', () => {
     expect(await outboundIp.getOutboundIPv4()).toBe('198.51.100.7');
     expect(n).toBe(1);
     expect(outboundIp.getCachedOutboundIPv4()).toBe('198.51.100.7');
+    // v21.57+ rotation probe: refresh probes EVERY provider (7), so a
+    // rotating egress is detected instead of hiding behind one answer.
     await outboundIp.getOutboundIPv4({ refresh: true });
-    expect(n).toBe(2);
+    expect(n).toBe(1 + PROVIDERS.length); // first cached lookup + full refresh sweep
+  });
+
+  it('v21.57+ refresh detects a rotating egress pool (distinct IPs → rotating:true)', async () => {
+    const seq = ['152.57.103.54', '152.57.128.244', '152.57.132.240'];
+    let i = 0;
+    outboundIp.__setOutboundIpFetcherForTests(async () => seq[Math.min(i++, seq.length - 1)]);
+    await outboundIp.getOutboundIPv4({ refresh: true });
+    const report = outboundIp.getOutboundIpReport();
+    expect(report.rotating).toBe(true);
+    expect(report.distinctCount).toBe(3);
+    expect(report.seen).toContain('152.57.103.54');
+    expect(report.seen).toContain('152.57.132.240');
+  });
+
+  it('v21.57+ stable egress reports rotating:false', async () => {
+    outboundIp.__setOutboundIpFetcherForTests(async () => '152.57.103.54');
+    await outboundIp.getOutboundIPv4({ refresh: true });
+    expect(outboundIp.getOutboundIpReport().rotating).toBe(false);
   });
 
   it('coalesces concurrent lookups into one upstream call', async () => {

@@ -1224,6 +1224,19 @@ export function NseFnoTab() {
                     ? `Angel One Connected (${angelStatus?.state?.toUpperCase() || 'IDLE'})`
                     : 'Angel One: Not Connected'}
               </span>
+              {status?.brokerWallet?.ok ? (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border bg-emerald-500/15 text-emerald-300 border-emerald-500/35" title={`Broker wallet · used ₹${status.brokerWallet.used?.toLocaleString('en-IN') ?? '—'} · net ₹${status.brokerWallet.net?.toLocaleString('en-IN') ?? '—'} · ${status.brokerWallet.fetchedAt ? new Date(status.brokerWallet.fetchedAt).toLocaleTimeString('en-IN') : 'n/a'}`}>
+                  WALLET ₹{(status.brokerWallet.available ?? 0).toLocaleString('en-IN')}{status.brokerWallet.source === 'manual' ? ' (manual)' : ''}
+                </span>
+              ) : status?.brokerWallet?.source === 'seed' ? (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border bg-amber-500/15 text-amber-300 border-amber-500/30" title="Wallet unverified — Angel rms/limits blocked and no manual wallet set. Live orders fail closed. Set Manual Wallet in Config.">
+                  WALLET UNVERIFIED (cap ₹{status.brokerWallet.available?.toLocaleString('en-IN') ?? '—'})
+                </span>
+              ) : status?.angelConnected ? (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border bg-amber-500/15 text-amber-300 border-amber-500/30" title="Angel rms/limits unavailable — live orders blocked until funds verify">
+                  WALLET — UNAVAILABLE
+                </span>
+              ) : null}
             </div>
             <p className="text-[11px] text-slate-400 mt-1 font-mono">
               NIFTY Tue (NFO) · SENSEX Thu (BFO) · SuperTrend 5m/15m + ADX/DI + EMA 9/21/50 + VWAP + ORB15 + SMC + 25-Strategy Engine + Chain OI
@@ -1566,6 +1579,12 @@ export function NseFnoTab() {
                   className="quantum-input w-full px-2 py-1 rounded-lg" />
               </label>
               <label className="space-y-1">
+                <span className="text-[10px] text-slate-400 block">Manual Wallet ₹ (free margin)</span>
+                <input type="number" min={0} max={10000000} step={500} value={draft.manualWalletINR ?? 0}
+                  onChange={e => setDraft(d => ({ ...d, manualWalletINR: Number(e.target.value) }))}
+                  className="quantum-input w-full px-2 py-1 rounded-lg" />
+              </label>
+              <label className="space-y-1">
                 <span className="text-[10px] text-slate-400 block">Daily Max Loss ₹</span>
                 <input type="number" min={500} max={500000} step={500} value={draft.dailyMaxLossINR ?? 5000}
                   onChange={e => setDraft(d => ({ ...d, dailyMaxLossINR: Number(e.target.value) }))}
@@ -1605,6 +1624,11 @@ export function NseFnoTab() {
                   <input type="checkbox" checked={draft.allowPaperOnModelChain ?? false}
                     onChange={e => setDraft(d => ({ ...d, allowPaperOnModelChain: e.target.checked }))} />
                   Allow Paper on Model Chain
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer" title="OFF = SENSEX paper entries use normal minAiScore (no Bot Lab live-ready proof required)">
+                  <input type="checkbox" checked={draft.sensexLiveReadyGate ?? true}
+                    onChange={e => setDraft(d => ({ ...d, sensexLiveReadyGate: e.target.checked }))} />
+                  SENSEX Live-Ready Gate
                 </label>
               </div>
               <button

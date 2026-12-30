@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   FlaskConical, RefreshCw, Trophy, Clock, CalendarDays, AlertTriangle,
-  TrendingUp, TrendingDown, CheckCircle2, ShieldCheck, Target, Timer, Plug,
+  TrendingUp, TrendingDown, CheckCircle2, ShieldCheck, Target, Timer, Plug, Activity,
 } from 'lucide-react';
 import { apiFetch, getProxyBase } from '../../utils/api';
 
@@ -34,10 +34,10 @@ type StrategyResult = {
   n: number; winPct: number; avgR: number; pf: number | null; maxDD: number;
 };
 
-type FnoBacktestRun = {
+  type FnoBacktestRun = {
   ok: boolean; symbol: string; generatedAt: string; reason?: string;
   coverage?: {
-    daily: { from: string; to: string; bars: number; years: number } | null;
+    daily: { from: string; to: string; bars: number; years: number; source?: string } | null;
     intraday: { from: string; to: string; bars: number; days: number; source: string } | null;
     frames?: Partial<Record<'1m' | '5m' | '15m' | '4h' | '1d', { from: string; to: string; bars: number; days: number } | null>>;
     fiveYearTarget: string; fiveYearMet: boolean;
@@ -169,6 +169,7 @@ export default function BotsTab() {
     try {
       const j = await fetchJson<FnoBacktestState>('/api/ai/fno-backtest', 15000);
       setState(j);
+      setRunResult(null);
       setError(null);
     } catch (e) { setError(e instanceof Error ? e.message : 'Backtest state load failed'); }
     finally { setLoading(false); }
@@ -176,15 +177,36 @@ export default function BotsTab() {
 
   useEffect(() => { load(); }, [load]);
 
+  // Hourly lab loop status (F&O desk only — CoinDCX shows in Crypto Lab).
+  const [hourly, setHourly] = useState<{
+    enabled: boolean;
+    fno?: { lastRunAt: number; ingested: number; ok: number; total: number } | null;
+    feedback?: { entries: number; summary: Array<{ desk: string; n: number; wins: number; losses: number; winPct: number | null; pnl: number | null; attributed: number }> } | null;
+  } | null>(null);
+  const loadHourly = useCallback(async () => {
+    try { setHourly(await fetchJson('/api/ai/lab-hourly/status', 8000)); } catch { /* non-fatal */ }
+  }, []);
+  useEffect(() => { loadHourly(); const t = setInterval(loadHourly, 60_000); return () => clearInterval(t); }, [loadHourly]);
+
   // NSE official MCP (keyless) — health + live index + daily coverage.
   const [mcpHealth, setMcpHealth] = useState<{ bhavcopy: boolean; cmmkt: boolean; ms: number; at: string } | null>(null);
   const [mcpLive, setMcpLive] = useState<{ index: { indexName: string; last: number; change: number; percChange: number; open: number; high: number; low: number } } | null>(null);
   const [mcpDaily, setMcpDaily] = useState<{ bars: number; from: string; to: string; years: number } | null>(null);
+  // SENSEX daily coverage comes from the persisted backtest run (Yahoo
+  // ^BSESN) — the NSE MCP daily-coverage probe legitimately 404s for
+  // BSE indices (no Bhavcopy), which previously made the UI imply
+  // Sensex had no data. Show the real Yahoo coverage instead.
+  const sensexCoverage = useMemo(() => {
+    const r = state?.runs?.find((x) => x.symbol === 'SENSEX');
+    return r?.coverage?.daily ?? null;
+  }, [state?.runs]);
   const loadMcp = useCallback(async () => {
     try {
       const [h, live, cov] = await Promise.all([
         fetchJson<{ bhavcopy: boolean; cmmkt: boolean; ms: number; at: string }>('/api/ai/nse-mcp/health', 15000),
         fetchJson<{ index: { indexName: string; last: number; change: number; percChange: number; open: number; high: number; low: number } }>('/api/ai/nse-mcp/live-index', 15000),
+        // NIFTY-only probe: Bhavcopy has no BSE coverage, so asking
+        // for SENSEX here always 404s — never probe it.
         fetchJson<{ bars: number; from: string; to: string; years: number }>('/api/ai/nse-mcp/daily-coverage?symbol=NIFTY', 20000),
       ]);
       setMcpHealth(h); setMcpLive(live); setMcpDaily(cov);
@@ -211,8 +233,8 @@ export default function BotsTab() {
   const runDaily = useCallback(async () => {
     setRunning('DAILY');
     try {
-      const r = await fetchJson<{ generatedAt: string; runs: FnoBacktestRun[] }>('/api/ai/fno-backtest/run-daily', 600000, 'POST');
-      setRunResult(r.runs?.[0] ?? null);
+      await fetchJson<{ generatedAt: string; runs: FnoBacktestRun[] }>('/api/ai/fno-backtest/run-daily', 600000, 'POST');
+      setRunResult(null);
       await load();
     } catch (e) { setError(e instanceof Error ? e.message : 'Daily run failed'); }
     finally { setRunning(null); }
@@ -251,7 +273,7 @@ export default function BotsTab() {
         <span className="px-2 py-0.5 rounded-lg text-[10px] font-black bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
           {state?.generatedAt ? `LAST RUN ${new Date(state.generatedAt).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })}` : 'NO AUTO-RUN YET'}
         </span>
-        <span className="text-[10px] font-mono text-slate-500">Auto: market-closed only · 16:30 &amp; 20:30 IST · Daily 5y + 15m ~90d</span>
+        <span className="text-[10px] font-mono text-slate-500">Auto: hourly IST :02 + daily market-closed 16:30 &amp; 20:30 IST · Daily 5y + 15m ~90d</span>
         <div className="ml-auto flex gap-2 flex-wrap">
           <button onClick={() => runNow('NIFTY')} disabled={!!running} className="px-3 py-1.5 rounded-xl text-[11px] font-black bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 disabled:opacity-50">
             {running === 'NIFTY' ? 'RUNNING…' : '▶ NIFTY'}
@@ -281,22 +303,32 @@ export default function BotsTab() {
         </div>
       )}
 
+      {hourly && (
+        <div className="quantum-panel rounded-2xl px-4 py-2 text-[11px] font-mono text-slate-400 flex gap-2 items-center flex-wrap">
+          <Timer size={13} className={hourly.enabled ? 'text-cyan-400' : 'text-slate-500'} />
+          Hourly loop (IST :00): {hourly.enabled ? 'ON' : 'OFF'}
+          {hourly.fno?.lastRunAt ? ` · last F&O run ${new Date(hourly.fno.lastRunAt).toLocaleString()} (${hourly.fno.ok}/${hourly.fno.total} ok · ${hourly.fno.ingested} real trades ingested)` : ' · waiting for first hourly run'}
+          {hourly.feedback?.summary?.length ? ` · real-trade feedback: ${hourly.feedback.summary.map(s => `${s.desk} ${s.n} trades (${s.winPct != null ? fmtNum(s.winPct, 1) + '% win' : '—'})`).join(' · ')}` : ''}
+        </div>
+      )}
+
       {runs.length === 0 && !loading && (
         <div className="quantum-panel rounded-2xl p-6 text-center text-slate-400 text-sm">
           <FlaskConical size={20} className="mx-auto mb-2 text-emerald-400" />
-          Abhi koi backtest run nahi hai. Scheduler market close ke baad (16:30 / 20:30 IST) automatically run karega,
+          Abhi koi backtest run nahi hai. Hourly loop (IST :00) automatically run karega,
           ya upar se <b>▶ NIFTY / ▶ SENSEX</b> dabao.
         </div>
       )}
 
-      {(mcpHealth || mcpLive || mcpDaily) && (
+      {(mcpHealth || mcpLive || mcpDaily || sensexCoverage) && (
         <div className="quantum-panel rounded-2xl p-4 space-y-2">
           <h3 className="text-sm font-black text-white flex items-center gap-2"><Plug size={14} className="text-cyan-400" /> NSE Official MCP — keyless live data</h3>
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-slate-300">
             <span>Bhavcopy (history): <b className={mcpHealth?.bhavcopy ? 'text-emerald-400' : 'text-rose-400'}>{mcpHealth?.bhavcopy ? 'CONNECTED' : 'DOWN'}</b></span>
             <span>Live market (cmmkt): <b className={mcpHealth?.cmmkt ? 'text-emerald-400' : 'text-rose-400'}>{mcpHealth?.cmmkt ? 'CONNECTED' : 'DOWN'}</b></span>
             {mcpHealth && <span>ping {mcpHealth.ms}ms</span>}
-            {mcpDaily && <span>NIFTY 50 daily: {mcpDaily.bars} bars · {mcpDaily.from} → {mcpDaily.to} · {fmtNum(mcpDaily.years, 2)}y</span>}
+            {mcpDaily && <span>NIFTY 50 daily (NSE MCP Bhavcopy): {mcpDaily.bars} bars · {mcpDaily.from} → {mcpDaily.to} · {fmtNum(mcpDaily.years, 2)}y</span>}
+            {sensexCoverage && <span>SENSEX daily (Yahoo ^BSESN): {sensexCoverage.bars} bars · {sensexCoverage.from} → {sensexCoverage.to} · {fmtNum(sensexCoverage.years, 2)}y</span>}
             {mcpLive?.index && (
               <span>
                 <b className="text-slate-100">{mcpLive.index.indexName}</b> {fmtNum(mcpLive.index.last, 1)}
@@ -306,7 +338,17 @@ export default function BotsTab() {
               </span>
             )}
           </div>
-          <p className="text-[11px] text-slate-500">Daily backtest ab NSE Bhavcopy MCP se (Yahoo fallback). SENSEX BSE index hai — Bhavcopy me nahi, Yahoo pe rehta hai. Intraday 1m/5m/15m/4h Angel One + Yahoo se.</p>
+          <p className="text-[11px] text-slate-500">NIFTY daily: NSE Bhavcopy MCP (official, Yahoo fallback). SENSEX BSE index hai — Bhavcopy me nahi, isliye daily Yahoo ^BSESN (5y) se aata hai. Intraday 1m/5m/15m/4h Angel One + Yahoo se.</p>
+        </div>
+      )}
+
+      {hourly?.feedback?.summary?.some((s) => s.desk === 'fno') && (
+        <div className="quantum-panel rounded-2xl p-4 space-y-2">
+          <h3 className="text-sm font-black text-white flex items-center gap-2"><Activity size={14} className="text-cyan-400" /> Real-trade feedback — F&O desk only</h3>
+          <p className="text-[11px] text-slate-400 font-mono">
+            {hourly.feedback.summary.filter((s) => s.desk === 'fno').map((s) => `${s.desk}: ${s.n} closed real trades · ${s.winPct != null ? fmtNum(s.winPct, 1) + '% win' : '—'} · PnL ${s.pnl != null ? fmtNum(s.pnl, 0) : '—'} · strategy-attributed ${s.attributed}`).join(' · ')}
+          </p>
+          <p className="text-[11px] text-slate-500">Har IST hour pe closed NSE F&O (live + paper) trades lab-feedback ledger me ingest hote hain — sirf F&O desk ke. F&O position records me strategy attribution nahi hai, isliye feedback symbol-level hai (strategy attribution kabhi fabricate nahi hoti).</p>
         </div>
       )}
 
