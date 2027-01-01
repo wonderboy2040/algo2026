@@ -45,7 +45,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isNseMarketOpen, freshEntriesAllowedFor, dayKeyFor, istDayKey } from '../intraday/time.js';
 import { dualAutoCandidates, closedCandlesFor, ensureMtfLedgerHydrated } from './mtfDualBoard.js';
-import { strongAutoCandidates } from './strongBoard.js';
+import { strongAutoCandidates, NON_CRYPTO_PERP_DENYLIST } from './strongBoard.js';
 import { PLAN_MODES } from './tradePlanner.js';
 // v21.55.1 [TF-KEYED CLOSED CANDLE CACHE]: a closed-bar set is only valid
 // for the TF it was fetched on — a 15m series must never feed a 5m
@@ -565,6 +565,13 @@ export const MTF_AUTO_DEFAULTS = {
   reversalGuardV2: 'enforce',
   eventSessionFilter: 'shadow',
   eventSessionFilterSessions: true,
+  eventSessionUsOpenBlackout: false,
+  symbolAutoThrottle: false,
+  symbolThrottleWindow: 8,
+  symbolThrottleMinN: 5,
+  symbolThrottleMinPf: 0.7,
+  adaptiveTp1Runner: false,
+  pullbackLimitEntries: false,
   regimeFilter: 'shadow',
   regimeBlockChop: true,
   regimeBlockHighVol: false,
@@ -1121,6 +1128,13 @@ function _sanitizeCfg(cfg) {
     out.signalFidelityRsiShortMax = MTF_AUTO_DEFAULTS.signalFidelityRsiShortMax;
   }
   out.eventSessionFilterSessions = cfg.eventSessionFilterSessions !== false;
+  out.eventSessionUsOpenBlackout = cfg.eventSessionUsOpenBlackout === true;
+  out.symbolAutoThrottle = cfg.symbolAutoThrottle === true;
+  out.symbolThrottleWindow = clampN(cfg.symbolThrottleWindow, 3, 50, 8);
+  out.symbolThrottleMinN = clampN(cfg.symbolThrottleMinN, 3, 30, 5);
+  out.symbolThrottleMinPf = clampN(cfg.symbolThrottleMinPf, 0.1, 2.0, 0.7);
+  out.adaptiveTp1Runner = cfg.adaptiveTp1Runner === true;
+  out.pullbackLimitEntries = cfg.pullbackLimitEntries === true;
   out.regimeBlockChop = cfg.regimeBlockChop !== false;
   out.regimeBlockHighVol = cfg.regimeBlockHighVol === true;
   out.clusterGuardSameMarketOnly = cfg.clusterGuardSameMarketOnly !== false;
@@ -6194,6 +6208,23 @@ export async function mtfAutoTick(p = {}) {
           addQualityVeto('entryTiming', qualityTiming.join(' | '));
         }
       }
+      // P1 #6 — pure-crypto denylist (equity perps like TSLA stay out of CoinDCX ALL_CRYPTO;
+      // GLOBALFUTURES equity-SIM rows stay exempt).
+      const _rowMktUp = String(row.market || '').toUpperCase();
+      if (market === 'CRYPTO' && _rowMktUp !== 'GLOBALFUTURES' && String(cfg.cryptoUniverseMode || 'ALL_CRYPTO') === 'ALL_CRYPTO' && NON_CRYPTO_PERP_DENYLIST.has(sym)) {
+        out.skipped.push(`${sym}: non-crypto equity perp excluded in ALL_CRYPTO mode`);
+        _logEvent('universe-block', `${sym}: excluded (non-crypto equity perp in ALL_CRYPTO mode)`);
+        continue;
+      }
+      // P1 #6 — per-symbol rolling expectancy auto-throttle (bleeders cooled automatically).
+      if (cfg.symbolAutoThrottle === true) {
+        const throttle = evaluateSymbolExpectancyThrottle(sym, _loadState().book, cfg);
+        if (throttle.throttled) {
+          out.skipped.push(`${sym}: ${throttle.reason}`);
+          _logEvent('symbol-throttle', `${sym}: ${throttle.reason}`);
+          continue;
+        }
+      }
       const guardEval = evaluateEntryGuards({
         cfg,
         row: { ...guardRow, execMarket: guardDesk },
@@ -7054,15 +7085,40 @@ export async function mtfAutoTick(p = {}) {
         _logEvent('entry-quality-consensus-pass', `${sym}: ${qualityVerdict.count}/${qualityVerdict.minVetoes} quality veto(s) — entry allowed: ${qualityVerdict.summary}`);
       }
 
+      // P2 #9 — adaptive TP1 runner: strong-trend setups book 60% at TP1 and
+      // ride 40% to TP2 with fee-BE SL; moderate/choppy setups keep 100% TP1.
+      const effectiveT1ClosePct = (cfg.adaptiveTp1Runner === true && row.runnerEligible === true)
+        ? 0.6
+        : (cfg.closeAtTp1 !== false ? 1.0 : entryT1ClosePct);
+      // P0 #1 — paper-only pullback-limit entry simulation (uses plan.pullbackEntry
+      // when 0.05–0.35% favorable of LTP and strictly inside SL..T1; live orders stay untouched).
+      let entryOrderType = 'MARKET';
+      let paperEntryPx = _entry;
+      if (!wantLiveOrder && isUsd && cfg.pullbackLimitEntries === true) {
+        const pb = Number(row.plan?.pullbackEntry);
+        if (pb > 0 && _entry > 0) {
+          const favor = row.side === 'LONG' ? (_entry - pb) / _entry : (pb - _entry) / _entry;
+          const validSide = row.side === 'LONG'
+            ? (pb > _slUsed && (!(_t1Used > 0) || pb < _t1Used))
+            : (pb < _slUsed && (!(_t1Used > 0) || pb > _t1Used));
+          if (validSide && favor >= 0.0005 && favor <= 0.0035) {
+            paperEntryPx = pb;
+            entryOrderType = 'LIMIT_PULLBACK';
+          }
+        }
+      }
+      const paperFeeBePrice = entryOrderType === 'LIMIT_PULLBACK'
+        ? feeBreakevenFloor({ entry: paperEntryPx, side: row.side, market: execMarket })
+        : feeBePrice;
       const res = paper.openPaperTrade?.({
         symbol: sym,
         direction: row.side,
-        entry: _entry, qty, stopLoss: _slUsed, target1: _t1Used, target2: _t2Used,
+        entry: paperEntryPx, qty, stopLoss: _slUsed, target1: _t1Used, target2: _t2Used,
         market: execMarket,
         leverage,
         fxRate: isUsd ? fxRate : null,
-        feeBreakevenPrice: feeBePrice,
-        t1ClosePct: cfg.closeAtTp1 !== false ? 1.0 : entryT1ClosePct,
+        feeBreakevenPrice: paperFeeBePrice,
+        t1ClosePct: effectiveT1ClosePct,
         atrPct: entryAtrPct,
         // v21.17.0 / v21.22.0 AUDIT: kis board row / score / mode / leverage / 100% wallet se link hua
         source: 'mtf-auto',
@@ -7070,7 +7126,7 @@ export async function mtfAutoTick(p = {}) {
           score: row.superScore, tier: row.tier, mode: row.mode, holdMin: row.holdMin,
           superSymbol: row.symbol, leverage, walletINR: effectiveWalletINR,
           walletDeployPct: w95.walletDeployPct, deployedWalletINR: w95.deployedWalletINR,
-          buyingPowerINR: w95.buyingPowerINR, feeBreakevenPrice: feeBePrice,
+          buyingPowerINR: w95.buyingPowerINR, feeBreakevenPrice: paperFeeBePrice,
           superSizing: superSizingPlan,
           directionVerified: row.directionVerified === true,
           triggerFired: row.triggerFired === true,
@@ -7081,7 +7137,7 @@ export async function mtfAutoTick(p = {}) {
           entryQuality: _entryQualityTel,
           fidelity: _fidelityTel,
         },
-        label: `MTF AUTO · ${row.tier} ${row.superScore} · ${leverage}x (${w95.walletDeployPct}% Wallet) · ${row.label} ${row.holdMin}m · ${isUsd ? 'USDT' : '₹'}`,
+        label: `MTF AUTO · ${row.tier} ${row.superScore} · ${leverage}x (${w95.walletDeployPct}% Wallet) · ${row.label} ${row.holdMin}m · ${entryOrderType === 'LIMIT_PULLBACK' ? 'LIMIT · ' : ''}${effectiveT1ClosePct < 0.99 ? '60/40 · ' : ''}${isUsd ? 'USDT' : '₹'}`,
       });
       if (!res || res.error || res.ok === false) {
         out.skipped.push(`${sym}: ${res?.error || 'openPaperTrade unavailable'}`);
@@ -7094,7 +7150,7 @@ export async function mtfAutoTick(p = {}) {
       // and DO NOT push any untraded entry into _state.book or Deep Monitor!
       let liveOrderResult = null;
       let finalQty = qty;
-      let finalEntry = _entry;
+      let finalEntry = paperEntryPx;
       let finalSl = _slUsed;
       let finalT1 = _t1Used;
       let finalT2 = _t2Used;
@@ -7201,9 +7257,9 @@ export async function mtfAutoTick(p = {}) {
         score: row.superScore, tier: row.tier, mode: row.mode, holdMin: row.holdMin,
         entry: finalEntry, stopLoss: finalSl, initialStopLoss: finalSl, trailedStopLoss: finalSl, peakPrice: finalEntry,
         t1: finalT1, t2: finalT2, qty: finalQty, originalQty: finalQty,
-        closeAtTp1: cfg.closeAtTp1 !== false,
+        closeAtTp1: effectiveT1ClosePct >= 0.999,
         // Entry-armed exchange TP (TP1 when closeAtTp1 enabled, else TP2).
-        lastExchangeTp: liveOrderResult?.ok ? ((cfg.closeAtTp1 !== false && finalT1 > 0) ? finalT1 : finalT2) : null,
+        lastExchangeTp: liveOrderResult?.ok ? ((effectiveT1ClosePct >= 0.999 && finalT1 > 0) ? finalT1 : finalT2) : null,
         // v21.24.0 STOP-INTEGRITY anchor (entry-arming armed yahi SL).
         lastExchangeSl: liveOrderResult?.ok ? finalSl : null,
         slSyncPending: false,
@@ -7230,7 +7286,11 @@ export async function mtfAutoTick(p = {}) {
         momentumState: entryMomentumState,
         directionVerified: row.directionVerified === true,
         directionVerdict: row.directionVerdict ?? null,
-        t1ClosePct: cfg.closeAtTp1 !== false ? 1.0 : entryT1ClosePct,
+        t1ClosePct: effectiveT1ClosePct,
+        entryOrderType,
+        runnerEligible: row.runnerEligible === true,
+        perpMatrix: row.perpIntel?.read?.matrix ?? null,
+        tapeAligned: row.tapeFlow?.aligned ?? null,
         trendStatus: `📡 ${row.side === 'SHORT' ? 'BEARISH' : 'BULLISH'} LIVE WATCH (+0.00R)`,
         marginINR: +(finalQty * finalEntry * (isUsd ? fxRate : 1) / leverage).toFixed(2),
         marginUsdt: isUsd ? +(finalQty * finalEntry / leverage).toFixed(4) : null,
@@ -7702,6 +7762,161 @@ export function getActiveAutoTradesDeepMonitor(liveQuotes = {}, opts = {}) {
 }
 
 // ---------------- status / views ----------------
+/**
+ * P1 #6 — Rolling per-symbol expectancy auto-throttle (pure).
+ * Blocks repeat bleeders once they have >= minN closed trades inside the
+ * trailing `window` with net < 0 and profitFactor < minPf.
+ */
+export function evaluateSymbolExpectancyThrottle(symbol, bookRows = [], cfg = {}) {
+  const sym = String(symbol || '').toUpperCase();
+  const windowN = Math.max(3, Math.floor(Number(cfg?.symbolThrottleWindow) || 8));
+  const minN = Math.max(3, Math.floor(Number(cfg?.symbolThrottleMinN) || 5));
+  const minPf = Number.isFinite(Number(cfg?.symbolThrottleMinPf)) ? Number(cfg.symbolThrottleMinPf) : 0.7;
+  const rows = (Array.isArray(bookRows) ? bookRows : [])
+    .filter(b => String(b?.status || '').toUpperCase() === 'CLOSED'
+      && String(b?.symbol || '').toUpperCase() === sym
+      && b?.closeReason !== 'PURGED_UNTRADED_ENTRY'
+      && Number.isFinite(Number(b?.pnl)))
+    .sort((a, b) => (Number(a.closedAt) || 0) - (Number(b.closedAt) || 0))
+    .slice(-windowN);
+  if (rows.length < minN) return { throttled: false, symbol: sym, n: rows.length, profitFactor: null, netPnl: null, reason: null };
+  let gp = 0, gl = 0;
+  for (const r of rows) {
+    const v = Number(r.pnl) || 0;
+    if (v > 0) gp += v;
+    else if (v < 0) gl += Math.abs(v);
+  }
+  const netPnl = +(gp - gl).toFixed(4);
+  const pf = gl > 0 ? +(gp / gl).toFixed(2) : (gp > 0 ? 99 : 0);
+  const throttled = netPnl < 0 && pf < minPf;
+  return {
+    throttled,
+    symbol: sym,
+    n: rows.length,
+    profitFactor: pf,
+    netPnl,
+    reason: throttled ? `symbol auto-throttle: ${sym} PF ${pf} < ${minPf} (net ${netPnl} over ${rows.length} trades)` : null,
+  };
+}
+
+/**
+ * P2 #10 — Closed-loop CoinDCX Net Edge, Fee Drag & Shadow-Gate Scorecard (pure-read).
+ * Combines closed MTF book rows, shadowStats, and (when provided) closed crypto
+ * paper-trades to expose gross vs fees vs net P&L, tier/side splits, worst/best
+ * coins, throttled symbols, and per-gate shadow would-block rates.
+ */
+export function getCoinDcxNetScorecard({ cfg = loadMtfAutoConfig(), closedPaperTrades = null } = {}) {
+  const st = _loadState();
+  const closedBook = (Array.isArray(st.book) ? st.book : [])
+    .filter(b => String(b?.status || '').toUpperCase() === 'CLOSED' && b?.closeReason !== 'PURGED_UNTRADED_ENTRY');
+  const fxRate = Number(cfg?.inrPerUsdt) > 0 ? Number(cfg.inrPerUsdt) : 106;
+  const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : 0);
+  const r4 = (v) => (Number.isFinite(v) ? Math.round(v * 10000) / 10000 : 0);
+
+  const cryptoPaper = Array.isArray(closedPaperTrades)
+    ? closedPaperTrades.filter(t => String(t?.status || '').toUpperCase() === 'CLOSED'
+      && (String(t?.market || '').toUpperCase() === 'FUTURES' || String(t?.market || '').toUpperCase() === 'CRYPTO'))
+    : [];
+  let grossUsdt = 0, costsUsdt = 0, netUsdt = 0, greenGrossRedNet = 0;
+  let costRSum = 0, costRCount = 0;
+  for (const t of cryptoPaper) {
+    const g = Number(t?.grossPnl) || 0;
+    const c = Number(t?.costs) || 0;
+    const n = t?.netPnl != null ? Number(t.netPnl) : (g - c);
+    grossUsdt += g; costsUsdt += c; netUsdt += n;
+    if (g > 0 && n <= 0) greenGrossRedNet += 1;
+    const risk = Math.abs((Number(t?.entry) || 0) - (Number(t?.initialStopLoss ?? t?.stopLoss) || Number(t?.entry) || 0)) * (Number(t?.qty) || 0);
+    if (risk > 0 && c > 0) {
+      const cr = c / risk;
+      if (cr < 10) { costRSum += cr; costRCount += 1; }
+    }
+  }
+
+  const groupStats = (arr, keyFn) => {
+    const m = {};
+    for (const b of arr) {
+      const k = keyFn(b) || 'UNKNOWN';
+      const cur = m[k] || { key: k, n: 0, w: 0, l: 0, gp: 0, gl: 0, pnlUsdt: 0 };
+      const v = Number(b?.pnl) || 0;
+      cur.n += 1;
+      cur.pnlUsdt = r4(cur.pnlUsdt + v);
+      if (v > 0.0001) { cur.w += 1; cur.gp += v; }
+      else if (v < -0.0001) { cur.l += 1; cur.gl += Math.abs(v); }
+      m[k] = cur;
+    }
+    return Object.values(m).map(x => ({
+      key: x.key, n: x.n, w: x.w, l: x.l,
+      winRatePct: x.n > 0 ? r2((x.w / x.n) * 100) : 0,
+      profitFactor: x.gl > 0 ? r2(x.gp / x.gl) : (x.gp > 0 ? 99 : 0),
+      pnlUsdt: x.pnlUsdt,
+    }));
+  };
+
+  let bookGp = 0, bookGl = 0, bookWins = 0, bookLosses = 0;
+  for (const b of closedBook) {
+    const v = Number(b?.pnl) || 0;
+    if (v > 0.0001) { bookWins += 1; bookGp += v; }
+    else if (v < -0.0001) { bookLosses += 1; bookGl += Math.abs(v); }
+  }
+  const bySymbol = groupStats(closedBook, b => String(b?.symbol || '').toUpperCase());
+  const bySymbolWorst = [...bySymbol].sort((a, b) => a.pnlUsdt - b.pnlUsdt).slice(0, 5);
+  const bySymbolBest = [...bySymbol].sort((a, b) => b.pnlUsdt - a.pnlUsdt).slice(0, 5);
+  const throttledSymbols = bySymbol
+    .map(s => evaluateSymbolExpectancyThrottle(s.key, closedBook, cfg))
+    .filter(x => x.throttled);
+
+  const rawShadow = st.shadowStats && typeof st.shadowStats === 'object' ? st.shadowStats : {};
+  const shadowGates = Object.entries(rawShadow)
+    .filter(([, v]) => v && typeof v === 'object' && 'decisions' in v)
+    .map(([filter, v]) => {
+      const decisions = Number(v.decisions) || 0;
+      const wouldBlock = Number(v.wouldBlock) || 0;
+      return {
+        filter,
+        decisions,
+        wouldBlock,
+        blockRatePct: decisions > 0 ? r2((wouldBlock / decisions) * 100) : 0,
+      };
+    })
+    .sort((a, b) => b.decisions - a.decisions);
+
+  return {
+    fxRate,
+    bookTrades: closedBook.length,
+    bookWins,
+    bookLosses,
+    bookWinRatePct: closedBook.length > 0 ? r2((bookWins / closedBook.length) * 100) : 0,
+    bookProfitFactor: bookGl > 0 ? r2(bookGp / bookGl) : (bookGp > 0 ? 99 : 0),
+    bookPnlUsdt: r4(bookGp - bookGl),
+    paperFees: cryptoPaper.length > 0 ? {
+      trades: cryptoPaper.length,
+      grossUsdt: r2(grossUsdt),
+      costsUsdt: r2(costsUsdt),
+      netUsdt: r2(netUsdt),
+      netInr: r2(netUsdt * fxRate),
+      greenGrossRedNet,
+      avgCostR: costRCount > 0 ? Math.round((costRSum / costRCount) * 1000) / 1000 : null,
+    } : null,
+    byTier: groupStats(closedBook, b => String(b?.tier || 'UNKNOWN').toUpperCase()),
+    bySide: groupStats(closedBook, b => String(b?.side || 'UNKNOWN').toUpperCase()),
+    bySymbolWorst,
+    bySymbolBest,
+    throttledSymbols,
+    shadowGates,
+    upgrades: {
+      btcRegime: true,
+      perpIntel: true,
+      tapeFlow: true,
+      depthGuard: true,
+      maxEntryCostR: Number(cfg?.maxEntryCostR) || 0,
+      usOpenBlackout: cfg?.eventSessionUsOpenBlackout === true,
+      symbolAutoThrottle: cfg?.symbolAutoThrottle === true,
+      adaptiveTp1Runner: cfg?.adaptiveTp1Runner === true,
+      pullbackLimitEntries: cfg?.pullbackLimitEntries === true,
+    },
+  };
+}
+
 export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
   const cfg = loadMtfAutoConfig();
   const st = _loadState();
@@ -7876,6 +8091,7 @@ export function mtfAutoStatus(liveQuotes = {}, opts = {}) {
     ackPhrase: riskArmState.ackPhrase,
     // v21.29.0 [R3–R11] — modes + shadow evidence + calibration buckets.
     guards: mtfAutoGuardTelemetry(cfg),
+    scorecard: getCoinDcxNetScorecard({ cfg, closedPaperTrades: opts.paperTrades || null }),
     deepMonitor,
     directionIntegrity: deepMonitor.directionIntegrity,
     ccyMode: 'crypto rows USDT (paper = FUTURES desk domain) · india rows ₹',

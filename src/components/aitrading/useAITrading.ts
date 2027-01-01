@@ -1713,6 +1713,41 @@ export interface MtfAutoStatus {
   aboveTenKLeverage?: number;
   activeLeverage?: number;
   feeAwareReversalExit?: boolean;
+  scorecard?: {
+    fxRate: number;
+    bookTrades: number;
+    bookWins: number;
+    bookLosses: number;
+    bookWinRatePct: number;
+    bookProfitFactor: number;
+    bookPnlUsdt: number;
+    paperFees: {
+      trades: number;
+      grossUsdt: number;
+      costsUsdt: number;
+      netUsdt: number;
+      netInr: number;
+      greenGrossRedNet: number;
+      avgCostR: number | null;
+    } | null;
+    byTier: Array<{ key: string; n: number; w: number; l: number; winRatePct: number; profitFactor: number; pnlUsdt: number }>;
+    bySide: Array<{ key: string; n: number; w: number; l: number; winRatePct: number; profitFactor: number; pnlUsdt: number }>;
+    bySymbolWorst: Array<{ key: string; n: number; w: number; l: number; winRatePct: number; profitFactor: number; pnlUsdt: number }>;
+    bySymbolBest: Array<{ key: string; n: number; w: number; l: number; winRatePct: number; profitFactor: number; pnlUsdt: number }>;
+    throttledSymbols: Array<{ symbol: string; n: number; profitFactor: number | null; netPnl: number | null; reason: string | null }>;
+    shadowGates: Array<{ filter: string; decisions: number; wouldBlock: number; blockRatePct: number }>;
+    upgrades: {
+      btcRegime: boolean;
+      perpIntel: boolean;
+      tapeFlow: boolean;
+      depthGuard: boolean;
+      maxEntryCostR: number;
+      usOpenBlackout: boolean;
+      symbolAutoThrottle: boolean;
+      adaptiveTp1Runner: boolean;
+      pullbackLimitEntries: boolean;
+    };
+  } | null;
   deepMonitorEnabled?: boolean;
   /** v21.25.0 — auto-engine direction integrity (book + deep monitor). */
   directionIntegrity?: DirectionIntegrity | null;

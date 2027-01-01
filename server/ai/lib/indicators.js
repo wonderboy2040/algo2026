@@ -642,9 +642,16 @@ export function tapeFlowStats(candles, { bins = 60, minBars = 5 } = {}) {
     for (let k = 1; k < bins; k++) if (vap[k] > vap[best]) best = k;
     poc = lo + (best + 0.5) * step;
   }
+  const roundPx = (v) => {
+    if (!Number.isFinite(v)) return null;
+    const abs = Math.abs(v);
+    if (abs >= 1) return Math.round(v * 100) / 100;
+    if (abs >= 0.01) return Math.round(v * 10_000) / 10_000;
+    return Math.round(v * 100_000_000) / 100_000_000;
+  };
   return {
-    poc: Math.round(poc * 100) / 100,
-    vwap: volume > 0 ? Math.round((pv / volume) * 100) / 100 : null,
+    poc: roundPx(poc),
+    vwap: volume > 0 ? roundPx(pv / volume) : null,
     cvd: Math.round(cvd),
     buyPct: up + down > 0 ? Math.round((up / (up + down)) * 10000) / 100 : null,
     volume: Math.round(volume),

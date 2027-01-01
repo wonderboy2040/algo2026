@@ -212,6 +212,7 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
   const [busy, setBusy] = useState(false);
   const [showLog, setShowLog] = useState(false);
   const [showBook, setShowBook] = useState(false);
+  const [showScorecard, setShowScorecard] = useState(false);
   const [liveOrdering, setLiveOrdering] = useState<string | null>(null);
   const [paperOrdering, setPaperOrdering] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -3106,6 +3107,83 @@ export const MTFDualBoardPanel = memo(function MTFDualBoardPanel({ market, onDee
               );
             })}
           </div>
+        </div>
+      )}
+
+      {/* ================= P0-P2 NET EDGE & GATE SCORECARD ================= */}
+      {auto?.scorecard && (
+        <div className="mt-2 rounded-lg border border-cyan-500/20 bg-slate-950/60 px-2.5 py-2 text-[9px] font-mono">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-black text-cyan-300">📊 NET EDGE</span>
+              {auto.scorecard.paperFees ? (
+                <>
+                  <span className="text-slate-400">Gross <b className={auto.scorecard.paperFees.grossUsdt >= 0 ? 'text-emerald-300' : 'text-rose-300'}>${fmt(auto.scorecard.paperFees.grossUsdt, 2)}</b></span>
+                  <span className="text-slate-400">Fees <b className="text-amber-300">-${fmt(auto.scorecard.paperFees.costsUsdt, 2)}</b></span>
+                  <span className="text-slate-400">Net <b className={auto.scorecard.paperFees.netUsdt >= 0 ? 'text-emerald-300' : 'text-rose-300'}>${fmt(auto.scorecard.paperFees.netUsdt, 2)} (₹{fmt(auto.scorecard.paperFees.netInr, 0)})</b></span>
+                  {auto.scorecard.paperFees.avgCostR != null && <span className="text-slate-500">cost/R {auto.scorecard.paperFees.avgCostR.toFixed(2)}R</span>}
+                  {auto.scorecard.paperFees.greenGrossRedNet > 0 && <span className="text-amber-300">G→R:{auto.scorecard.paperFees.greenGrossRedNet}</span>}
+                </>
+              ) : (
+                <span className="text-slate-400">{auto.scorecard.bookTrades}T · {auto.scorecard.bookWinRatePct}%W · PF {auto.scorecard.bookProfitFactor} · ${fmt(auto.scorecard.bookPnlUsdt, 2)}</span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 flex-wrap">
+              {auto.scorecard.upgrades.btcRegime && <span className="px-1 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">BTC</span>}
+              {auto.scorecard.upgrades.perpIntel && <span className="px-1 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">OI/Fund</span>}
+              {auto.scorecard.upgrades.tapeFlow && <span className="px-1 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">POC/CVD</span>}
+              {auto.scorecard.upgrades.depthGuard && <span className="px-1 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">L2</span>}
+              {auto.scorecard.upgrades.maxEntryCostR > 0 && <span className="px-1 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300">Fee≤{auto.scorecard.upgrades.maxEntryCostR}R</span>}
+              {auto.scorecard.upgrades.usOpenBlackout && <span className="px-1 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300">US-Open</span>}
+              {auto.scorecard.upgrades.symbolAutoThrottle && <span className="px-1 rounded bg-purple-500/15 border border-purple-500/30 text-purple-300">Throttle</span>}
+              {auto.scorecard.upgrades.adaptiveTp1Runner && <span className="px-1 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300">60/40</span>}
+              {auto.scorecard.upgrades.pullbackLimitEntries && <span className="px-1 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">Limit</span>}
+              <button onClick={() => setShowScorecard(s => !s)} className="ml-1 px-1.5 py-0.5 rounded border border-cyan-500/30 text-cyan-200 hover:bg-cyan-500/15 font-black">
+                {showScorecard ? 'HIDE' : 'SCORECARD'}
+              </button>
+            </div>
+          </div>
+          {showScorecard && (
+            <div className="mt-2 pt-2 border-t border-white/10 grid grid-cols-1 md:grid-cols-3 gap-2">
+              <div className="space-y-0.5">
+                <div className="font-black text-slate-300">Tier &amp; Side Split</div>
+                {auto.scorecard.byTier.map(t => (
+                  <div key={t.key} className="flex justify-between gap-2 text-slate-400">
+                    <span>{t.key} ({t.n})</span>
+                    <span className={t.pnlUsdt >= 0 ? 'text-emerald-300' : 'text-rose-300'}>{t.winRatePct}%W · PF {t.profitFactor} · ${fmt(t.pnlUsdt, 2)}</span>
+                  </div>
+                ))}
+                <div className="pt-1 border-t border-white/5" />
+                {auto.scorecard.bySide.map(s => (
+                  <div key={s.key} className="flex justify-between gap-2 text-slate-400">
+                    <span>{s.key} ({s.n})</span>
+                    <span className={s.pnlUsdt >= 0 ? 'text-emerald-300' : 'text-rose-300'}>{s.winRatePct}%W · PF {s.profitFactor} · ${fmt(s.pnlUsdt, 2)}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="space-y-0.5">
+                <div className="font-black text-slate-300">Best / Worst Coins</div>
+                {auto.scorecard.bySymbolBest.slice(0, 3).map(s => (
+                  <div key={`b-${s.key}`} className="flex justify-between text-emerald-300/90"><span>{s.key} ({s.n})</span><span>+${fmt(s.pnlUsdt, 2)}</span></div>
+                ))}
+                {auto.scorecard.bySymbolWorst.slice(0, 3).map(s => (
+                  <div key={`w-${s.key}`} className="flex justify-between text-rose-300/90"><span>{s.key} ({s.n})</span><span>${fmt(s.pnlUsdt, 2)}</span></div>
+                ))}
+                {auto.scorecard.throttledSymbols.length > 0 && (
+                  <div className="pt-1 text-amber-300">Throttled: {auto.scorecard.throttledSymbols.map(x => `${x.symbol} (PF ${x.profitFactor})`).join(', ')}</div>
+                )}
+              </div>
+              <div className="space-y-0.5">
+                <div className="font-black text-slate-300">Shadow Gate Hit-Rates</div>
+                {auto.scorecard.shadowGates.slice(0, 6).map(g => (
+                  <div key={g.filter} className="flex justify-between gap-2 text-slate-400">
+                    <span className="truncate">{g.filter}</span>
+                    <span className={g.blockRatePct >= 20 ? 'text-amber-300' : 'text-slate-300'}>{g.wouldBlock}/{g.decisions} ({g.blockRatePct}%)</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

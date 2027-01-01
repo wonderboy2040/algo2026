@@ -280,7 +280,7 @@ import { buildAccuracyDashboard } from './accuracyDashboard.js';
 import { flagMatrixSnapshot, applyFlagChange } from './championChallenger.js';
 // v21.32.0 [PHASE B3]: latency P50/P95 lanes (honest upstream-feed measurement).
 import { latencyRecorder } from './lib/latencyStats.js';
-import { mtfAutoTick, mtfAutoTimeStopSweep, mtfAutoStatus, mtfAutoRiskArmState, loadMtfAutoConfig, updateMtfAutoConfig, resetMtfAutoQuota, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, symbolLeverageFor, computeWallet95Deployment, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
+import { mtfAutoTick, mtfAutoTimeStopSweep, mtfAutoStatus, mtfAutoRiskArmState, getCoinDcxNetScorecard, loadMtfAutoConfig, updateMtfAutoConfig, resetMtfAutoQuota, setMtfAutoEnabled, mtfAutoEnabled, MTF_AUTO_TICK_SEC, normalizeLinkSymbol, metalsSymbolOf, metalsEntryGate, symbolLeverageFor, computeWallet95Deployment, recordLiveMtfBoardTrade, recordPaperMtfBoardTrade, getActiveAutoTradesDeepMonitor, syncCoinDcxActivePositionsToDeepMonitor, isLiveAttemptBackoffActive, mtfAutoOpenCount, mtfAutoOpenRows, markAutoTradeTpSynced, markAutoTradeSlSynced, markAutoTradeSlRetry, getAutoTradeSuperAgentOpenTrades, getAutoTradeSuperAgentCloseReason, preEntryRecheckMode, evaluateManualEntryGates, fastExitLaneMode, adverseProtectiveExitMode } from './mtfAutoLink.js';
 import { evaluateFastExitTripwire, evaluateAdverseProtectiveExit } from './tradeGuards.js';
 import { startSniper, stopSniper, sniperStatus, setSniperTriggerHandler } from './sniperEntryEngine.js';
 import {
@@ -2413,7 +2413,12 @@ export function registerAITradingRoutes(app, deps) {
           }
         }
       } catch { /* non-fatal */ }
-      const st = mtfAutoStatus(combinedQuotes, { walletINR: liveWalletINR });
+      let paperTradesArr = null;
+      try {
+        const ps = getPaperSummaryExec();
+        paperTradesArr = Array.isArray(ps?.closed) ? ps.closed : (Array.isArray(ps?.trades) ? ps.trades : null);
+      } catch { paperTradesArr = null; }
+      const st = mtfAutoStatus(combinedQuotes, { walletINR: liveWalletINR, paperTrades: paperTradesArr });
       const routeCfg = loadMtfAutoConfig();
       const ready = mtfAutoReadiness(routeCfg);
       res.set('Cache-Control', 'no-store');
@@ -2442,6 +2447,18 @@ export function registerAITradingRoutes(app, deps) {
       });
     } catch (e) {
       jsonError(res, 500, 'mtf auto status failed', e);
+    }
+  });
+
+  app.get('/api/ai/mtf-auto/scorecard', (_req, res) => {
+    try {
+      const cfg = loadMtfAutoConfig();
+      const ps = getPaperSummaryExec();
+      const paperTradesArr = Array.isArray(ps?.closed) ? ps.closed : (Array.isArray(ps?.trades) ? ps.trades : null);
+      res.set('Cache-Control', 'no-store');
+      res.json({ ok: true, scorecard: getCoinDcxNetScorecard({ cfg, closedPaperTrades: paperTradesArr }) });
+    } catch (e) {
+      jsonError(res, 500, 'mtf auto scorecard failed', e);
     }
   });
 

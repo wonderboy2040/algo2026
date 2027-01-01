@@ -31,10 +31,16 @@ import { evaluateStrategies, strategyFitScore } from './lib/strategies/index.js'
 import { computeCryptoTrendFollow } from './cryptoTrendEngine.js';
 import { buildHtfBiasSnapshot, rawTfCandlesUsdt } from './mtf.js';
 import { ensureAscending } from './lib/candles.js';
+import { tapeFlowStats } from './lib/indicators.js';
 import { buildDirectionCertificate } from './directionCertificate.js';
+import { getPerpIntelFor, perpIntelWire } from './perpIntel.js';
+import { readDepth } from './orderFlowDepth.js';
 
 export const STRONG_MODE = 'STRONG_15_5';
 export const STRONG_MIN_SCORE = 80;
+export const NON_CRYPTO_PERP_DENYLIST = new Set([
+  'TSLA', 'NVDA', 'AAPL', 'MSFT', 'AMZN', 'META', 'GOOGL', 'GOOG', 'SPY', 'QQQ',
+]);
 export const STRONG_UNIVERSE = [
   'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'AVAX', 'LINK',
   'SUI', 'NEAR', 'INJ', 'ARB', 'OP', 'DOT', 'WLD', 'ZRO', 'LTC',
@@ -65,11 +71,194 @@ export function buildStrongPlan({ symbol, ctxCandles, trigCandles, ltp = null })
   });
 }
 
+/** Extract a compact BTC regime snapshot from a scored BTC row (pure). */
+export function extractBtcRegime(btcRow) {
+  if (!btcRow?.ok) return null;
+  const ctxDir = Number(btcRow.context?.dir) || 0;
+  const tfDir = Number(btcRow.trendFollow?.dir) || 0;
+  const dir = ctxDir !== 0 ? ctxDir : tfDir;
+  const adx = Number(btcRow.context?.adx);
+  const isChop = Boolean(btcRow.chop || btcRow.trendFollow?.isChop);
+  return {
+    available: true,
+    side: dir > 0 ? 'LONG' : dir < 0 ? 'SHORT' : 'FLAT',
+    dir,
+    adx: Number.isFinite(adx) ? adx : null,
+    isChop,
+    htfBias: btcRow.htfBias ?? null,
+    strongOpposite: (s) => {
+      const wantDir = s === 'LONG' ? 1 : s === 'SHORT' ? -1 : 0;
+      const bHtfOk = !btcRow.htfBias || btcRow.htfBias === (dir > 0 ? 'BULLISH' : 'BEARISH');
+      return Boolean(wantDir !== 0 && dir !== 0 && dir === -wantDir && !isChop && Number.isFinite(adx) && adx >= 28 && bHtfOk);
+    },
+  };
+}
+
+/**
+ * Pure P0/P1/P2 enhancement scorer for STRONG_15_5 rows:
+ *   - BTC leader regime alignment (alts skip fighting strong BTC impulse)
+ *   - perpIntel (OI×Price matrix, funding bps, crowding, taker flow)
+ *   - tapeFlowStats (POC position + CVD polarity from 5m bars)
+ *   - orderFlowDepth (nearby opposing L2 wall + spoof risk)
+ *   - side-aware LONG conviction guard in weak/bearish macro regimes
+ *   - adaptive TP1 runner eligibility (60/40 vs 100% TP1)
+ */
+export function scoreStrongEnhancements({
+  symbol = '', side = null, ctx = {}, trig = {}, htf = null,
+  btcRegime = null, perpIntel = null, tapeFlow = null, depth = null,
+  entry = null, costR = null,
+} = {}) {
+  const sym = String(symbol || '').toUpperCase();
+  const dir = side === 'LONG' ? 1 : side === 'SHORT' ? -1 : 0;
+  const drivers = [];
+  const blockers = [];
+  let delta = 0;
+  let hardCap = null;
+  const cap = (n, why) => {
+    hardCap = hardCap == null ? n : Math.min(hardCap, n);
+    blockers.push(why);
+  };
+
+  // 1) BTC regime alignment (altcoins only — skip BTC itself).
+  // Hard-cap 78 ONLY on a strong confirmed BTC impulse (ADX ≥ 28 + HTF aligned);
+  // mild BTC lean (ADX 20–27 or conflicting HTF) applies a soft −3 caution so
+  // an ADX ~21 dip doesn't wipe out 40/52 altcoin setups.
+  let btcAligned = null;
+  let btcPenalty = 0;
+  if (btcRegime?.available && sym !== 'BTC' && dir !== 0) {
+    const bDir = Number(btcRegime.dir) || 0;
+    const bAdx = Number(btcRegime.adx);
+    const bHtfOk = !btcRegime.htfBias || btcRegime.htfBias === (bDir === 1 ? 'BULLISH' : 'BEARISH');
+    if (bDir !== 0 && bDir === -dir && !btcRegime.isChop && Number.isFinite(bAdx) && bAdx >= 28 && bHtfOk) {
+      btcAligned = false;
+      cap(78, `BTC regime opposite (${btcRegime.side}, ADX ${r2(bAdx)}) — capped 78`);
+    } else if (bDir !== 0 && bDir === -dir && !btcRegime.isChop && Number.isFinite(bAdx) && bAdx >= 20) {
+      btcAligned = false;
+      btcPenalty = -3;
+      delta -= 3;
+      drivers.push(`BTC mild opposite (${btcRegime.side}, ADX ${r2(bAdx)}) (−3)`);
+    } else if (bDir !== 0 && bDir === dir && !btcRegime.isChop) {
+      btcAligned = true;
+      delta += 2;
+      drivers.push(`BTC aligned ${btcRegime.side} (+2)`);
+    }
+  }
+
+  // 2) perpIntel — Funding + OI×Price matrix + Taker buy/sell
+  let perpOpposed = false;
+  let perpMatrix = null;
+  const pi = perpIntel?.ok ? perpIntel : (perpIntel?.read ? { ok: true, ...perpIntel } : null);
+  if (pi && dir !== 0) {
+    const matrix = pi.read?.matrix ?? null;
+    perpMatrix = matrix;
+    const fBps = Number.isFinite(Number(pi.fundingBps8h)) ? Number(pi.fundingBps8h) : null;
+    const taker = Number.isFinite(Number(pi.takerRatio24h)) ? Number(pi.takerRatio24h) : null;
+    if ((dir === 1 && matrix === 'LONGS_BUILDING') || (dir === -1 && matrix === 'SHORTS_BUILDING')) {
+      delta += 3;
+      drivers.push(`OI confirms ${matrix} (+3)`);
+    } else if ((dir === 1 && matrix === 'SHORT_SQUEEZE') || (dir === -1 && matrix === 'LONG_UNWIND')) {
+      delta -= 2;
+      drivers.push(`OI caution ${matrix} (−2)`);
+    }
+    if ((dir === 1 && pi.read?.crowdedLongs) || (dir === -1 && pi.read?.crowdedShorts)) {
+      perpOpposed = true;
+      cap(78, `perp crowded ${side} (funding/L-S extreme) — capped 78`);
+    } else if (fBps != null && ((dir === 1 && fBps >= 25) || (dir === -1 && fBps <= -25))) {
+      perpOpposed = true;
+      cap(78, `perp funding extreme ${r2(fBps)}bps against ${side} — capped 78`);
+    }
+    if (taker != null && ((dir === 1 && taker <= 0.88) || (dir === -1 && taker >= 1.12))) {
+      perpOpposed = true;
+      delta -= 3;
+      drivers.push(`taker ratio ${r2(taker)} opposing ${side} (−3)`);
+    }
+  }
+
+  // 3) tapeFlowStats — POC + tick-rule CVD (zero-network local 5m bars)
+  let tapeAligned = null;
+  if (tapeFlow && Number.isFinite(Number(tapeFlow.poc)) && Number.isFinite(Number(tapeFlow.cvd)) && dir !== 0) {
+    const px = Number(entry);
+    const poc = Number(tapeFlow.poc);
+    const cvd = Number(tapeFlow.cvd);
+    const abovePoc = Number.isFinite(px) && px > 0 ? px >= poc : null;
+    if (abovePoc != null && ((dir === 1 && abovePoc && cvd >= 0) || (dir === -1 && !abovePoc && cvd <= 0))) {
+      tapeAligned = true;
+      delta += 2;
+      drivers.push(`tape POC/CVD aligned (+2)`);
+    } else if (abovePoc != null && ((dir === 1 && !abovePoc && cvd < 0) || (dir === -1 && abovePoc && cvd > 0))) {
+      tapeAligned = false;
+      delta -= 3;
+      drivers.push(`tape POC/CVD opposing ${side} (−3)`);
+    }
+  }
+
+  // 4) orderFlowDepth — near opposing L2 wall & spoof guard.
+  // Normal spot-book resting orders (4–9× median) only apply a soft −2
+  // caution; only a massive institutional wall (≥10× median within 0.20%)
+  // hard-caps at 78.
+  let depthWallBlocked = false;
+  let depthWallPenalty = 0;
+  if (depth?.ok && dir !== 0) {
+    const oppWall = dir === 1 ? depth.nearAskWall : depth.nearBidWall;
+    const dist = Number(oppWall?.distPct);
+    const mult = Number(oppWall?.x) || 0;
+    if (oppWall && Number.isFinite(dist) && dist >= 0 && dist <= 0.20 && mult >= 10) {
+      depthWallBlocked = true;
+      cap(78, `massive opposing L2 wall ${r2(dist)}% (${r2(mult)}×) ahead — capped 78`);
+    } else if (oppWall && Number.isFinite(dist) && dist >= 0 && dist <= 0.45) {
+      depthWallPenalty = -2;
+      delta -= 2;
+      drivers.push(`opposing L2 wall ${r2(dist)}% ahead (−2)`);
+    }
+    if (depth.spoofRisk === true) {
+      depthWallPenalty -= 3;
+      delta -= 3;
+      drivers.push('L2 spoof risk (−3)');
+    }
+  }
+
+  // 5) Side-aware LONG conviction guard when HTF/BTC is weak or bearish
+  const htfBias = htf?.ok ? htf.htfBias : null;
+  const htfAgree = htf?.ok && Number.isFinite(Number(htf.agreementPct)) ? Number(htf.agreementPct) : null;
+  const macroWeakForLong = (htfBias === 'BEARISH') || (btcRegime?.available && Number(btcRegime.dir) === -1) || (htfAgree != null && htfAgree < 75);
+  if (dir === 1 && macroWeakForLong) {
+    const rsi = Number(trig.rsi);
+    const volRatio = Number(trig.volRatio);
+    const weakFollow = (Number.isFinite(rsi) && rsi < 55) || (Number.isFinite(volRatio) && volRatio < 1.1);
+    if (weakFollow) {
+      delta -= 3;
+      drivers.push(`LONG weak follow-through in cautious macro (RSI ${Number.isFinite(rsi) ? r2(rsi) : '—'} / vol ${Number.isFinite(volRatio) ? r2(volRatio) : '—'}×) (−3)`);
+    }
+  }
+
+  // 6) Adaptive TP1 runner eligibility (60/40 on strong trend vs 100% TP1)
+  const ctxAdx = Number(ctx.adx);
+  const htfAligned = htf?.ok && ((dir === 1 && htf.htfBias === 'BULLISH') || (dir === -1 && htf.htfBias === 'BEARISH'));
+  const runnerEligible = Boolean(
+    Number.isFinite(ctxAdx) && ctxAdx >= 25
+    && htfAligned
+    && (htfAgree == null || htfAgree >= 80)
+    && !perpOpposed
+    && !depthWallBlocked
+    && (costR == null || Number(costR) <= 0.15)
+  );
+
+  return {
+    delta, hardCap, drivers, blockers,
+    btcAligned, btcPenalty, perpOpposed, perpMatrix, tapeAligned,
+    depthWallBlocked, depthWallPenalty, runnerEligible,
+    recommendedT1ClosePct: runnerEligible ? 0.6 : 1.0,
+  };
+}
+
 /**
  * Score a built plan + HTF + strategy consensus into a STRONG row.
  * Pure function. Returns null when the plan itself failed.
  */
-export function scoreStrongRow({ symbol, plan, htf = null, strategyConsensus = null, trendFollow = null }) {
+export function scoreStrongRow({
+  symbol, plan, htf = null, strategyConsensus = null, trendFollow = null,
+  btcRegime = null, perpIntel = null, tapeFlow = null, depth = null,
+}) {
   if (!plan?.ok || !(plan.side === 'LONG' || plan.side === 'SHORT')) return null;
   const dir = plan.side === 'LONG' ? 1 : -1;
   const ctx = plan.context || {};
@@ -165,6 +354,15 @@ export function scoreStrongRow({ symbol, plan, htf = null, strategyConsensus = n
     score = Math.min(96, Math.max(score + 5, 80));
     drivers.push('⚡ early ignition — 15m+5m aligned, fresh move');
   }
+  const enh = scoreStrongEnhancements({
+    symbol, side: plan.side, ctx, trig, htf,
+    btcRegime, perpIntel, tapeFlow, depth,
+    entry: plan.plan?.entry, costR: plan.costs?.costR,
+  });
+  score += enh.delta;
+  if (enh.drivers.length) drivers.push(...enh.drivers);
+  if (enh.blockers.length) blockers.push(...enh.blockers);
+  if (enh.hardCap != null) applyCap(enh.hardCap);
   if (hardCap != null && score > hardCap) score = hardCap;
   score = clamp(score, 1, 99);
 
@@ -228,7 +426,16 @@ export function scoreStrongRow({ symbol, plan, htf = null, strategyConsensus = n
     // tf.levels, tf.bullishPct/bearishPct, tf.netScore, tf.indicatorChecklist,
     // tf.efficiencyRatio etc. A trimmed shape crashed the desk render.
     trendFollow: trendFollow || null,
-    drivers: drivers.slice(0, 6),
+    btcRegime: btcRegime ? { side: btcRegime.side, dir: btcRegime.dir, adx: btcRegime.adx, isChop: btcRegime.isChop, aligned: enh.btcAligned } : null,
+    perpIntel: perpIntel?.ok ? perpIntelWire(perpIntel) : null,
+    fundingBps8h: perpIntel?.ok ? (perpIntel.fundingBps8h ?? null) : null,
+    longShortRatio: perpIntel?.ok ? (perpIntel.topLongShortRatio ?? null) : null,
+    basisPct: perpIntel?.ok ? (perpIntel.basisPct ?? null) : null,
+    tapeFlow: tapeFlow ? { ...tapeFlow, aligned: enh.tapeAligned } : null,
+    depthSummary: depth?.ok ? { spreadPct: depth.spreadPct, imbalanceTop5: depth.imbalanceTop5, imbalanceTop20: depth.imbalanceTop20, spoofRisk: depth.spoofRisk, nearBidWall: depth.nearBidWall, nearAskWall: depth.nearAskWall } : null,
+    runnerEligible: enh.runnerEligible,
+    recommendedT1ClosePct: enh.recommendedT1ClosePct,
+    drivers: drivers.slice(0, 8),
     blockers,
     strongEligible: tier === 'ELITE' || tier === 'STRONG',
   };
@@ -359,7 +566,10 @@ export function strongAutoCandidates(rows, cfg = {}, ctx = {}) {
 }
 
 /** Build one STRONG row for a symbol (15m + 5m candles, pure fetch). */
-export async function buildStrongRow({ symbol, candlesFor = null, ltp = null }) {
+export async function buildStrongRow({
+  symbol, candlesFor = null, ltp = null,
+  btcRegime = null, perpIntel = null, depth = null,
+}) {
   const sym = String(symbol || '').toUpperCase().trim();
   if (!sym) return null;
   let ctxCandles = null, trigCandles = null;
@@ -407,7 +617,14 @@ export async function buildStrongRow({ symbol, candlesFor = null, ltp = null }) 
     });
   } catch { trendFollow = null; }
 
-  const scored = scoreStrongRow({ symbol: sym, plan, htf, strategyConsensus, trendFollow });
+  let tapeFlow = null;
+  try {
+    if (Array.isArray(trigCandles) && trigCandles.length >= 10) {
+      tapeFlow = tapeFlowStats(trigCandles.slice(-48));
+    }
+  } catch { tapeFlow = null; }
+
+  const scored = scoreStrongRow({ symbol: sym, plan, htf, strategyConsensus, trendFollow, btcRegime, perpIntel, tapeFlow, depth });
   if (!scored) {
     return { symbol: sym, market: 'CRYPTO', ok: false, error: 'no clean side', superScore: null, tier: 'NEUTRAL', side: null, blockers: ['no clean LONG/SHORT side'] };
   }
@@ -477,18 +694,93 @@ let _strongBoardInflight = null;
 const STRONG_BOARD_TTL_MS = 12_000;
 const STRONG_SCAN_CONCURRENCY = 8;
 
-async function _scanStrongUniverse(candlesFor = null) {
+async function _scanStrongUniverse(candlesFor = null, opts = {}) {
   const rows = [];
+  const perpMap = opts.perpMap instanceof Map ? opts.perpMap : null;
   for (let i = 0; i < STRONG_UNIVERSE.length; i += STRONG_SCAN_CONCURRENCY) {
     const batch = STRONG_UNIVERSE.slice(i, i + STRONG_SCAN_CONCURRENCY);
-    const built = await Promise.all(batch.map((sym) => buildStrongRow({ symbol: sym, candlesFor }).catch(() => null)));
+    const built = await Promise.all(batch.map((sym) => buildStrongRow({
+      symbol: sym,
+      candlesFor,
+      perpIntel: perpMap ? (perpMap.get(sym) || null) : null,
+    }).catch(() => null)));
     for (const row of built) if (row) rows.push(row);
   }
   return rows;
 }
 
 async function _scanStrongBoard() {
-  const rows = await _scanStrongUniverse(null);
+  // Fetch perp positioning (funding / OI×Price / taker / L-S) in parallel
+  // with a 2.5s hard deadline — honest degrade to cached/null on slow net.
+  const perpPromise = getPerpIntelFor(STRONG_UNIVERSE, 2500).catch(() => new Map());
+  const perpMap = await perpPromise;
+  const baseRows = await _scanStrongUniverse(null, { perpMap });
+  const btcRow = baseRows.find(r => r.symbol === 'BTC' && r.ok) || null;
+  const btcRegime = extractBtcRegime(btcRow);
+
+  // Depth check ONLY for top 8 strong candidates (bounded 1.8s) to detect
+  // near opposing L2 walls & spoof risk without hammering endpoints.
+  const topCandidates = [...baseRows]
+    .filter(r => r.ok && (r.superScore ?? 0) >= 75)
+    .sort((a, b) => (b.superScore ?? 0) - (a.superScore ?? 0))
+    .slice(0, 8);
+  const depthMap = new Map();
+  if (topCandidates.length > 0) {
+    const depthBatch = Promise.allSettled(
+      topCandidates.map(async (r) => {
+        const d = await readDepth('CRYPTO', r.symbol, { ltp: r.ltp, levels: 20, domain: 'USDT' });
+        if (d?.ok) depthMap.set(r.symbol, d);
+      }),
+    );
+    let timer = null;
+    await Promise.race([
+      depthBatch,
+      new Promise(resolve => { timer = setTimeout(resolve, 1800); timer.unref?.(); }),
+    ]);
+    if (timer) clearTimeout(timer);
+  }
+
+  // Re-apply BTC leader regime + L2 depth onto scanned rows (pure math, <1ms).
+  const rows = baseRows.map((r) => {
+    if (!r?.ok) return r;
+    const depth = depthMap.get(r.symbol) || null;
+    const hasBtcDelta = Boolean(btcRegime?.available && r.symbol !== 'BTC');
+    if (!hasBtcDelta && !depth) return { ...r, btcRegime: r.btcRegime ?? null };
+    const enh = scoreStrongEnhancements({
+      symbol: r.symbol, side: r.side, ctx: r.context, trig: r.trigger,
+      htf: r.htfBias ? { ok: true, htfBias: r.htfBias, agreementPct: r.htfAgreementPct } : null,
+      btcRegime, perpIntel: r.perpIntel ? { ok: true, ...r.perpIntel } : null,
+      tapeFlow: r.tapeFlow, depth, entry: r.entry, costR: r.costR,
+    });
+    let nextScore = r.superScore;
+    // Only apply the incremental BTC/depth adjustments (perp/tape/macro already scored in buildStrongRow).
+    const alreadyCapped = (r.blockers || []).some(b => /capped|ELITE earn-gate|chop|HTF|WAIT PULLBACK|trigger fire|PAKKA|trap|wall/i.test(String(b)));
+    const boost = !alreadyCapped && enh.btcAligned === true ? 2 : 0;
+    const depthPenalty = Number(enh.depthWallPenalty) || 0;
+    const btcMildPenalty = Number(enh.btcPenalty) || 0;
+    nextScore = clamp(nextScore + boost + btcMildPenalty + depthPenalty, 1, 99);
+    if (enh.hardCap != null && nextScore > enh.hardCap) nextScore = enh.hardCap;
+    const newBlockers = [...new Set([...(r.blockers || []), ...enh.blockers])];
+    const newDrivers = [...new Set([...(r.drivers || []), ...enh.drivers])].slice(0, 8);
+    const tier = superTier(nextScore);
+    const strongEligible = (tier === 'ELITE' || tier === 'STRONG');
+    return {
+      ...r,
+      superScore: nextScore,
+      tier,
+      scoreBand: tier,
+      strongEligible,
+      autoEligible: strongEligible && newBlockers.length === 0,
+      autoBlockers: newBlockers,
+      blockers: newBlockers,
+      drivers: newDrivers,
+      btcRegime: btcRegime ? { side: btcRegime.side, dir: btcRegime.dir, adx: btcRegime.adx, isChop: btcRegime.isChop, aligned: enh.btcAligned } : null,
+      depthSummary: depth?.ok ? { spreadPct: depth.spreadPct, imbalanceTop5: depth.imbalanceTop5, imbalanceTop20: depth.imbalanceTop20, spoofRisk: depth.spoofRisk, nearBidWall: depth.nearBidWall, nearAskWall: depth.nearAskWall } : r.depthSummary,
+      runnerEligible: enh.runnerEligible,
+      recommendedT1ClosePct: enh.recommendedT1ClosePct,
+    };
+  });
+
   rows.sort((a, b) => (a.strongEligible === true ? 0 : 1) - (b.strongEligible === true ? 0 : 1) || (b.superScore ?? 0) - (a.superScore ?? 0));
   const strong = rows.filter(r => r.strongEligible === true);
   const counts = {
@@ -498,6 +790,8 @@ async function _scanStrongBoard() {
     strong: strong.length,
     fired: rows.filter(r => r.triggerFired === true).length,
     unavailable: rows.filter(r => !r.ok).length,
+    perpLoaded: perpMap instanceof Map ? perpMap.size : 0,
+    depthChecked: depthMap.size,
   };
   return {
     ok: true,
@@ -508,6 +802,7 @@ async function _scanStrongBoard() {
     scanned: rows.length,
     strongCount: strong.length,
     minScore: STRONG_MIN_SCORE,
+    btcRegime: btcRegime ? { side: btcRegime.side, dir: btcRegime.dir, adx: btcRegime.adx, isChop: btcRegime.isChop } : null,
     counts,
     rows: rows.slice(0, 12),
     strongRows: strong.slice(0, 12),

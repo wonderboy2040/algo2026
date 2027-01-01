@@ -96,12 +96,11 @@ export const PLAN_MODES = {
     // measured T1 hit ~31% par yeh structure kabhi profitable nahi ho sakta.
     // 1.0R par breakeven 50% (avgR ledger me T1 mean 1.14R tha, net ~1.05R
     // fee ke baad) — 15m context ko room + achievable target dono.
-    // v21.55.12 [FEE-DRAG FIX]: 1.0R with a 0.78–1.15% stop gives
-    // netRR 0.77–0.84 (below the strongBoard 0.85 fee-thick gate) on
-    // every quiet coin — no fired+verified candidate ever cleared it.
-    // 1.1R lifts netRR to 0.86–0.93 across the same stop range while
-    // keeping breakeven ~47% (fee-adjusted) — still achievable.
-    t1RMultiple: 1.1,
+    // v21.55.12 [FEE-DRAG FIX]: 1.0R with a 0.78–1.15% stop gave netRR 0.77–0.84.
+    // v21.58 [ELITE DEADLOCK FIX]: 1.1R still produced netRR 0.86–0.88 on
+    // 0.70–0.85% stops, capping every quiet coin at 84 STRONG (< ELITE 0.90).
+    // 1.2R lifts netRR to ~0.95 across 0.78%+ stops (matches SWING target).
+    t1RMultiple: 1.2,
   },
   SWING: {
     id: 'SWING', label: '1h → 15m', tag: 'SWING',

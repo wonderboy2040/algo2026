@@ -131,18 +131,33 @@ async function _fetchBinanceDepth(base, levels, timeoutMs = DEPTH_FETCH_TIMEOUT_
 }
 
 /** Get (cached) the raw depth snapshot for a crypto base. */
-async function getCoinDcxDepth(base, { maxAgeMs = DEPTH_TTL_MS, levels = 50 } = {}) {
+async function getCoinDcxDepth(base, { maxAgeMs = DEPTH_TTL_MS, levels = 50, domain = 'INR' } = {}) {
+  const wantUsdt = String(domain || 'INR').toUpperCase() === 'USDT';
   const sym = String(base || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!sym) return null;
-  const slot = _cryptoBooks.get(sym) || { at: 0, snap: null, negUntil: 0, inflight: null };
-  _cryptoBooks.set(sym, slot);
-  _evictBooks(_cryptoBooks, sym);
+  const cacheKey = wantUsdt ? `${sym}|USDT` : sym;
+  const slot = _cryptoBooks.get(cacheKey) || { at: 0, snap: null, negUntil: 0, inflight: null };
+  _cryptoBooks.set(cacheKey, slot);
+  _evictBooks(_cryptoBooks, cacheKey);
   if (slot.snap && Date.now() - slot.at < maxAgeMs) return slot.snap;
   if (Date.now() < slot.negUntil) return slot.snap; // endpoint down — stale beats hammering
   if (slot.inflight) return slot.inflight;
   slot.inflight = (async () => {
     // v11.8.2: ONE 6s budget across the whole chain (see consts above).
     const deadline = Date.now() + DEPTH_CHAIN_BUDGET_MS;
+    if (wantUsdt) {
+      try {
+        const bSnap = await _fetchBinanceDepth(sym, levels, DEPTH_FETCH_TIMEOUT_MS);
+        slot.snap = bSnap; slot.at = Date.now(); slot.negUntil = 0;
+        return bSnap;
+      } catch {
+        slot.negUntil = Date.now() + NEG_TTL_MS;
+        slot.at = Date.now();
+        return slot.snap;
+      } finally {
+        slot.inflight = null;
+      }
+    }
     try {
       const snap = await _fetchCoinDcxDepth(sym, levels);
       slot.snap = snap; slot.at = Date.now(); slot.negUntil = 0;
@@ -335,7 +350,7 @@ function _pushRing(base, walls, now) {
  * this. FUTURES uses the spot book as a PROXY (perp depth is not
  * public on CoinDCX — same precedent as InstFlow, flagged honestly).
  */
-export async function readDepth(market, symbol, { ltp = null, levels = 50 } = {}) {
+export async function readDepth(market, symbol, { ltp = null, levels = 50, domain = 'INR' } = {}) {
   const mkt = String(market || '').toUpperCase();
   if (mkt === 'INDIA') {
     const snap = await getIndiaDepth(symbol);
@@ -346,27 +361,31 @@ export async function readDepth(market, symbol, { ltp = null, levels = 50 } = {}
       book: { bids: snap.bids, asks: snap.asks } }; // best-5 IS the book on Dhan
   }
   // CRYPTO (spot INR book) + FUTURES (spot proxy)
+  const wantUsdt = String(domain || 'INR').toUpperCase() === 'USDT';
   const base = String(symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const snap = await getCoinDcxDepth(base, { levels });
+  const snap = await getCoinDcxDepth(base, { levels, domain: wantUsdt ? 'USDT' : 'INR' });
   if (!snap) return { ok: false, market: mkt, symbol: base, reason: 'CoinDCX public depth unavailable right now' };
   const now = Date.now();
   // v11.8: a Binance USDT fallback ladder must land in the SAME price
   // domain the desk trades (INR) before any wall-distance or slippage
   // math runs — linear rescale onto the caller's INR anchor (ltp).
-  // Without an anchor the ladder stays USDT and is LABELED as such
-  // (distances approximate, imbalance/velocity still exact — they are
-  // ratio-based and domain-agnostic).
+  // When caller explicitly requests domain='USDT' (e.g. CoinDCX USDT
+  // strongBoard), keep the native Binance USDT ladder untouched.
   let bids = snap.bids, asks = snap.asks;
   let srcLabel = mkt === 'FUTURES' ? 'coindcx-spot-book (perp proxy)' : 'coindcx-spot-inr';
   if (snap.source === 'binance-usdt') {
-    const mid = (bids[0]?.price + asks[0]?.price) / 2;
-    if (ltp > 0 && mid > 0) {
-      const f = ltp / mid;
-      bids = bids.map(l => ({ price: l.price * f, qty: l.qty }));
-      asks = asks.map(l => ({ price: l.price * f, qty: l.qty }));
-      srcLabel = 'binance-usdt-book (rescaled to INR anchor)';
+    if (wantUsdt) {
+      srcLabel = 'binance-usdt-book (native USDT)';
     } else {
-      srcLabel = 'binance-usdt-book (unanchored — CoinDCX unreachable, distances approximate)';
+      const mid = (bids[0]?.price + asks[0]?.price) / 2;
+      if (ltp > 0 && mid > 0) {
+        const f = ltp / mid;
+        bids = bids.map(l => ({ price: l.price * f, qty: l.qty }));
+        asks = asks.map(l => ({ price: l.price * f, qty: l.qty }));
+        srcLabel = 'binance-usdt-book (rescaled to INR anchor)';
+      } else {
+        srcLabel = 'binance-usdt-book (unanchored — CoinDCX unreachable, distances approximate)';
+      }
     }
     if (mkt === 'FUTURES') srcLabel += ' · perp proxy';
   }

@@ -132,15 +132,15 @@ describe('tradePlanner — plan discipline (levels, RR, SL floor)', () => {
     expect(plan.bias).toBe('LONG');
   });
 
-  it('SL/T1/T2 obey the 1.1R / 2R INTRADAY fee-safe geometry (long)', () => {
+  it('SL/T1/T2 obey the 1.2R / 2R INTRADAY fee-safe geometry (long)', () => {
     const { entry, stopLoss, t1, t2 } = plan.plan;
     const risk = entry - stopLoss;
     expect(risk).toBeGreaterThan(0);
-    // v21.53.1: T1 0.8R → 1.0R; v21.55.14: T1 → 1.1R so fee-dragged
-    // netRR clears 0.85 on tight stops (1.0R gave netRR 0.77–0.84).
-    expect(t1 - entry).toBeCloseTo(1.1 * risk, 1);
+    // v21.53.1: T1 0.8R → 1.0R; v21.55.14: T1 → 1.1R; v21.58: T1 → 1.2R so
+    // fee-dragged netRR clears the ELITE 0.90 earn-gate on 0.70–0.85% stops.
+    expect(t1 - entry).toBeCloseTo(1.2 * risk, 1);
     expect(t2 - entry).toBeCloseTo(2 * risk, 1);
-    expect(plan.plan.grossRR).toEqual({ t1: 1.1, t2: 2 });
+    expect(plan.plan.grossRR).toEqual({ t1: 1.2, t2: 2 });
   });
 
   it('SL is never tighter than 0.9×ATR(trigger) — noise-proof floor', () => {

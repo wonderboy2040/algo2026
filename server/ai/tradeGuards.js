@@ -215,7 +215,7 @@ function minutesOfDayUtc(now) {
 }
 
 /** Session micro-windows where impulse/liquidity is abnormal. */
-export function sessionWindowsFor(desk, now = Date.now()) {
+export function sessionWindowsFor(desk, now = Date.now(), { usOpenBlackout = false } = {}) {
   const d = String(desk || '').toUpperCase();
   if (d === 'INDIA') {
     const ist = (minutesOfDayUtc(now) + IST_OFFSET_MIN) % (24 * 60);
@@ -226,17 +226,29 @@ export function sessionWindowsFor(desk, now = Date.now()) {
   }
   if (d === 'CRYPTO' || d === 'FUTURES' || !d) {
     const utc = minutesOfDayUtc(now);
-    return [0, 8, 16].map(h => ({
+    const out = [0, 8, 16].map(h => ({
       key: `FUNDING_${h}`, label: `${String(h).padStart(2, '0')}:00 UTC funding ±5m`,
       from: h * 60 - 5, to: h * 60 + 5, minutes: utc,
     }));
+    // v21.58 [US-OPEN WHIPSAW GUARD]: opt-in window (13:30–15:00 UTC = 19:00–20:30 IST).
+    // Ledger measured 16:00–20:59 IST as -6.57 USDT across 19 trades (NY equity open chop).
+    if (usOpenBlackout) {
+      out.push({
+        key: 'US_OPEN_WHIPSAW',
+        label: 'US open 19:00–20:30 IST (13:30–15:00 UTC)',
+        from: 13 * 60 + 30,
+        to: 15 * 60,
+        minutes: utc,
+      });
+    }
+    return out;
   }
   return [];
 }
 
 export function evaluateEventSessionFilter({
   now = Date.now(), desk = 'CRYPTO', mode = 'shadow',
-  eventCheck = null, sessions = true,
+  eventCheck = null, sessions = true, usOpenBlackout = false,
 } = {}) {
   const m = normalizeGuardMode(mode);
   const reasons = [];
@@ -247,7 +259,7 @@ export function evaluateEventSessionFilter({
   } else if (eventCheck?.event) {
     event = eventCheck.event;
   }
-  const windows = sessions ? sessionWindowsFor(desk, now) : [];
+  const windows = sessions ? sessionWindowsFor(desk, now, { usOpenBlackout }) : [];
   const hit = windows.find(w => w.minutes >= w.from && w.minutes < w.to);
   if (hit) reasons.push(`${hit.label} — session micro-window`);
   const wouldBlock = reasons.length > 0;
@@ -1049,6 +1061,7 @@ export function evaluateEntryGuards({
   const eventSessionFilter = evaluateEventSessionFilter({
     now, desk: deskN, mode: cfg.eventSessionFilter, eventCheck,
     sessions: cfg.eventSessionFilterSessions !== false,
+    usOpenBlackout: cfg.eventSessionUsOpenBlackout === true,
   });
   const regimeFilter = evaluateRegimeFilter({
     row, side: row.side, mode: cfg.regimeFilter,
